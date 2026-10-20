@@ -1,5 +1,6 @@
 import React from 'react';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Modal, Pressable, StyleSheet, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 
 import { Radius, RocketPressable, RocketText, SpacingScale, useRocketTheme } from '@/design-system';
 
@@ -74,7 +75,11 @@ export function RocketChatActionSheet({
                   styles.iconWrap,
                   { backgroundColor: colors.surface, borderColor: colors.borderSubtle },
                 ]}>
-                <Text style={styles.actionGlyph}>📌</Text>
+                <Ionicons
+                  color={colors.primaryAccent}
+                  name={isPinned ? 'pin' : 'pin-outline'}
+                  size={17}
+                />
               </View>
               <View style={styles.actionTextWrap}>
                 <RocketText color="primary" variant="bodyMedium">
@@ -103,7 +108,11 @@ export function RocketChatActionSheet({
                   styles.iconWrap,
                   { backgroundColor: colors.surface, borderColor: colors.borderSubtle },
                 ]}>
-                <Text style={styles.actionGlyph}>{isMuted ? '🔔' : '🔇'}</Text>
+                <Ionicons
+                  color={isMuted ? colors.warning : colors.mutedText}
+                  name={isMuted ? 'notifications-outline' : 'notifications-off-outline'}
+                  size={17}
+                />
               </View>
               <View style={styles.actionTextWrap}>
                 <RocketText color="primary" variant="bodyMedium">
@@ -132,7 +141,11 @@ export function RocketChatActionSheet({
                   styles.iconWrap,
                   { backgroundColor: colors.surface, borderColor: colors.borderSubtle },
                 ]}>
-                <Text style={styles.actionGlyph}>{isArchived ? '📥' : '📦'}</Text>
+                <Ionicons
+                  color={colors.secondaryAccent}
+                  name={isArchived ? 'file-tray-full-outline' : 'archive-outline'}
+                  size={17}
+                />
               </View>
               <View style={styles.actionTextWrap}>
                 <RocketText color="primary" variant="bodyMedium">
@@ -161,10 +174,10 @@ export function RocketChatActionSheet({
                   styles.iconWrap,
                   { backgroundColor: colors.surface, borderColor: colors.borderSubtle },
                 ]}>
-                <Text style={styles.actionGlyph}>🗑️</Text>
+                <Ionicons color={colors.emergency} name="trash-outline" size={17} />
               </View>
               <View style={styles.actionTextWrap}>
-                <RocketText color="primary" variant="bodyMedium">
+                <RocketText color="emergency" variant="bodyMedium">
                   Delete chat
                 </RocketText>
                 <RocketText color="muted" variant="caption">
@@ -176,15 +189,12 @@ export function RocketChatActionSheet({
 
           {/* Cancel button */}
           <RocketPressable
-            accessibilityLabel="Cancel"
+            accessibilityLabel="Close action sheet"
             accessibilityRole="button"
             onPress={onClose}
-            pressedStyle={{ backgroundColor: colors.surfaceSecondary }}
-            style={[
-              styles.cancelRow,
-              { borderTopColor: colors.borderSubtle, backgroundColor: colors.surface },
-            ]}>
-            <RocketText color="muted" variant="buttonSmall">
+            pressedStyle={{ backgroundColor: colors.surface }}
+            style={[styles.cancelButton, { borderTopColor: colors.borderSubtle }]}>
+            <RocketText color="secondary" variant="buttonSmall">
               Cancel
             </RocketText>
           </RocketPressable>
@@ -199,24 +209,23 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: 'rgba(0, 0, 0, 0.65)',
     justifyContent: 'flex-end',
-    padding: SpacingScale.md,
-    paddingBottom: 34,
+    padding: SpacingScale.sm,
   },
   card: {
-    borderRadius: Radius.xl,
+    borderRadius: Radius.xxl,
     borderWidth: 1,
     overflow: 'hidden',
+    marginBottom: SpacingScale.sm,
   },
   header: {
+    paddingVertical: SpacingScale.md,
     paddingHorizontal: SpacingScale.lg,
-    paddingVertical: SpacingScale.sm,
     borderBottomWidth: 1,
     alignItems: 'center',
-    justifyContent: 'center',
   },
   headerTitle: {
     fontWeight: '600',
-    textAlign: 'center',
+    letterSpacing: 0.2,
   },
   actionsCol: {
     paddingVertical: SpacingScale.xs,
@@ -225,29 +234,26 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: SpacingScale.lg,
-    paddingVertical: SpacingScale.sm + 2,
+    paddingVertical: SpacingScale.md,
     gap: SpacingScale.md,
   },
+  deleteActionRow: {
+    marginTop: 2,
+  },
   iconWrap: {
-    width: 36,
-    height: 36,
+    width: 38,
+    height: 38,
     borderRadius: Radius.md,
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  actionGlyph: {
-    fontSize: 18,
-  },
   actionTextWrap: {
     flex: 1,
     gap: 2,
   },
-  deleteActionRow: {
-    borderTopWidth: 0,
-  },
-  cancelRow: {
-    paddingVertical: SpacingScale.md,
+  cancelButton: {
+    paddingVertical: SpacingScale.md + 2,
     alignItems: 'center',
     justifyContent: 'center',
     borderTopWidth: 1,

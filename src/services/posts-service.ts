@@ -281,6 +281,10 @@ export async function addComment(postId: string, authorUid: string, text: string
   void notifyPostAuthorOfComment(postId, commentRef.id, authorUid);
 }
 
+export async function deleteComment(postId: string, commentId: string): Promise<void> {
+  await deleteDoc(doc(db, 'posts', postId, 'comments', commentId));
+}
+
 export async function getPostCount(authorUid: string): Promise<number> {
   const snapshot = await getCountFromServer(query(collection(db, 'posts'), where('authorUid', '==', authorUid)));
   return snapshot.data().count;

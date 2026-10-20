@@ -11,7 +11,7 @@ test('Unverified user can create profile and reserve username together', async (
     firestore: {
       host: '127.0.0.1',
       port: 8080,
-      rules: readFileSync('firestore.rules', 'utf8'),
+      rules: readFileSync(process.env.FIRESTORE_RULES_FILE || 'firestore.rules', 'utf8'),
     },
   });
 

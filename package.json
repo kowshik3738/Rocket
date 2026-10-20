@@ -5,6 +5,7 @@
   "dependencies": {
     "@config-plugins/react-native-webrtc": "15.0.2",
     "@expo/ui": "~57.0.19",
+    "@expo/vector-icons": "^15.0.2",
     "@react-native-async-storage/async-storage": "2.2.0",
     "@react-native-google-signin/google-signin": "^16.1.5",
     "expo": "~57.0.24",
@@ -18,6 +19,7 @@
     "expo-image": "~57.0.5",
     "expo-image-picker": "~57.0.19",
     "expo-intent-launcher": "~57.0.1",
+    "expo-linear-gradient": "~57.0.2",
     "expo-linking": "~57.0.10",
     "expo-local-authentication": "~57.0.3",
     "expo-location": "~57.0.20",

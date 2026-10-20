@@ -2,19 +2,24 @@ import { router } from 'expo-router';
 import React, { useEffect, useState } from 'react';
 import {
   FlatList,
+  Modal,
+  Pressable,
   RefreshControl,
+  Share,
   StyleSheet,
-  Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { Image } from 'expo-image';
+import { Ionicons } from '@expo/vector-icons';
 
 import { useAuth } from '@/providers/auth-provider';
 import { getPostCount, Post, subscribeToFeed } from '@/services/posts-service';
 import { getFriends } from '@/services/social-service';
 import { getProfileColor, getProfileInitials } from '@/services/user-service';
 import {
+  Radius,
   RocketButton,
-  RocketCard,
   RocketEmptyState,
   RocketIconButton,
   RocketLoadingIndicator,
@@ -23,20 +28,26 @@ import {
   RocketProfileHero,
   RocketScreen,
   RocketText,
+  SpacingScale,
   useRocketTheme,
 } from '@/design-system';
-import { Radius } from '@/design-system/tokens/radius';
-import { SpacingScale } from '@/design-system/tokens/spacing';
+
+type ViewMode = 'grid' | 'feed';
 
 export default function ProfileScreen() {
   const { profile, user } = useAuth();
   const { colors } = useRocketTheme();
+  const { width } = useWindowDimensions();
 
   const [friendCount, setFriendCount] = useState(0);
   const [postCount, setPostCount] = useState(0);
   const [posts, setPosts] = useState<Post[]>([]);
   const [postsLoading, setPostsLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>('grid');
+  const [photoViewerUrl, setPhotoViewerUrl] = useState<string | null>(null);
+
+  const gridItemSize = Math.floor((width - 4) / 3);
 
   const loadData = (isRefresh = false) => {
     if (!user) return () => undefined;
@@ -84,6 +95,17 @@ export default function ProfileScreen() {
     loadData(true);
   };
 
+  const handleShareProfile = async () => {
+    if (!profile) return;
+    try {
+      await Share.share({
+        message: `Connect with ${profile.displayName} (@${profile.username}) on Rocket!`,
+      });
+    } catch {
+      // ignore
+    }
+  };
+
   if (!profile) {
     return (
       <RocketScreen scroll={false}>
@@ -109,141 +131,179 @@ export default function ProfileScreen() {
     source: profile.photoUrl,
   };
 
+  const renderHeader = () => (
+    <View style={styles.headerContainer}>
+      {/* Top Bar with Username and Settings */}
+      <View style={styles.topBar}>
+        <View style={styles.usernameRow}>
+          <RocketText style={styles.topUsername} variant="screenTitle">
+            {profile.username}
+          </RocketText>
+        </View>
+
+        <View style={styles.topBarActions}>
+          <Pressable
+            accessibilityHint="Open settings"
+            accessibilityLabel="Settings"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => router.push('/settings')}
+            style={[
+              styles.headerIconButton,
+              { backgroundColor: colors.surfaceSecondary },
+            ]}>
+            <Ionicons color={colors.primaryText} name="settings-outline" size={20} />
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Profile Hero with Avatar, Stats, Identity & Action CTAs */}
+      <RocketProfileHero
+        actions={
+          <View style={styles.heroActionsRow}>
+            <RocketButton
+              label="Edit profile"
+              onPress={() => router.push('/edit-profile')}
+              size="sm"
+              style={styles.actionBtnFlex}
+              variant="secondary"
+            />
+            <RocketButton
+              label="Share profile"
+              onPress={() => void handleShareProfile()}
+              size="sm"
+              style={styles.actionBtnFlex}
+              variant="secondary"
+            />
+          </View>
+        }
+        avatar={avatar}
+        bio={profile.bio}
+        displayName={profile.displayName}
+        stats={[
+          {
+            label: 'Posts',
+            value: postCount,
+          },
+          {
+            label: 'Friends',
+            value: friendCount,
+            onPress: () => router.push('/friends'),
+            accessibilityLabel: `${friendCount} friends, tap to view friends`,
+          },
+        ]}
+        username={profile.username}
+      />
+
+      {/* Instagram-style View Switcher Tabs (Grid vs Feed) */}
+      <View
+        style={[
+          styles.viewSwitcherBar,
+          { borderBottomColor: colors.borderSubtle },
+        ]}>
+        <Pressable
+          accessibilityHint="Switch to 3-column photo grid view"
+          accessibilityLabel="Grid view"
+          accessibilityRole="tab"
+          accessibilityState={{ selected: viewMode === 'grid' }}
+          onPress={() => setViewMode('grid')}
+          style={[
+            styles.viewTab,
+            viewMode === 'grid' && {
+              borderBottomColor: colors.primaryText,
+              borderBottomWidth: 2,
+            },
+          ]}>
+          <Ionicons
+            color={viewMode === 'grid' ? colors.primaryText : colors.mutedText}
+            name={viewMode === 'grid' ? 'grid' : 'grid-outline'}
+            size={22}
+          />
+        </Pressable>
+
+        <Pressable
+          accessibilityHint="Switch to full-width feed post view"
+          accessibilityLabel="Feed view"
+          accessibilityRole="tab"
+          accessibilityState={{ selected: viewMode === 'feed' }}
+          onPress={() => setViewMode('feed')}
+          style={[
+            styles.viewTab,
+            viewMode === 'feed' && {
+              borderBottomColor: colors.primaryText,
+              borderBottomWidth: 2,
+            },
+          ]}>
+          <Ionicons
+            color={viewMode === 'feed' ? colors.primaryText : colors.mutedText}
+            name={viewMode === 'feed' ? 'list' : 'list-outline'}
+            size={24}
+          />
+        </Pressable>
+      </View>
+    </View>
+  );
+
+  const renderGridItem = ({ item }: { item: Post }) => {
+    if (item.imageUrl) {
+      return (
+        <Pressable
+          accessibilityHint="View full photo"
+          accessibilityLabel={`Post from ${item.author.displayName}`}
+          accessibilityRole="imagebutton"
+          onPress={() => setPhotoViewerUrl(item.imageUrl)}
+          style={[styles.gridTile, { width: gridItemSize, height: gridItemSize }]}>
+          <Image
+            contentFit="cover"
+            source={item.imageUrl}
+            style={styles.gridImage}
+          />
+        </Pressable>
+      );
+    }
+
+    return (
+      <Pressable
+        accessibilityHint="View post text"
+        accessibilityLabel={`Text post from ${item.author.displayName}`}
+        accessibilityRole="button"
+        onPress={() => setViewMode('feed')}
+        style={[
+          styles.gridTile,
+          styles.gridTextTile,
+          {
+            width: gridItemSize,
+            height: gridItemSize,
+            backgroundColor: colors.surfaceSecondary,
+          },
+        ]}>
+        <Ionicons
+          color={colors.primaryAccent}
+          name="chatbubble-ellipses-outline"
+          size={18}
+          style={styles.gridTextIcon}
+        />
+        <RocketText
+          color="secondary"
+          numberOfLines={4}
+          style={styles.gridTextSnippet}
+          variant="caption">
+          {item.text}
+        </RocketText>
+      </Pressable>
+    );
+  };
+
   return (
     <RocketScreen
       contentContainerStyle={styles.screenContent}
       edges={['top']}
       scroll={false}>
       <FlatList
+        key={viewMode === 'grid' ? 'my-profile-grid-3' : 'my-profile-feed-1'}
+        contentContainerStyle={styles.listContent}
         data={posts}
         keyExtractor={(item) => item.postId}
-        renderItem={({ item }) => <RocketPostCard post={item} />}
-        contentContainerStyle={styles.listContent}
-        showsVerticalScrollIndicator={false}
-        refreshControl={
-          <RefreshControl
-            colors={[colors.primaryAccent]}
-            onRefresh={handleRefresh}
-            refreshing={refreshing}
-            tintColor={colors.primaryAccent}
-          />
-        }
-        ListHeaderComponent={
-          <View style={styles.headerContainer}>
-            {/* Top Bar with Screen Title & Settings Navigation */}
-            <View style={styles.topBar}>
-              <RocketText style={styles.screenTitle} variant="screenTitle">
-                Profile
-              </RocketText>
-              <RocketIconButton
-                accessibilityHint="Open settings"
-                accessibilityLabel="Settings"
-                glyph="⚙"
-                glyphStyle={styles.settingsGlyph}
-                onPress={() => router.push('/settings')}
-                size="md"
-                variant="ghost"
-              />
-            </View>
-
-            {/* Profile Hero with Orbit Avatar, Identity, Stats, and Edit CTA */}
-            <RocketProfileHero
-              avatar={avatar}
-              bio={profile.bio}
-              displayName={profile.displayName}
-              stats={[
-                {
-                  label: 'Posts',
-                  value: postCount,
-                },
-                {
-                  label: 'Friends',
-                  value: friendCount,
-                  onPress: () => router.push('/friends'),
-                  accessibilityLabel: `${friendCount} friends, tap to view friends`,
-                },
-              ]}
-              actions={
-                <RocketButton
-                  label="Edit profile"
-                  onPress={() => router.push('/edit-profile')}
-                  size="md"
-                  variant="secondary"
-                />
-              }
-              username={profile.username}
-            />
-
-            {/* Quick Link to Friends & Connections */}
-            <RocketPressable
-              accessibilityHint="View your friends and pending requests"
-              accessibilityLabel="Friends & connections"
-              accessibilityRole="button"
-              onPress={() => router.push('/friends')}
-              style={[
-                styles.friendsCard,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.borderSubtle,
-                },
-              ]}>
-              <View style={styles.friendsCardLeft}>
-                <Text style={styles.friendsCardIcon}>👥</Text>
-                <View>
-                  <RocketText style={styles.friendsCardTitle} variant="bodyMedium">
-                    Friends & connections
-                  </RocketText>
-                  <RocketText color="secondary" variant="caption">
-                    Manage your orbit and requests
-                  </RocketText>
-                </View>
-              </View>
-              <RocketText color="muted" style={styles.friendsCardArrow}>
-                ›
-              </RocketText>
-            </RocketPressable>
-
-            {/* Starter Suggestion Card if zero posts */}
-            {postCount === 0 && !postsLoading ? (
-              <RocketCard
-                padding="md"
-                style={styles.starterCard}
-                variant="default">
-                <RocketText style={styles.starterTitle} variant="bodyMedium">
-                  Your profile is just getting started
-                </RocketText>
-                <RocketText
-                  color="secondary"
-                  style={styles.starterBody}
-                  variant="bodySecondary">
-                  Add a bio and share your first post to make this space yours.
-                </RocketText>
-                <RocketButton
-                  label="Share your first post"
-                  onPress={() => router.push('/create-post')}
-                  size="sm"
-                  style={styles.starterButton}
-                  variant="primary"
-                />
-              </RocketCard>
-            ) : null}
-
-            {/* Posts Section Transition */}
-            <View style={styles.sectionHeaderRow}>
-              <RocketText
-                color="primary"
-                style={styles.sectionTitle}
-                variant="sectionTitle">
-                Your posts
-              </RocketText>
-              {postCount > 0 ? (
-                <RocketText color="secondary" variant="caption">
-                  {postCount} {postCount === 1 ? 'post' : 'posts'}
-                </RocketText>
-              ) : null}
-            </View>
-          </View>
-        }
         ListEmptyComponent={
           postsLoading ? (
             <View style={styles.stateContainer}>
@@ -253,21 +313,76 @@ export default function ProfileScreen() {
               </RocketText>
             </View>
           ) : (
-            <RocketEmptyState
-              action={
-                <RocketButton
-                  label="Create a post"
-                  onPress={() => router.push('/create-post')}
-                  size="md"
-                  variant="primary"
-                />
-              }
-              body="Share your thoughts or photos with your orbit."
-              title="No posts yet"
-            />
+            <View style={styles.emptyContainer}>
+              <View
+                style={[
+                  styles.emptyIconCircle,
+                  { backgroundColor: colors.surfaceSecondary },
+                ]}>
+                <Ionicons color={colors.primaryText} name="camera-outline" size={34} />
+              </View>
+              <RocketText style={styles.emptyTitle} variant="sectionTitle">
+                Share Photos & Thoughts
+              </RocketText>
+              <RocketText
+                color="secondary"
+                style={styles.emptySubtitle}
+                variant="bodySecondary">
+                When you share photos and thoughts, they will appear here on your profile.
+              </RocketText>
+              <RocketButton
+                label="Share your first post"
+                onPress={() => router.push('/create-post')}
+                size="md"
+                style={styles.emptyCta}
+                variant="primary"
+              />
+            </View>
           )
         }
+        ListHeaderComponent={renderHeader}
+        numColumns={viewMode === 'grid' ? 3 : 1}
+        refreshControl={
+          <RefreshControl
+            colors={[colors.primaryAccent]}
+            onRefresh={handleRefresh}
+            refreshing={refreshing}
+            tintColor={colors.primaryAccent}
+          />
+        }
+        renderItem={
+          viewMode === 'grid'
+            ? renderGridItem
+            : ({ item }) => <RocketPostCard post={item} />
+        }
+        showsVerticalScrollIndicator={false}
       />
+
+      {/* Full-screen Photo Viewer Modal */}
+      <Modal
+        animationType="fade"
+        onRequestClose={() => setPhotoViewerUrl(null)}
+        transparent={false}
+        visible={!!photoViewerUrl}>
+        <View style={styles.viewerContainer}>
+          <RocketIconButton
+            accessibilityLabel="Close photo viewer"
+            glyph="✕"
+            glyphStyle={styles.viewerCloseText}
+            onPress={() => setPhotoViewerUrl(null)}
+            size="md"
+            style={styles.viewerCloseButton}
+            variant="filled"
+          />
+          {photoViewerUrl ? (
+            <Image
+              contentFit="contain"
+              source={photoViewerUrl}
+              style={styles.viewerImage}
+            />
+          ) : null}
+        </View>
+      </Modal>
     </RocketScreen>
   );
 }
@@ -278,77 +393,104 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   listContent: {
-    paddingHorizontal: SpacingScale.xl,
-    paddingBottom: SpacingScale.huge,
+    paddingBottom: 110,
   },
   headerContainer: {
-    paddingTop: SpacingScale.sm,
-    marginBottom: SpacingScale.lg,
+    paddingTop: SpacingScale.xs,
   },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: SpacingScale.md,
-  },
-  screenTitle: {
-    fontSize: 26,
-    letterSpacing: -0.6,
-  },
-  settingsGlyph: {
-    fontSize: 20,
-  },
-  friendsCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: SpacingScale.md,
     paddingHorizontal: SpacingScale.lg,
-    borderRadius: Radius.lg,
-    borderWidth: 1,
-    marginTop: SpacingScale.md,
-    marginBottom: SpacingScale.md,
+    paddingBottom: SpacingScale.xs,
   },
-  friendsCardLeft: {
+  usernameRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: SpacingScale.md,
+    gap: 4,
   },
-  friendsCardIcon: {
+  topUsername: {
     fontSize: 22,
+    letterSpacing: -0.5,
   },
-  friendsCardTitle: {
-    fontWeight: '700',
+  topBarActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SpacingScale.sm,
   },
-  friendsCardArrow: {
-    fontSize: 24,
-    lineHeight: 24,
+  headerIconButton: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  starterCard: {
-    marginTop: SpacingScale.xs,
-    marginBottom: SpacingScale.md,
+  heroActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SpacingScale.sm,
   },
-  starterTitle: {
-    fontWeight: '700',
-    marginBottom: 4,
+  actionBtnFlex: {
+    flex: 1,
   },
-  starterBody: {
-    lineHeight: 19,
-    marginBottom: SpacingScale.md,
+  viewSwitcherBar: {
+    flexDirection: 'row',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    marginTop: SpacingScale.sm,
   },
-  starterButton: {
+  viewTab: {
+    flex: 1,
+    height: 46,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gridTile: {
+    margin: 0.6,
+    overflow: 'hidden',
+  },
+  gridImage: {
+    width: '100%',
+    height: '100%',
+  },
+  gridTextTile: {
+    padding: 8,
+    justifyContent: 'space-between',
+  },
+  gridTextIcon: {
     alignSelf: 'flex-start',
   },
-  sectionHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: SpacingScale.lg,
-    marginBottom: SpacingScale.sm,
-    paddingHorizontal: 2,
+  gridTextSnippet: {
+    fontSize: 11,
+    lineHeight: 14,
   },
-  sectionTitle: {
+  emptyContainer: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: SpacingScale.xxl,
+    paddingHorizontal: SpacingScale.xl,
+  },
+  emptyIconCircle: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: SpacingScale.md,
+  },
+  emptyTitle: {
+    textAlign: 'center',
     letterSpacing: -0.3,
+  },
+  emptySubtitle: {
+    textAlign: 'center',
+    marginTop: 6,
+    lineHeight: 20,
+    maxWidth: 280,
+  },
+  emptyCta: {
+    marginTop: SpacingScale.lg,
+    minWidth: 180,
   },
   stateContainer: {
     alignItems: 'center',
@@ -357,5 +499,25 @@ const styles = StyleSheet.create({
   },
   stateText: {
     marginTop: SpacingScale.sm,
+  },
+  viewerContainer: {
+    flex: 1,
+    backgroundColor: '#000000',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  viewerImage: {
+    width: '100%',
+    height: '100%',
+  },
+  viewerCloseButton: {
+    position: 'absolute',
+    top: 52,
+    right: 20,
+    zIndex: 10,
+  },
+  viewerCloseText: {
+    fontSize: 16,
+    fontWeight: '800',
   },
 });

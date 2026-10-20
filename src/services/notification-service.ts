@@ -8,6 +8,7 @@ import { Platform } from 'react-native';
 const SETTINGS_KEY = 'rocket.notifications.settings.v1';
 const TOKEN_KEY_PREFIX = 'rocket.notifications.device-token.v1.';
 const INSTALLATION_ID_KEY = 'rocket.notifications.installation-id.v1';
+const ONBOARDING_PROMPTED_KEY = 'rocket.notifications.onboarding-prompted.v1';
 
 export type NotificationPreferences = {
   enabled: boolean;
@@ -214,6 +215,92 @@ export async function requestAndRegisterDevicePushToken(
 ): Promise<StoredDevicePushToken> {
   await requestNotificationPermission();
   return registerDevicePushToken(uid);
+}
+
+export async function hasPromptedForNotifications(): Promise<boolean> {
+  try {
+    const value = await AsyncStorage.getItem(ONBOARDING_PROMPTED_KEY);
+    return value === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export async function setPromptedForNotifications(): Promise<void> {
+  try {
+    await AsyncStorage.setItem(ONBOARDING_PROMPTED_KEY, 'true');
+  } catch {}
+}
+
+export type NotificationPromptOutcome =
+  | { success: true; token?: string; message?: string }
+  | { success: false; reason: 'denied' | 'error'; message?: string };
+
+/**
+ * Handles user acceptance of the notification onboarding prompt.
+ * 1. Marks the onboarding prompt as seen so the user is not prompted again.
+ * 2. Pre-configures Android notification channels (messages, calls, social).
+ * 3. Requests system-level notification permissions from the OS (POST_NOTIFICATIONS on Android 13+).
+ * 4. If granted, enables notifications in user preferences and registers the FCM token in Firestore.
+ * 5. Handles permission denial, missing Google Play Services, and registration errors gracefully.
+ */
+export async function handleNotificationOnboardingAccept(
+  uid: string,
+): Promise<NotificationPromptOutcome> {
+  await setPromptedForNotifications();
+  if (!uid) {
+    return { success: false, reason: 'error', message: 'User is not signed in.' };
+  }
+
+  try {
+    if (Platform.OS !== 'ios' && Platform.OS !== 'android') {
+      return { success: false, reason: 'error', message: 'Push notifications are only supported on iOS and Android devices.' };
+    }
+
+    await configureAndroidChannels();
+
+    const currentPermission = await Notifications.getPermissionsAsync();
+    const permission = currentPermission.granted
+      ? currentPermission
+      : await Notifications.requestPermissionsAsync();
+
+    if (!permission.granted) {
+      // User tapped "Don't allow" in OS dialog; respect the choice
+      return { success: false, reason: 'denied', message: 'Permission was not granted in system dialog.' };
+    }
+
+    const currentPrefs = await getNotificationPreferences();
+    const nextPrefs: NotificationPreferences = { ...currentPrefs, enabled: true };
+    await saveNotificationPreferences(nextPrefs);
+
+    try {
+      const registration = await registerDevicePushToken(uid);
+      return { success: true, token: registration.data };
+    } catch (tokenErr) {
+      // System permission granted, but native token registration failed
+      // (e.g. Google Play Services unavailable or running in Expo Go)
+      console.warn('[Rocket notifications] native push token could not be registered:', tokenErr);
+      return {
+        success: true,
+        message: tokenErr instanceof Error ? tokenErr.message : 'Push token registration unavailable on this build.',
+      };
+    }
+  } catch (err) {
+    console.warn('[Rocket notifications] onboarding permission error:', err);
+    return {
+      success: false,
+      reason: 'error',
+      message: err instanceof Error ? err.message : 'Unable to request notification permission.',
+    };
+  }
+}
+
+/**
+ * Handles user declining the notification onboarding prompt ("Not now").
+ * Marks the prompt as seen so the user is never repeatedly bothered.
+ */
+export async function handleNotificationOnboardingDecline(): Promise<void> {
+  await setPromptedForNotifications();
 }
 
 /**

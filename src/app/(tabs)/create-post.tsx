@@ -1,8 +1,10 @@
+import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { router } from 'expo-router';
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
@@ -18,8 +20,6 @@ import { createPost } from '@/services/posts-service';
 import { getProfileColor, getProfileInitials } from '@/services/user-service';
 import {
   RocketAvatar,
-  RocketButton,
-  RocketIconButton,
   RocketPressable,
   RocketScreen,
   RocketText,
@@ -56,9 +56,35 @@ export default function CreatePostScreen() {
       allowsEditing: true,
       quality: 0.85,
     });
-    if (!result.canceled) {
+    if (!result.canceled && result.assets && result.assets.length > 0) {
       setImage(result.assets[0]);
       setError('');
+    }
+  }
+
+  async function handleTakePhoto() {
+    const permission = await ImagePicker.requestCameraPermissionsAsync();
+    if (!permission.granted) {
+      setError('Camera permission is needed to take a photo.');
+      return;
+    }
+    const result = await ImagePicker.launchCameraAsync({
+      base64: true,
+      mediaTypes: ['images'],
+      allowsEditing: true,
+      quality: 0.85,
+    });
+    if (!result.canceled && result.assets && result.assets.length > 0) {
+      setImage(result.assets[0]);
+      setError('');
+    }
+  }
+
+  function handleCancel() {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.push('/(tabs)');
     }
   }
 
@@ -73,7 +99,11 @@ export default function CreatePostScreen() {
       await createPost(user.uid, text, imageUrl);
       setText('');
       setImage(null);
-      router.push('/(tabs)');
+      if (router.canGoBack()) {
+        router.back();
+      } else {
+        router.push('/(tabs)');
+      }
     } catch (publishError) {
       setError(
         publishError instanceof Error
@@ -86,6 +116,8 @@ export default function CreatePostScreen() {
   }
 
   const canPublish = !publishing && (text.trim().length > 0 || image !== null);
+  const imageAspectRatio = image?.width && image?.height ? image.width / image.height : 1;
+  const clampedAspectRatio = Math.max(0.75, Math.min(imageAspectRatio, 1.91));
 
   return (
     <RocketScreen
@@ -93,30 +125,39 @@ export default function CreatePostScreen() {
       edges={['top']}
       scroll={false}>
       {/* Top Header Bar */}
-      <View style={styles.header}>
-        <RocketIconButton
+      <View style={[styles.header, { borderBottomColor: colors.borderSubtle }]}>
+        <RocketPressable
           accessibilityHint="Cancel post creation and go back"
           accessibilityLabel="Cancel"
-          glyph="✕"
-          glyphStyle={styles.cancelGlyph}
-          onPress={() => router.back()}
-          size="md"
-          variant="ghost"
-        />
+          accessibilityRole="button"
+          onPress={handleCancel}
+          style={styles.cancelButton}>
+          <Ionicons color={colors.primaryText} name="close" size={24} />
+        </RocketPressable>
+
         <RocketText style={styles.headerTitle} variant="sectionTitle">
           New post
         </RocketText>
-        <RocketButton
+
+        <RocketPressable
           accessibilityHint="Publish your post to your orbit"
           accessibilityLabel="Publish post"
+          accessibilityRole="button"
           disabled={!canPublish}
-          fullWidth={false}
-          label="Publish"
-          loading={publishing}
           onPress={() => void handlePublish()}
-          size="sm"
-          variant="primary"
-        />
+          style={[
+            styles.publishButton,
+            {
+              backgroundColor: canPublish ? colors.primaryAccent : 'rgba(112, 82, 255, 0.25)',
+              opacity: canPublish ? 1 : 0.6,
+            },
+          ]}>
+          {publishing ? (
+            <ActivityIndicator color="#FFFFFF" size="small" />
+          ) : (
+            <Text style={styles.publishButtonText}>Publish</Text>
+          )}
+        </RocketPressable>
       </View>
 
       <KeyboardAvoidingView
@@ -139,38 +180,48 @@ export default function CreatePostScreen() {
                 <RocketText style={styles.authorName} variant="bodyMedium">
                   {profile.displayName}
                 </RocketText>
-                <RocketText color="secondary" variant="caption">
-                  Sharing to your orbit
-                </RocketText>
+                <View style={styles.audienceBadge}>
+                  <Ionicons color={colors.primaryAccent} name="people-outline" size={12} />
+                  <RocketText color="secondary" style={styles.audienceText} variant="caption">
+                    Orbit · Friends
+                  </RocketText>
+                </View>
               </View>
             </View>
           ) : null}
 
           {/* Text Input Composer */}
-          <TextInput
-            autoCapitalize="sentences"
-            maxLength={1000}
-            multiline
-            onChangeText={(value) => setText(value.slice(0, 1000))}
-            placeholder="Share something with your orbit..."
-            placeholderTextColor={colors.mutedText}
+          <View
             style={[
-              styles.textInput,
-              {
-                color: colors.primaryText,
-                backgroundColor: colors.surface,
-                borderColor: colors.borderSubtle,
-              },
-            ]}
-            textAlignVertical="top"
-            value={text}
-          />
+              styles.inputCard,
+              { backgroundColor: colors.surface, borderColor: colors.borderSubtle },
+            ]}>
+            <TextInput
+              autoCapitalize="sentences"
+              maxLength={1000}
+              multiline
+              onChangeText={(value) => setText(value.slice(0, 1000))}
+              placeholder="What's happening in your orbit? Write a caption..."
+              placeholderTextColor={colors.mutedText}
+              style={[
+                styles.textInput,
+                {
+                  color: colors.primaryText,
+                },
+              ]}
+              textAlignVertical="top"
+              value={text}
+            />
 
-          {/* Character counter */}
-          <View style={styles.metaRow}>
-            <RocketText color="muted" variant="caption">
-              {text.length}/1000
-            </RocketText>
+            {/* Character counter */}
+            <View style={styles.metaRow}>
+              <RocketText
+                color={text.length >= 900 ? 'warning' : 'muted'}
+                style={styles.counterText}
+                variant="caption">
+                {text.length}/1000
+              </RocketText>
+            </View>
           </View>
 
           {/* Media preview or upload button */}
@@ -186,68 +237,109 @@ export default function CreatePostScreen() {
               <Image
                 contentFit="cover"
                 source={image.uri}
-                style={styles.previewImage}
+                style={[styles.previewImage, { aspectRatio: clampedAspectRatio }]}
               />
-              <View style={styles.imageOverlayActions}>
-                <RocketPressable
-                  accessibilityHint="Remove selected image"
-                  accessibilityLabel="Remove photo"
-                  accessibilityRole="button"
-                  onPress={() => setImage(null)}
-                  style={[
-                    styles.removeImageBadge,
-                    { backgroundColor: 'rgba(0, 0, 0, 0.75)' },
-                  ]}>
-                  <Text style={styles.removeIcon}>✕</Text>
-                  <RocketText color="primary" variant="captionBold">
-                    Remove
-                  </RocketText>
-                </RocketPressable>
 
+              {/* Floating action buttons on top of image */}
+              <View style={styles.imageOverlayActions}>
                 <RocketPressable
                   accessibilityHint="Change selected photo"
                   accessibilityLabel="Change photo"
                   accessibilityRole="button"
                   onPress={() => void handlePickImage()}
-                  style={[
-                    styles.changeImageBadge,
-                    { backgroundColor: 'rgba(0, 0, 0, 0.75)' },
-                  ]}>
-                  <Text style={styles.changeIcon}>✎</Text>
-                  <RocketText color="primary" variant="captionBold">
-                    Change
-                  </RocketText>
+                  style={styles.overlayActionBadge}>
+                  <Ionicons color="#FFFFFF" name="swap-horizontal-outline" size={15} />
+                  <Text style={styles.overlayActionText}>Change</Text>
+                </RocketPressable>
+
+                <RocketPressable
+                  accessibilityHint="Remove selected image"
+                  accessibilityLabel="Remove photo"
+                  accessibilityRole="button"
+                  onPress={() => setImage(null)}
+                  style={[styles.overlayActionBadge, styles.removeBadge]}>
+                  <Ionicons color="#FF4D4D" name="trash-outline" size={15} />
+                  <Text style={[styles.overlayActionText, styles.removeText]}>Remove</Text>
                 </RocketPressable>
               </View>
             </View>
           ) : (
-            <RocketPressable
-              accessibilityHint="Choose a photo from your library"
-              accessibilityLabel="Add photo"
-              accessibilityRole="button"
-              onPress={() => void handlePickImage()}
-              style={[
-                styles.addPhotoButton,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.borderSubtle,
-                },
-              ]}>
-              <Text style={[styles.photoGlyph, { color: colors.primaryAccent }]}>
-                📷
-              </Text>
-              <RocketText style={styles.addPhotoText} variant="bodyMedium">
-                Add a photo
+            <View style={styles.attachmentSection}>
+              <RocketText color="secondary" style={styles.attachmentTitle} variant="captionBold">
+                ADD TO YOUR POST
               </RocketText>
-              <RocketText color="muted" variant="caption">
-                PNG or JPEG up to high resolution
-              </RocketText>
-            </RocketPressable>
+
+              <View style={styles.attachmentCardsRow}>
+                {/* Pick from Library */}
+                <RocketPressable
+                  accessibilityHint="Choose a photo from your gallery"
+                  accessibilityLabel="Photo library"
+                  accessibilityRole="button"
+                  onPress={() => void handlePickImage()}
+                  style={[
+                    styles.attachmentCard,
+                    {
+                      backgroundColor: colors.surface,
+                      borderColor: colors.borderSubtle,
+                    },
+                  ]}>
+                  <View
+                    style={[
+                      styles.attachmentIconCircle,
+                      { backgroundColor: 'rgba(112, 82, 255, 0.15)' },
+                    ]}>
+                    <Ionicons color={colors.primaryAccent} name="images-outline" size={22} />
+                  </View>
+                  <RocketText style={styles.attachmentCardTitle} variant="bodyMedium">
+                    Photo Library
+                  </RocketText>
+                  <RocketText color="muted" style={styles.attachmentCardSub} variant="caption">
+                    From gallery
+                  </RocketText>
+                </RocketPressable>
+
+                {/* Take Photo */}
+                <RocketPressable
+                  accessibilityHint="Capture a photo with your camera"
+                  accessibilityLabel="Open camera"
+                  accessibilityRole="button"
+                  onPress={() => void handleTakePhoto()}
+                  style={[
+                    styles.attachmentCard,
+                    {
+                      backgroundColor: colors.surface,
+                      borderColor: colors.borderSubtle,
+                    },
+                  ]}>
+                  <View
+                    style={[
+                      styles.attachmentIconCircle,
+                      { backgroundColor: 'rgba(56, 189, 248, 0.15)' },
+                    ]}>
+                    <Ionicons color="#38BDF8" name="camera-outline" size={22} />
+                  </View>
+                  <RocketText style={styles.attachmentCardTitle} variant="bodyMedium">
+                    Camera
+                  </RocketText>
+                  <RocketText color="muted" style={styles.attachmentCardSub} variant="caption">
+                    Capture photo
+                  </RocketText>
+                </RocketPressable>
+              </View>
+            </View>
           )}
 
           {/* Error notice */}
           {error ? (
-            <View style={styles.errorBox}>
+            <View
+              style={[
+                styles.errorBox,
+                {
+                  backgroundColor: 'rgba(239, 68, 68, 0.12)',
+                  borderColor: 'rgba(239, 68, 68, 0.28)',
+                },
+              ]}>
+              <Ionicons color="#EF4444" name="alert-circle-outline" size={18} />
               <RocketText color="error" style={styles.errorText} variant="caption">
                 {error}
               </RocketText>
@@ -268,41 +360,71 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: SpacingScale.xl,
-    paddingTop: SpacingScale.sm,
+    paddingHorizontal: SpacingScale.lg,
+    paddingTop: SpacingScale.xs,
     paddingBottom: SpacingScale.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  cancelGlyph: {
-    fontSize: 16,
-    fontWeight: '700',
+  cancelButton: {
+    width: 38,
+    height: 38,
+    borderRadius: Radius.full,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   headerTitle: {
     letterSpacing: -0.3,
+  },
+  publishButton: {
+    paddingHorizontal: SpacingScale.lg,
+    paddingVertical: 8,
+    borderRadius: Radius.full,
+    minWidth: 76,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  publishButtonText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
   },
   keyboardContainer: {
     flex: 1,
   },
   scrollContent: {
-    paddingHorizontal: SpacingScale.xl,
-    paddingBottom: SpacingScale.huge,
+    paddingHorizontal: SpacingScale.lg,
+    paddingTop: SpacingScale.md,
+    paddingBottom: 120, // Clearance for floating tab bar
   },
   authorRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: SpacingScale.md,
-    marginBottom: SpacingScale.lg,
+    marginBottom: SpacingScale.md,
   },
   authorInfo: {
     justifyContent: 'center',
+    gap: 2,
   },
   authorName: {
     fontWeight: '700',
   },
-  textInput: {
-    minHeight: 140,
+  audienceBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  audienceText: {
+    fontSize: 12,
+  },
+  inputCard: {
     borderRadius: Radius.lg,
     borderWidth: 1,
-    padding: SpacingScale.lg,
+    padding: SpacingScale.md,
+    marginBottom: SpacingScale.lg,
+  },
+  textInput: {
+    minHeight: 120,
     fontSize: 15,
     lineHeight: 22,
   },
@@ -310,20 +432,21 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'flex-end',
     marginTop: SpacingScale.xs,
-    marginBottom: SpacingScale.md,
+  },
+  counterText: {
+    fontSize: 12,
   },
   imagePreviewContainer: {
     width: '100%',
-    height: 220,
     borderRadius: Radius.lg,
     borderWidth: 1,
     overflow: 'hidden',
     position: 'relative',
-    marginBottom: SpacingScale.md,
+    marginBottom: SpacingScale.lg,
   },
   previewImage: {
     width: '100%',
-    height: '100%',
+    maxHeight: 420,
   },
   imageOverlayActions: {
     position: 'absolute',
@@ -332,52 +455,74 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: SpacingScale.xs,
   },
-  removeImageBadge: {
+  overlayActionBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingVertical: 6,
-    paddingHorizontal: 10,
+    gap: 5,
+    paddingVertical: 7,
+    paddingHorizontal: 12,
     borderRadius: Radius.full,
+    backgroundColor: 'rgba(17, 22, 37, 0.88)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
   },
-  removeIcon: {
+  overlayActionText: {
     color: '#FFFFFF',
     fontSize: 12,
-    fontWeight: '800',
+    fontWeight: '700',
   },
-  changeImageBadge: {
+  removeBadge: {
+    backgroundColor: 'rgba(30, 15, 25, 0.88)',
+    borderColor: 'rgba(239, 68, 68, 0.3)',
+  },
+  removeText: {
+    color: '#FF6B6B',
+  },
+  attachmentSection: {
+    marginBottom: SpacingScale.lg,
+  },
+  attachmentTitle: {
+    fontSize: 11,
+    letterSpacing: 0.8,
+    marginBottom: SpacingScale.sm,
+  },
+  attachmentCardsRow: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: Radius.full,
+    gap: SpacingScale.md,
   },
-  changeIcon: {
-    color: '#FFFFFF',
-    fontSize: 12,
-  },
-  addPhotoButton: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: SpacingScale.xxl,
+  attachmentCard: {
+    flex: 1,
+    padding: SpacingScale.md,
     borderRadius: Radius.lg,
     borderWidth: 1,
-    borderStyle: 'dashed',
-    marginBottom: SpacingScale.md,
+    alignItems: 'center',
+    gap: 4,
   },
-  photoGlyph: {
-    fontSize: 26,
-    marginBottom: SpacingScale.xs,
+  attachmentIconCircle: {
+    width: 44,
+    height: 44,
+    borderRadius: Radius.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 4,
   },
-  addPhotoText: {
+  attachmentCardTitle: {
     fontWeight: '700',
-    marginBottom: 2,
+    fontSize: 13,
+  },
+  attachmentCardSub: {
+    fontSize: 11,
   },
   errorBox: {
-    marginTop: SpacingScale.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SpacingScale.xs,
+    padding: SpacingScale.md,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    marginTop: SpacingScale.xs,
   },
   errorText: {
-    textAlign: 'center',
+    flex: 1,
   },
 });

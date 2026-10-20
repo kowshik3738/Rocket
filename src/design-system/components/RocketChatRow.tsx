@@ -1,6 +1,8 @@
 import React from 'react';
-import { StyleProp, StyleSheet, Text, View, ViewStyle } from 'react-native';
+import { StyleProp, StyleSheet, View, ViewStyle } from 'react-native';
 import { ImageSource } from 'expo-image';
+import { Ionicons } from '@expo/vector-icons';
+
 import { useRocketTheme } from '../hooks/useRocketTheme';
 import { Radius } from '../tokens/radius';
 import { SpacingScale } from '../tokens/spacing';
@@ -24,7 +26,6 @@ export interface RocketChatRowProps {
   onPress: () => void;
   onLongPress?: () => void;
 
-  // Prepared future states (only rendered when real data is provided)
   status?: RocketAvatarStatus;
   unreadCount?: number;
   isTyping?: boolean;
@@ -42,8 +43,8 @@ export interface RocketChatRowProps {
 /**
  * Premium Rocket Orbit Chat Row
  *
- * Designed with high contrast, spacious typography, subtle separators,
- * and snappy native press feedback without clunky outer card borders.
+ * Instagram-inspired dark direct message row with clean typography,
+ * high-contrast accents, vector icons, and snappy native press feedback.
  */
 export function RocketChatRow({
   id: _id,
@@ -73,13 +74,16 @@ export function RocketChatRow({
 
   const resolvedAccessibilityLabel =
     accessibilityLabel ||
-    `${title}${subtitle ? `, ${subtitle}` : ''}${preview ? `, ${preview}` : ''}${time ? `, ${time}` : ''}`;
+    `${title}${subtitle ? `, ${subtitle}` : ''}${preview ? `, ${preview}` : ''}${
+      time ? `, ${time}` : ''
+    }`;
 
   return (
     <View style={styles.container}>
       <RocketPressable
         accessibilityHint={
-          accessibilityHint || (isGroup ? 'Open group conversation' : 'Open direct conversation')
+          accessibilityHint ||
+          (isGroup ? 'Open group conversation' : 'Open direct conversation')
         }
         accessibilityLabel={resolvedAccessibilityLabel}
         accessibilityRole="button"
@@ -89,10 +93,11 @@ export function RocketChatRow({
         pressScale={0.985}
         pressedStyle={{ backgroundColor: colors.surfaceSecondary }}
         style={[styles.row, style]}>
-        {/* Avatar */}
+        {/* Avatar with optional group badge */}
         <View style={styles.avatarWrap}>
           <RocketAvatar
             color={avatarColor}
+            hasOrbit={false}
             size={50}
             source={avatarSource}
             status={status}
@@ -107,16 +112,14 @@ export function RocketChatRow({
                   borderColor: colors.background,
                 },
               ]}>
-              <Text style={[styles.groupIndicatorGlyph, { color: colors.secondaryAccent }]}>
-                👥
-              </Text>
+              <Ionicons color={colors.secondaryAccent} name="people" size={11} />
             </View>
           ) : null}
         </View>
 
         {/* Info Column */}
         <View style={styles.infoCol}>
-          {/* Top Line: Title + Subtitle + Timestamp */}
+          {/* Top Line: Title + Subtitle + Pinned/Muted + Timestamp */}
           <View style={styles.topLine}>
             <View style={styles.titleWrap}>
               <RocketText
@@ -138,40 +141,55 @@ export function RocketChatRow({
               ) : null}
 
               {isPinned ? (
-                <Text style={[styles.statusGlyph, { color: colors.primaryAccent }]}>📌</Text>
+                <Ionicons
+                  color={colors.primaryAccent}
+                  name="pin"
+                  size={12}
+                  style={styles.statusIcon}
+                />
               ) : null}
 
               {isMuted ? (
-                <Text style={[styles.statusGlyph, { color: colors.mutedText }]}>🔇</Text>
+                <Ionicons
+                  color={colors.mutedText}
+                  name="volume-mute"
+                  size={13}
+                  style={styles.statusIcon}
+                />
               ) : null}
             </View>
 
             {time ? (
               <RocketText
                 color={unreadCount && unreadCount > 0 ? 'accent' : 'muted'}
-                style={styles.timeText}
+                style={[
+                  styles.timeText,
+                  unreadCount != null && unreadCount > 0 && styles.timeTextUnread,
+                ]}
                 variant="caption">
                 {time}
               </RocketText>
             ) : null}
           </View>
 
-          {/* Bottom Line: Preview / Typing + Unread Badge */}
+          {/* Bottom Line: Preview / Typing + Delivery + Unread Badge */}
           <View style={styles.bottomLine}>
             <View style={styles.previewWrap}>
               {deliveryStatus ? (
-                <Text
-                  style={[
-                    styles.deliveryGlyph,
-                    {
-                      color:
-                        deliveryStatus === 'seen'
-                          ? colors.secondaryAccent
-                          : colors.mutedText,
-                    },
-                  ]}>
-                  {deliveryStatus === 'seen' || deliveryStatus === 'delivered' ? '✓✓' : '✓'}
-                </Text>
+                <Ionicons
+                  color={
+                    deliveryStatus === 'seen'
+                      ? colors.secondaryAccent
+                      : colors.mutedText
+                  }
+                  name={
+                    deliveryStatus === 'seen' || deliveryStatus === 'delivered'
+                      ? 'checkmark-done'
+                      : 'checkmark'
+                  }
+                  size={13}
+                  style={styles.deliveryIcon}
+                />
               ) : null}
 
               {isTyping ? (
@@ -210,10 +228,7 @@ export function RocketChatRow({
       {/* Subtle Inset Separator */}
       {showSeparator ? (
         <View
-          style={[
-            styles.separator,
-            { backgroundColor: colors.borderSubtle },
-          ]}
+          style={[styles.separator, { backgroundColor: colors.borderSubtle }]}
         />
       ) : null}
     </View>
@@ -227,9 +242,9 @@ const styles = StyleSheet.create({
   },
   row: {
     width: '100%',
-    minHeight: 72,
+    minHeight: 74,
     paddingHorizontal: SpacingScale.lg,
-    paddingVertical: SpacingScale.md,
+    paddingVertical: 12,
     justifyContent: 'center',
   },
   pressableContent: {
@@ -252,14 +267,10 @@ const styles = StyleSheet.create({
     right: -4,
     borderRadius: Radius.full,
     borderWidth: 1.5,
-    paddingHorizontal: 3,
-    paddingVertical: 1,
+    paddingHorizontal: 4,
+    paddingVertical: 2,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  groupIndicatorGlyph: {
-    fontSize: 10,
-    includeFontPadding: false,
   },
   infoCol: {
     flex: 1,
@@ -287,12 +298,15 @@ const styles = StyleSheet.create({
     fontSize: 12,
     letterSpacing: 0,
   },
-  statusGlyph: {
-    fontSize: 11,
+  statusIcon: {
+    marginLeft: 1,
   },
   timeText: {
     fontSize: 11,
     letterSpacing: 0.1,
+  },
+  timeTextUnread: {
+    fontWeight: '700',
   },
   bottomLine: {
     flexDirection: 'row',
@@ -304,7 +318,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     flex: 1,
     marginRight: SpacingScale.sm,
-    gap: 4,
+    gap: 5,
+  },
+  deliveryIcon: {
+    marginRight: 1,
   },
   previewText: {
     fontSize: 13,
@@ -318,15 +335,11 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     fontStyle: 'italic',
   },
-  deliveryGlyph: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
   separator: {
     position: 'absolute',
     bottom: 0,
     left: 80,
     right: SpacingScale.lg,
-    height: 1,
+    height: StyleSheet.hairlineWidth,
   },
 });

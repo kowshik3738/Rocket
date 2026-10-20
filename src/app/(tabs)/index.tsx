@@ -1,26 +1,24 @@
 import { router } from 'expo-router';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   FlatList,
+  Pressable,
   RefreshControl,
   StyleSheet,
   View,
 } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 
 import { useAuth } from '@/providers/auth-provider';
 import { getFriends } from '@/services/social-service';
 import { Post, subscribeToFeed } from '@/services/posts-service';
 import { RocketStoryRail } from '@/components/RocketStoryRail';
-import { getProfileColor, getProfileInitials } from '@/services/user-service';
 import {
-  RocketAvatar,
   RocketBrand,
   RocketButton,
   RocketEmptyState,
-  RocketIconButton,
   RocketLoadingIndicator,
   RocketPostCard,
-  RocketPressable,
   RocketScreen,
   RocketText,
   useRocketTheme,
@@ -30,29 +28,12 @@ import { SpacingScale } from '@/design-system/tokens/spacing';
 export default function FeedScreen() {
   const { profile, user } = useAuth();
   const { colors } = useRocketTheme();
+  const listRef = useRef<FlatList<Post>>(null);
 
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
-
-  // Date and dynamic greeting
-  const todayFormatted = useMemo(() => {
-    return new Date()
-      .toLocaleDateString('en-US', {
-        weekday: 'long',
-        month: 'long',
-        day: 'numeric',
-      })
-      .toUpperCase();
-  }, []);
-
-  const greetingTitle = useMemo(() => {
-    const hour = new Date().getHours();
-    const greeting =
-      hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
-    return `${greeting}, ${profile?.displayName ?? 'Traveler'}`;
-  }, [profile?.displayName]);
 
   const loadFeed = (showRefreshIndicator = false) => {
     if (!user) return () => undefined;
@@ -121,98 +102,16 @@ export default function FeedScreen() {
     );
   }
 
-  const userAvatar = {
-    initials: getProfileInitials(profile.displayName),
-    color: user ? getProfileColor(user.uid) : colors.primaryAccent,
-  };
-
   return (
     <RocketScreen
       contentContainerStyle={styles.screenContent}
       edges={['top']}
       scroll={false}>
       <FlatList
+        ref={listRef}
+        contentContainerStyle={styles.listContent}
         data={posts}
         keyExtractor={(item) => item.postId}
-        renderItem={({ item }) => <RocketPostCard post={item} />}
-        contentContainerStyle={styles.listContent}
-        showsVerticalScrollIndicator={false}
-        refreshControl={
-          <RefreshControl
-            colors={[colors.primaryAccent]}
-            onRefresh={handleRefresh}
-            refreshing={refreshing}
-            tintColor={colors.primaryAccent}
-          />
-        }
-        ListHeaderComponent={
-          <View style={styles.headerContainer}>
-            {/* Top Brand & Actions Bar */}
-            <View style={styles.topBar}>
-              <RocketBrand compact showSpark />
-              <View style={styles.headerActions}>
-                <RocketIconButton
-                  accessibilityHint="Create a new post"
-                  accessibilityLabel="Create post"
-                  glyph="＋"
-                  glyphStyle={styles.createGlyph}
-                  onPress={() => router.push('/create-post')}
-                  size="sm"
-                  variant="filled"
-                />
-                <RocketPressable
-                  accessibilityHint="View your profile"
-                  accessibilityLabel={`Profile, ${profile.displayName}`}
-                  accessibilityRole="button"
-                  hitSlop={6}
-                  onPress={() => router.push('/(tabs)/profile')}
-                  style={styles.avatarPressable}>
-                  <RocketAvatar
-                    hasOrbit={false}
-                    size={36}
-                    source={profile.photoUrl}
-                    user={userAvatar}
-                  />
-                </RocketPressable>
-              </View>
-            </View>
-
-            {/* Greeting & Date */}
-            <View style={styles.greetingSection}>
-              <RocketText
-                color="accent"
-                style={styles.dateEyebrow}
-                variant="captionBold">
-                {todayFormatted}
-              </RocketText>
-              <RocketText
-                color="primary"
-                style={styles.greetingTitle}
-                variant="screenTitle">
-                {greetingTitle}
-              </RocketText>
-              <RocketText
-                color="secondary"
-                style={styles.greetingSubtitle}
-                variant="bodySecondary">
-                Here is what is happening in your orbit.
-              </RocketText>
-            </View>
-
-            {/* Future Stories Slot */}
-            <RocketStoryRail />
-
-            {/* Section Header */}
-            <View style={styles.sectionHeaderRow}>
-              <RocketText
-                color="primary"
-                style={styles.sectionTitle}
-                variant="sectionTitle">
-                Latest from your orbit
-              </RocketText>
-            </View>
-          </View>
-        }
         ListEmptyComponent={
           loading ? (
             <View style={styles.stateContainer}>
@@ -258,6 +157,83 @@ export default function FeedScreen() {
             />
           )
         }
+        ListFooterComponent={
+          posts.length > 0 ? (
+            <View style={styles.footerContainer}>
+              <Ionicons color={colors.primaryAccent} name="sparkles" size={16} />
+              <RocketText color="muted" style={styles.footerText} variant="caption">
+                You're all caught up in orbit
+              </RocketText>
+            </View>
+          ) : null
+        }
+        ListHeaderComponent={
+          <View style={styles.headerContainer}>
+            {/* Top Bar: Brand + Activity + DMs */}
+            <View style={styles.topBar}>
+              <Pressable
+                accessibilityHint="Scroll to the top of feed"
+                accessibilityLabel="Rocket home, tap to scroll to top"
+                accessibilityRole="button"
+                hitSlop={8}
+                onPress={() => {
+                  listRef.current?.scrollToOffset({ offset: 0, animated: true });
+                }}>
+                <RocketBrand compact showSpark />
+              </Pressable>
+
+              <View style={styles.headerActions}>
+                <Pressable
+                  accessibilityHint="View activity and friend requests"
+                  accessibilityLabel="Activity and requests"
+                  accessibilityRole="button"
+                  hitSlop={8}
+                  onPress={() => router.push('/friends')}
+                  style={[
+                    styles.headerIconButton,
+                    { backgroundColor: colors.surfaceSecondary },
+                  ]}>
+                  <Ionicons color={colors.primaryText} name="heart-outline" size={21} />
+                </Pressable>
+
+                <Pressable
+                  accessibilityHint="Open direct messages"
+                  accessibilityLabel="Direct messages"
+                  accessibilityRole="button"
+                  hitSlop={8}
+                  onPress={() => router.push('/(tabs)/chats')}
+                  style={[
+                    styles.headerIconButton,
+                    { backgroundColor: colors.surfaceSecondary },
+                  ]}>
+                  <Ionicons
+                    color={colors.primaryText}
+                    name="paper-plane-outline"
+                    size={19}
+                  />
+                </Pressable>
+              </View>
+            </View>
+
+            {/* Stories Rail */}
+            <RocketStoryRail />
+
+            {/* Subtle Divider */}
+            <View
+              style={[styles.feedDivider, { backgroundColor: colors.borderSubtle }]}
+            />
+          </View>
+        }
+        refreshControl={
+          <RefreshControl
+            colors={[colors.primaryAccent]}
+            onRefresh={handleRefresh}
+            refreshing={refreshing}
+            tintColor={colors.primaryAccent}
+          />
+        }
+        renderItem={({ item }) => <RocketPostCard post={item} />}
+        showsVerticalScrollIndicator={false}
       />
     </RocketScreen>
   );
@@ -269,55 +245,46 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   listContent: {
-    paddingHorizontal: SpacingScale.xl,
-    paddingBottom: SpacingScale.huge,
+    paddingHorizontal: 0,
+    paddingBottom: 110,
   },
   headerContainer: {
-    paddingTop: SpacingScale.sm,
-    marginBottom: SpacingScale.lg,
+    paddingTop: SpacingScale.xs,
+    marginBottom: SpacingScale.xs,
   },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: SpacingScale.xl,
+    paddingHorizontal: SpacingScale.lg,
+    paddingBottom: SpacingScale.xs,
   },
   headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: SpacingScale.md,
+    gap: SpacingScale.sm + 2,
   },
-  createGlyph: {
-    fontSize: 20,
-    fontWeight: '700',
-  },
-  avatarPressable: {
-    borderRadius: 999,
-  },
-  greetingSection: {
-    marginBottom: SpacingScale.xl,
-  },
-  dateEyebrow: {
-    marginBottom: SpacingScale.xs,
-    letterSpacing: 1.2,
-  },
-  greetingTitle: {
-    fontSize: 26,
-    lineHeight: 32,
-    letterSpacing: -0.6,
-  },
-  greetingSubtitle: {
-    marginTop: SpacingScale.xs,
-    lineHeight: 20,
-  },
-  sectionHeaderRow: {
-    flexDirection: 'row',
+  headerIconButton: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingBottom: SpacingScale.xs,
+    justifyContent: 'center',
   },
-  sectionTitle: {
-    letterSpacing: -0.3,
+  feedDivider: {
+    height: StyleSheet.hairlineWidth,
+    marginTop: SpacingScale.xs,
+    marginBottom: SpacingScale.md,
+  },
+  footerContainer: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexDirection: 'row',
+    gap: 8,
+    paddingVertical: SpacingScale.xl,
+  },
+  footerText: {
+    letterSpacing: 0.2,
   },
   stateContainer: {
     alignItems: 'center',
@@ -338,6 +305,7 @@ const styles = StyleSheet.create({
   emptyActions: {
     gap: SpacingScale.sm,
     width: '100%',
+    paddingHorizontal: SpacingScale.xl,
   },
   secondaryCta: {
     marginTop: SpacingScale.xs,

@@ -4,6 +4,10 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Brand, Field, PrimaryButton, Screen, colors } from '@/components/rocket-ui';
 import { useAuth } from '@/providers/auth-provider';
+import {
+  handleNotificationOnboardingAccept,
+  handleNotificationOnboardingDecline,
+} from '@/services/notification-service';
 import { validateUsername } from '@/services/user-service';
 
 export default function CompleteAccountScreen() {
@@ -14,6 +18,7 @@ export default function CompleteAccountScreen() {
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [googleAccount, setGoogleAccount] = useState(true);
+  const [step, setStep] = useState<'form' | 'notifications'>('form');
 
   async function handleCreateAccount() {
     setError('');
@@ -40,9 +45,13 @@ export default function CompleteAccountScreen() {
       await completeGoogleAccount(username, password);
       setPassword('');
       setConfirmPassword('');
-      router.replace('/(tabs)');
+      // Transition to notification permission onboarding before entering the app
+      setStep('notifications');
     } catch (setupError) {
-      const message = setupError instanceof Error ? setupError.message : 'Unable to complete your account. Please try again.';
+      const message =
+        setupError instanceof Error
+          ? setupError.message
+          : 'Unable to complete your account. Please try again.';
       if (/must be completed with the Google account/i.test(message)) {
         setGoogleAccount(false);
       }
@@ -52,16 +61,111 @@ export default function CompleteAccountScreen() {
     }
   }
 
+  async function handleEnableNotifications() {
+    if (!user) {
+      router.replace('/(tabs)');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await handleNotificationOnboardingAccept(user.uid);
+    } catch (notifError) {
+      console.warn('[Rocket notifications] onboarding error:', notifError);
+    } finally {
+      setSubmitting(false);
+      router.replace('/(tabs)');
+    }
+  }
+
+  async function handleSkipNotifications() {
+    await handleNotificationOnboardingDecline();
+    router.replace('/(tabs)');
+  }
+
   async function handleSignOut() {
     setSubmitting(true);
     try {
       await signOut();
       router.replace('/sign-in');
     } catch (signOutError) {
-      setError(signOutError instanceof Error ? signOutError.message : 'Unable to sign out. Please try again.');
+      setError(
+        signOutError instanceof Error
+          ? signOutError.message
+          : 'Unable to sign out. Please try again.',
+      );
     } finally {
       setSubmitting(false);
     }
+  }
+
+  if (step === 'notifications') {
+    return (
+      <Screen>
+        <View style={page.container}>
+          <Brand />
+          <View style={notifStyles.iconWrap}>
+            <Text style={notifStyles.icon}>🔔</Text>
+          </View>
+          <Text style={page.title}>Never Miss a Moment</Text>
+          <Text style={page.subtitle}>
+            Stay in your orbit. Enable notifications to get instant alerts for messages, incoming
+            calls, and social activity.
+          </Text>
+
+          <View style={notifStyles.featureList}>
+            <View style={notifStyles.featureRow}>
+              <View style={notifStyles.featureIconWrap}>
+                <Text style={notifStyles.featureIcon}>💬</Text>
+              </View>
+              <View style={notifStyles.featureTextWrap}>
+                <Text style={notifStyles.featureTitle}>Messages & Groups</Text>
+                <Text style={notifStyles.featureDesc}>
+                  Instant alerts for private conversations and group updates.
+                </Text>
+              </View>
+            </View>
+
+            <View style={notifStyles.featureRow}>
+              <View style={notifStyles.featureIconWrap}>
+                <Text style={notifStyles.featureIcon}>📞</Text>
+              </View>
+              <View style={notifStyles.featureTextWrap}>
+                <Text style={notifStyles.featureTitle}>Voice & Video Calls</Text>
+                <Text style={notifStyles.featureDesc}>
+                  Hear your phone ring so you never miss a friend calling you.
+                </Text>
+              </View>
+            </View>
+
+            <View style={notifStyles.featureRow}>
+              <View style={notifStyles.featureIconWrap}>
+                <Text style={notifStyles.featureIcon}>✨</Text>
+              </View>
+              <View style={notifStyles.featureTextWrap}>
+                <Text style={notifStyles.featureTitle}>Social Activity</Text>
+                <Text style={notifStyles.featureDesc}>
+                  Instant updates for friend requests, accepted connections, and likes.
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          <View style={notifStyles.actions}>
+            <PrimaryButton
+              disabled={submitting}
+              label={submitting ? 'Enabling notifications...' : 'Enable Notifications'}
+              onPress={() => void handleEnableNotifications()}
+            />
+            <Pressable
+              disabled={submitting}
+              onPress={() => void handleSkipNotifications()}
+              style={notifStyles.skipButton}>
+              <Text style={notifStyles.skipText}>Not now</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Screen>
+    );
   }
 
   return (
@@ -103,4 +207,74 @@ const page = StyleSheet.create({
   error: { color: colors.accent, fontSize: 13, lineHeight: 19 },
   signOut: { alignItems: 'center', padding: 14, marginTop: 12 },
   signOutText: { color: colors.accent, fontSize: 14, fontWeight: '800' },
+});
+
+const notifStyles = StyleSheet.create({
+  iconWrap: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: 'rgba(112, 82, 255, 0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 36,
+    alignSelf: 'center',
+  },
+  icon: {
+    fontSize: 28,
+  },
+  featureList: {
+    width: '100%',
+    marginTop: 28,
+    gap: 14,
+  },
+  featureRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    backgroundColor: '#111625',
+    padding: 14,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#1E283D',
+  },
+  featureIconWrap: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: '#182033',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  featureIcon: {
+    fontSize: 18,
+  },
+  featureTextWrap: {
+    flex: 1,
+    gap: 2,
+  },
+  featureTitle: {
+    color: colors.text,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  featureDesc: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  actions: {
+    width: '100%',
+    marginTop: 28,
+    gap: 8,
+  },
+  skipButton: {
+    alignItems: 'center',
+    padding: 14,
+  },
+  skipText: {
+    color: colors.textSecondary,
+    fontSize: 14,
+    fontWeight: '700',
+  },
 });

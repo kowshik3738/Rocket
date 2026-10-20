@@ -12,7 +12,7 @@ test('Signed-out users cannot read protected profiles', async () => {
     firestore: {
       host: '127.0.0.1',
       port: 8080,
-      rules: readFileSync('firestore.rules', 'utf8'),
+      rules: readFileSync(process.env.FIRESTORE_RULES_FILE || 'firestore.rules', 'utf8'),
     },
   });
 

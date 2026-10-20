@@ -6,15 +6,23 @@ import {
   Animated,
   Modal,
   Pressable,
+  Share,
   StyleProp,
   StyleSheet,
-  Text,
   View,
   ViewStyle,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Ionicons } from '@expo/vector-icons';
+import { Timestamp } from 'firebase/firestore';
 
 import { useAuth } from '@/providers/auth-provider';
-import { deletePost, Post, setLikeState, subscribeToPostStats } from '@/services/posts-service';
+import {
+  deletePost,
+  Post,
+  setLikeState,
+  subscribeToPostStats,
+} from '@/services/posts-service';
 import { getProfileColor, getProfileInitials } from '@/services/user-service';
 import { Radius } from '../tokens/radius';
 import { SpacingScale } from '../tokens/spacing';
@@ -22,12 +30,28 @@ import { useRocketTheme } from '../hooks/useRocketTheme';
 import { useReducedMotion } from '../hooks/useReducedMotion';
 import { RocketAvatar } from './RocketAvatar';
 import { RocketIconButton } from './RocketIconButton';
-import { RocketPressable } from './RocketPressable';
 import { RocketText } from './RocketText';
 
 export interface RocketPostCardProps {
   post: Post;
   style?: StyleProp<ViewStyle>;
+}
+
+function formatPostTime(timestamp: Timestamp | null): string {
+  if (!timestamp) return 'Just now';
+  const now = Date.now();
+  const diffSec = Math.floor((now - timestamp.toMillis()) / 1000);
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return timestamp.toDate().toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+  });
 }
 
 export function RocketPostCard({ post, style }: RocketPostCardProps) {
@@ -45,6 +69,8 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
   const [photoViewerVisible, setPhotoViewerVisible] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [error, setError] = useState('');
+  const [isSaved, setIsSaved] = useState(false);
+  const [captionExpanded, setCaptionExpanded] = useState(false);
 
   const photoTapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingLike = useRef<{ liked: boolean; count: number } | null>(null);
@@ -53,6 +79,7 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
 
   const heartScale = useRef(new Animated.Value(0.6)).current;
   const heartOpacity = useRef(new Animated.Value(0)).current;
+  const likeBtnScale = useRef(new Animated.Value(1)).current;
 
   const avatar = {
     initials: getProfileInitials(post.author.displayName),
@@ -85,6 +112,55 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
     );
   }, [post, user?.uid]);
 
+  // Load saved post state from AsyncStorage
+  useEffect(() => {
+    if (!user) return;
+    void AsyncStorage.getItem(`@rocket_saved_posts_${user.uid}`).then((stored) => {
+      if (stored) {
+        try {
+          const ids: string[] = JSON.parse(stored);
+          setIsSaved(ids.includes(post.postId));
+        } catch {
+          // ignore corrupted storage
+        }
+      }
+    });
+  }, [post.postId, user?.uid]);
+
+  const handleToggleSave = async () => {
+    if (!user) return;
+    const nextSaved = !isSaved;
+    setIsSaved(nextSaved);
+    try {
+      const stored = await AsyncStorage.getItem(`@rocket_saved_posts_${user.uid}`);
+      let ids: string[] = stored ? JSON.parse(stored) : [];
+      if (nextSaved) {
+        if (!ids.includes(post.postId)) ids.push(post.postId);
+      } else {
+        ids = ids.filter((id) => id !== post.postId);
+      }
+      await AsyncStorage.setItem(
+        `@rocket_saved_posts_${user.uid}`,
+        JSON.stringify(ids)
+      );
+    } catch (saveErr) {
+      console.warn('Failed to save bookmark state', saveErr);
+    }
+  };
+
+  const handleShare = async () => {
+    try {
+      await Share.share({
+        message: post.text
+          ? `${post.author.displayName} on Rocket: "${post.text}"`
+          : `Check out ${post.author.displayName}'s post on Rocket!`,
+        url: post.imageUrl || undefined,
+      });
+    } catch (shareErr) {
+      console.warn('Failed to share post', shareErr);
+    }
+  };
+
   async function syncDesiredLike() {
     if (!user || likeSyncRunning.current) return;
     likeSyncRunning.current = true;
@@ -109,15 +185,34 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
           likeCount: Math.max(0, current.likeCount + (failedDesired ? -1 : 1)),
         }));
       }
-      setError(likeError instanceof Error ? likeError.message : 'Could not update your like.');
+      setError(
+        likeError instanceof Error ? likeError.message : 'Could not update your like.'
+      );
     } finally {
       likeSyncRunning.current = false;
       setLikeBusy(false);
     }
   }
 
+  function triggerLikeBtnBounce() {
+    if (reducedMotion) return;
+    Animated.sequence([
+      Animated.timing(likeBtnScale, {
+        toValue: 1.35,
+        duration: 100,
+        useNativeDriver: true,
+      }),
+      Animated.timing(likeBtnScale, {
+        toValue: 1,
+        duration: 120,
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }
+
   function requestLikeState(nextLiked: boolean) {
     if (!user) return;
+    triggerLikeBtnBounce();
     desiredLike.current = nextLiked;
     pendingLike.current = { liked: nextLiked, count: stats.likeCount };
     setStats((current) => ({
@@ -125,7 +220,8 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
       likedByViewer: nextLiked,
       likeCount: Math.max(
         0,
-        current.likeCount + (nextLiked === current.likedByViewer ? 0 : nextLiked ? 1 : -1)
+        current.likeCount +
+          (nextLiked === current.likedByViewer ? 0 : nextLiked ? 1 : -1)
       ),
     }));
     setError('');
@@ -189,7 +285,7 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
     photoTapTimer.current = setTimeout(() => {
       photoTapTimer.current = null;
       setPhotoViewerVisible(true);
-    }, 180);
+    }, 200);
   }
 
   async function handleDelete() {
@@ -199,7 +295,11 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
     try {
       await deletePost(post.postId);
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : 'Could not delete this post.');
+      setError(
+        deleteError instanceof Error
+          ? deleteError.message
+          : 'Could not delete this post.'
+      );
     } finally {
       setDeleteBusy(false);
     }
@@ -213,11 +313,47 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
     ]);
   }
 
-  const time = post.createdAt
-    ? post.createdAt
-        .toDate()
-        .toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
-    : 'Just now';
+  const handleMoreOptions = () => {
+    const isAuthor = user?.uid === post.authorUid;
+    const options: Array<{
+      text: string;
+      style?: 'default' | 'cancel' | 'destructive';
+      onPress?: () => void;
+    }> = [];
+
+    if (isAuthor) {
+      options.push({
+        text: 'Delete post',
+        style: 'destructive',
+        onPress: () => confirmDelete(),
+      });
+    } else {
+      options.push({
+        text: 'Report post',
+        style: 'destructive',
+        onPress: () => {
+          Alert.alert(
+            'Post Reported',
+            'Thank you for looking out for our community. We will review this post.'
+          );
+        },
+      });
+    }
+
+    options.push({
+      text: 'Share post',
+      onPress: () => void handleShare(),
+    });
+
+    options.push({
+      text: 'Cancel',
+      style: 'cancel',
+    });
+
+    Alert.alert('Post Options', undefined, options);
+  };
+
+  const time = formatPostTime(post.createdAt);
 
   function handleAuthorPress() {
     const route =
@@ -228,7 +364,6 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
   }
 
   const isTextOnly = !post.imageUrl;
-  const isAuthor = user?.uid === post.authorUid;
 
   return (
     <View
@@ -240,7 +375,7 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
         },
         style,
       ]}>
-      {/* Author Header */}
+      {/* 1. Refined Author Header */}
       <View style={styles.header}>
         <Pressable
           accessibilityHint="Go to user profile"
@@ -251,7 +386,7 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
           style={styles.authorRow}>
           <RocketAvatar
             hasOrbit={false}
-            size={40}
+            size={36}
             source={post.author.photoUrl}
             user={avatar}
           />
@@ -272,40 +407,38 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
           </View>
         </Pressable>
 
-        {isAuthor ? (
-          <RocketIconButton
-            accessibilityHint="Delete your post"
-            accessibilityLabel="Post options"
-            disabled={deleteBusy}
-            glyph="⋯"
-            glyphStyle={styles.menuGlyph}
-            onPress={confirmDelete}
-            size="sm"
-            variant="ghost"
+        <Pressable
+          accessibilityHint="View post options"
+          accessibilityLabel="Post options"
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={handleMoreOptions}
+          style={styles.menuButton}>
+          <Ionicons
+            color={colors.secondaryText}
+            name="ellipsis-horizontal"
+            size={18}
           />
-        ) : null}
+        </Pressable>
       </View>
 
-      {/* Post Text / Caption */}
-      {post.text ? (
-        <View style={styles.textContainer}>
-          <RocketText
-            color="primary"
-            style={isTextOnly ? styles.textOnlyPost : styles.captionText}
-            variant={isTextOnly ? 'bodyMedium' : 'body'}>
+      {/* 2. Text-only Body (if post has no photo) */}
+      {isTextOnly && post.text ? (
+        <View style={styles.textOnlyContainer}>
+          <RocketText color="primary" style={styles.textOnlyPost} variant="bodyMedium">
             {post.text}
           </RocketText>
         </View>
       ) : null}
 
-      {/* Post Photo Media */}
+      {/* 3. Edge-to-Edge Media Container (if post has a photo) */}
       {post.imageUrl ? (
         <Pressable
           accessibilityHint="Double tap to like, single tap to open full screen"
           accessibilityLabel="Post photo"
           accessibilityRole="imagebutton"
           onPress={handlePhotoPress}
-          style={styles.imageContainer}>
+          style={[styles.imageContainer, { backgroundColor: colors.surfaceSecondary }]}>
           <Image
             contentFit="cover"
             onLoad={({ source }) =>
@@ -315,82 +448,176 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
             style={[
               styles.image,
               {
-                aspectRatio: Math.max(0.75, Math.min(1.9, photoSize.width / photoSize.height)),
+                aspectRatio: Math.max(
+                  0.75,
+                  Math.min(1.91, photoSize.width / photoSize.height)
+                ),
               },
             ]}
           />
-          <Animated.Text
+          {/* Double-tap Floating Heart Feedback */}
+          <Animated.View
             pointerEvents="none"
             style={[
-              styles.heartFeedback,
+              styles.heartFeedbackWrap,
               {
-                color: colors.highlight,
                 opacity: heartOpacity,
                 transform: [{ scale: heartScale }],
               },
             ]}>
-            ♥
-          </Animated.Text>
+            <Ionicons
+              color={colors.highlight}
+              name="heart"
+              size={86}
+              style={styles.heartShadow}
+            />
+          </Animated.View>
         </Pressable>
       ) : null}
 
-      {/* Interaction Controls */}
+      {/* 4. Elegant Action Bar (Like, Comment, Share, Save) */}
       <View style={styles.actionsBar}>
-        <RocketPressable
-          accessibilityHint={stats.likedByViewer ? 'Unlike this post' : 'Like this post'}
-          accessibilityLabel={`Like, ${stats.likeCount} likes`}
-          accessibilityRole="button"
-          accessibilityState={{ selected: stats.likedByViewer }}
-          hitSlop={6}
-          onPress={handleLike}
-          style={[
-            styles.actionPill,
-            stats.likedByViewer && {
-              backgroundColor: colors.highlightSubtle,
-            },
-          ]}>
-          <Text
-            style={[
-              styles.actionGlyph,
-              {
-                color: stats.likedByViewer ? colors.highlight : colors.secondaryText,
-              },
-            ]}>
-            {stats.likedByViewer ? '♥' : '♡'}
-          </Text>
-          <RocketText
-            color={stats.likedByViewer ? 'highlight' : 'secondary'}
-            style={styles.actionCount}
-            variant="caption">
-            {stats.likeCount}
-          </RocketText>
-        </RocketPressable>
+        <View style={styles.actionsLeft}>
+          {/* Like Button */}
+          <Pressable
+            accessibilityHint={
+              stats.likedByViewer ? 'Unlike this post' : 'Like this post'
+            }
+            accessibilityLabel={`Like, ${stats.likeCount} likes`}
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={handleLike}
+            style={styles.actionBtn}>
+            <Animated.View style={{ transform: [{ scale: likeBtnScale }] }}>
+              <Ionicons
+                color={stats.likedByViewer ? colors.highlight : colors.primaryText}
+                name={stats.likedByViewer ? 'heart' : 'heart-outline'}
+                size={25}
+              />
+            </Animated.View>
+          </Pressable>
 
-        <RocketPressable
-          accessibilityHint="View comments on this post"
-          accessibilityLabel={`Comments, ${stats.commentCount} comments`}
+          {/* Comment Button */}
+          <Pressable
+            accessibilityHint="Comment on this post"
+            accessibilityLabel={`Comments, ${stats.commentCount} comments`}
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => router.push(`/post/${post.postId}/comments`)}
+            style={styles.actionBtn}>
+            <Ionicons
+              color={colors.primaryText}
+              name="chatbubble-outline"
+              size={23}
+            />
+          </Pressable>
+
+          {/* Share Button */}
+          <Pressable
+            accessibilityHint="Share this post"
+            accessibilityLabel="Share post"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => void handleShare()}
+            style={styles.actionBtn}>
+            <Ionicons
+              color={colors.primaryText}
+              name="paper-plane-outline"
+              size={22}
+            />
+          </Pressable>
+        </View>
+
+        {/* Bookmark / Save Button */}
+        <Pressable
+          accessibilityHint={
+            isSaved ? 'Remove from saved posts' : 'Save post to your collection'
+          }
+          accessibilityLabel={isSaved ? 'Saved' : 'Save post'}
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={() => void handleToggleSave()}
+          style={styles.actionBtn}>
+          <Ionicons
+            color={isSaved ? colors.primaryAccent : colors.primaryText}
+            name={isSaved ? 'bookmark' : 'bookmark-outline'}
+            size={23}
+          />
+        </Pressable>
+      </View>
+
+      {/* 5. Engagement Counts & Instagram-style Captions */}
+      <View style={styles.detailsContainer}>
+        {/* Likes Count */}
+        {stats.likeCount > 0 ? (
+          <RocketText
+            color="primary"
+            style={styles.likesCountText}
+            variant="captionBold">
+            {stats.likeCount === 1
+              ? '1 like'
+              : `${stats.likeCount.toLocaleString()} likes`}
+          </RocketText>
+        ) : null}
+
+        {/* Photo Caption with Author Name */}
+        {!isTextOnly && post.text ? (
+          <View style={styles.captionRow}>
+            <RocketText
+              color="primary"
+              numberOfLines={captionExpanded ? undefined : 2}
+              style={styles.captionText}
+              variant="body">
+              <RocketText
+                color="primary"
+                onPress={handleAuthorPress}
+                style={styles.captionAuthor}
+                variant="bodyMedium">
+                {post.author.username || post.author.displayName}{' '}
+              </RocketText>
+              {post.text}
+            </RocketText>
+            {post.text.length > 90 && !captionExpanded ? (
+              <Pressable
+                hitSlop={6}
+                onPress={() => setCaptionExpanded(true)}
+                style={styles.morePressable}>
+                <RocketText color="muted" style={styles.moreText} variant="caption">
+                  more
+                </RocketText>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* Comments Prompt */}
+        <Pressable
+          accessibilityHint="View or add comments"
           accessibilityRole="button"
           hitSlop={6}
           onPress={() => router.push(`/post/${post.postId}/comments`)}
-          style={styles.actionPill}>
-          <Text style={[styles.actionGlyph, { color: colors.secondaryText }]}>💬</Text>
-          <RocketText
-            color="secondary"
-            style={styles.actionCount}
-            variant="caption">
-            {stats.commentCount}
+          style={styles.commentsLink}>
+          <RocketText color="secondary" variant="caption">
+            {stats.commentCount > 0
+              ? `View all ${stats.commentCount} comments`
+              : 'Add a comment...'}
           </RocketText>
-        </RocketPressable>
+        </Pressable>
+
+        {/* Relative Timestamp */}
+        <RocketText color="muted" style={styles.timestampText} variant="caption">
+          {time}
+        </RocketText>
+
+        {/* Error Notice */}
+        {error ? (
+          <RocketText color="error" style={styles.errorNotice} variant="caption">
+            {error}
+          </RocketText>
+        ) : null}
       </View>
 
-      {/* Inline Error Notice */}
-      {error ? (
-        <RocketText color="error" style={styles.errorNotice} variant="caption">
-          {error}
-        </RocketText>
-      ) : null}
-
-      {/* Full-screen Photo Viewer Modal */}
+      {/* 6. Full-screen Photo Viewer Modal */}
       <Modal
         animationType="fade"
         onRequestClose={() => setPhotoViewerVisible(false)}
@@ -423,7 +650,7 @@ const styles = StyleSheet.create({
   card: {
     borderRadius: Radius.xl,
     borderWidth: 1,
-    padding: SpacingScale.lg,
+    marginHorizontal: 10,
     marginBottom: SpacingScale.lg,
     overflow: 'hidden',
   },
@@ -431,12 +658,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 12,
   },
   authorRow: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: SpacingScale.sm + 2,
+    gap: 10,
   },
   authorInfo: {
     flex: 1,
@@ -447,73 +676,102 @@ const styles = StyleSheet.create({
     letterSpacing: -0.2,
   },
   authorMeta: {
-    marginTop: 2,
+    marginTop: 1,
     letterSpacing: 0,
   },
-  menuGlyph: {
-    fontSize: 20,
-    fontWeight: '800',
+  menuButton: {
+    padding: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  textContainer: {
-    marginTop: SpacingScale.sm + 2,
-  },
-  captionText: {
-    lineHeight: 22,
-    letterSpacing: -0.1,
+  textOnlyContainer: {
+    paddingHorizontal: 14,
+    paddingBottom: 12,
   },
   textOnlyPost: {
     fontSize: 16,
-    lineHeight: 24,
+    lineHeight: 23,
     letterSpacing: -0.2,
-    paddingVertical: SpacingScale.xs,
   },
   imageContainer: {
     width: '100%',
-    borderRadius: Radius.lg,
-    overflow: 'hidden',
-    marginTop: SpacingScale.md,
     position: 'relative',
     justifyContent: 'center',
     alignItems: 'center',
+    overflow: 'hidden',
   },
   image: {
     width: '100%',
-    maxHeight: 480,
-    borderRadius: Radius.lg,
+    maxHeight: 520,
   },
-  heartFeedback: {
+  heartFeedbackWrap: {
     position: 'absolute',
-    fontSize: 84,
-    textShadowColor: 'rgba(0, 0, 0, 0.45)',
-    textShadowOffset: { width: 0, height: 2 },
-    textShadowRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  heartShadow: {
+    shadowColor: 'rgba(0, 0, 0, 0.65)',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.5,
+    shadowRadius: 12,
+    elevation: 8,
   },
   actionsBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: SpacingScale.md,
-    marginTop: SpacingScale.md,
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    paddingBottom: 6,
   },
-  actionPill: {
+  actionsLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingVertical: 6,
-    paddingHorizontal: 12,
-    borderRadius: Radius.full,
-    minHeight: 36,
+    gap: 16,
   },
-  actionGlyph: {
-    fontSize: 17,
-    fontWeight: '700',
-    includeFontPadding: false,
+  actionBtn: {
+    paddingVertical: 4,
+    paddingHorizontal: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  actionCount: {
+  detailsContainer: {
+    paddingHorizontal: 14,
+    paddingBottom: 14,
+    gap: 4,
+  },
+  likesCountText: {
     fontWeight: '700',
     fontSize: 13,
   },
+  captionRow: {
+    marginTop: 1,
+  },
+  captionText: {
+    fontSize: 14,
+    lineHeight: 20,
+    letterSpacing: -0.1,
+  },
+  captionAuthor: {
+    fontWeight: '700',
+    letterSpacing: -0.1,
+  },
+  morePressable: {
+    marginTop: 2,
+  },
+  moreText: {
+    fontSize: 12,
+  },
+  commentsLink: {
+    marginTop: 2,
+  },
+  timestampText: {
+    fontSize: 11,
+    marginTop: 2,
+    letterSpacing: 0.1,
+  },
   errorNotice: {
-    marginTop: SpacingScale.sm,
+    marginTop: 4,
   },
   viewerContainer: {
     flex: 1,

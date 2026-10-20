@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { FlatList, StyleSheet, View } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
+import { LinearGradient } from 'expo-linear-gradient';
+import { Ionicons } from '@expo/vector-icons';
+
 import { useAuth } from '@/providers/auth-provider';
 import {
   fetchOwnActiveStories,
@@ -8,7 +11,7 @@ import {
   getStoryViewerReceipt,
 } from '@/services/stories-service';
 import { subscribeToChatPreferences } from '@/services/chat-management-service';
-import { getProfileInitials, getProfileColor, getUserProfile } from '@/services/user-service';
+import { getProfileColor, getProfileInitials, getUserProfile } from '@/services/user-service';
 import { RocketAvatar, RocketPressable, RocketText, useRocketTheme } from '@/design-system';
 import { SpacingScale } from '@/design-system/tokens/spacing';
 
@@ -16,90 +19,109 @@ export function RocketStoryRail() {
   const { user, profile } = useAuth();
   const router = useRouter();
   const { colors } = useRocketTheme();
-  
+
   const [hasOwnStory, setHasOwnStory] = useState(false);
-  const [friendStories, setFriendStories] = useState<{
-    uid: string;
-    storyState: 'unseen' | 'seen' | 'unknown';
-    name: string;
-    photoUrl?: string;
-  }[]>([]);
+  const [friendStories, setFriendStories] = useState<
+    {
+      uid: string;
+      storyState: 'unseen' | 'seen' | 'unknown';
+      name: string;
+      photoUrl?: string;
+    }[]
+  >([]);
   const [mutedUids, setMutedUids] = useState<Set<string>>(new Set());
 
-  useFocusEffect(useCallback(() => {
-    if (!user) return;
-    let active = true;
-    setFriendStories((current) => current.map((story) => ({ ...story, storyState: 'unknown' })));
-    void Promise.all([
-      fetchOwnActiveStories(user.uid),
-      fetchStoryDiscoveryRail(user.uid),
-    ])
-      .then(async ([ownStories, discoveryDocs]) => {
-        const storiesByAuthor = new Map<string, typeof discoveryDocs>();
-        for (const story of discoveryDocs) {
-          const authorStories = storiesByAuthor.get(story.authorUid) ?? [];
-          authorStories.push(story);
-          storiesByAuthor.set(story.authorUid, authorStories);
-        }
+  useFocusEffect(
+    useCallback(() => {
+      if (!user) return;
+      let active = true;
+      setFriendStories((current) =>
+        current.map((story) => ({ ...story, storyState: 'unknown' }))
+      );
 
-        const friendEntries = await Promise.all(
-          Array.from(storiesByAuthor, async ([uid, authorStories]) => {
-            const receipts = await Promise.allSettled(
-              authorStories.map((story) => getStoryViewerReceipt(story.id, user.uid)),
-            );
-            const failedReceiptReads = receipts.filter((result) => result.status === 'rejected');
-            if (failedReceiptReads.length > 0) {
-              console.warn('[Rocket stories] some own viewer receipts could not be read', {
-                authorUid: uid,
-                failedCount: failedReceiptReads.length,
+      void Promise.all([
+        fetchOwnActiveStories(user.uid),
+        fetchStoryDiscoveryRail(user.uid),
+      ])
+        .then(async ([ownStories, discoveryDocs]) => {
+          const storiesByAuthor = new Map<string, typeof discoveryDocs>();
+          for (const story of discoveryDocs) {
+            const authorStories = storiesByAuthor.get(story.authorUid) ?? [];
+            authorStories.push(story);
+            storiesByAuthor.set(story.authorUid, authorStories);
+          }
+
+          const friendEntries = await Promise.all(
+            Array.from(storiesByAuthor, async ([uid, authorStories]) => {
+              const receipts = await Promise.allSettled(
+                authorStories.map((story) => getStoryViewerReceipt(story.id, user.uid))
+              );
+              const failedReceiptReads = receipts.filter(
+                (result) => result.status === 'rejected'
+              );
+              if (failedReceiptReads.length > 0) {
+                console.warn(
+                  '[Rocket stories] some own viewer receipts could not be read',
+                  {
+                    authorUid: uid,
+                    failedCount: failedReceiptReads.length,
+                  }
+                );
+              }
+              const allViewed = receipts.every(
+                (result) => result.status === 'fulfilled' && result.value
+              );
+              const hasUnseen = receipts.some(
+                (result) => result.status === 'fulfilled' && !result.value
+              );
+              const userProf = await getUserProfile(uid).catch((error) => {
+                console.warn(
+                  '[Rocket stories] failed to load story author profile',
+                  { authorUid: uid, error }
+                );
+                return null;
               });
-            }
-            const allViewed = receipts.every(
-              (result) => result.status === 'fulfilled' && result.value,
-            );
-            const hasUnseen = receipts.some(
-              (result) => result.status === 'fulfilled' && !result.value,
-            );
-            const profile = await getUserProfile(uid).catch((error) => {
-              console.warn('[Rocket stories] failed to load story author profile', { authorUid: uid, error });
-              return null;
-            });
-            return {
-              uid,
-              storyState: failedReceiptReads.length > 0
-                ? 'unknown' as const
-                : allViewed
-                  ? 'seen' as const
-                  : hasUnseen
-                    ? 'unseen' as const
-                    : 'unknown' as const,
-              name: profile?.displayName?.split(' ')[0] || 'Friend',
-              photoUrl: profile?.photoUrl,
-            };
-          }),
-        );
+              return {
+                uid,
+                storyState:
+                  failedReceiptReads.length > 0
+                    ? ('unknown' as const)
+                    : allViewed
+                      ? ('seen' as const)
+                      : hasUnseen
+                        ? ('unseen' as const)
+                        : ('unknown' as const),
+                name: userProf?.displayName?.split(' ')[0] || 'Friend',
+                photoUrl: userProf?.photoUrl,
+              };
+            })
+          );
 
-        if (active) {
-          setHasOwnStory(ownStories.length > 0);
-          setFriendStories(friendEntries);
-        }
-      })
-      .catch((error) => {
-        console.warn('[Rocket stories] failed to refresh story rail', error);
-        if (active) {
-          setFriendStories((current) => current.map((story) => ({ ...story, storyState: 'unknown' })));
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [user]));
+          if (active) {
+            setHasOwnStory(ownStories.length > 0);
+            setFriendStories(friendEntries);
+          }
+        })
+        .catch((error) => {
+          console.warn('[Rocket stories] failed to refresh story rail', error);
+          if (active) {
+            setFriendStories((current) =>
+              current.map((story) => ({ ...story, storyState: 'unknown' }))
+            );
+          }
+        });
+
+      return () => {
+        active = false;
+      };
+    }, [user])
+  );
 
   useEffect(() => {
     if (!user) return;
     const unsub = subscribeToChatPreferences(user.uid, (prefs) => {
       const muted = new Set<string>();
-      Object.values(prefs).forEach(p => {
+      Object.values(prefs).forEach((p) => {
         if (p.mutedStories && p.chatId) muted.add(p.chatId);
       });
       setMutedUids(muted);
@@ -111,7 +133,10 @@ export function RocketStoryRail() {
 
   const renderYourStory = () => (
     <RocketPressable
-      style={styles.itemContainer}
+      accessibilityHint={hasOwnStory ? 'View your active story' : 'Create a new story'}
+      accessibilityLabel={hasOwnStory ? 'Your story' : 'Add story'}
+      accessibilityRole="button"
+      hitSlop={6}
       onPress={() => {
         if (hasOwnStory) {
           router.push(`/story/${user.uid}` as any);
@@ -119,65 +144,141 @@ export function RocketStoryRail() {
           router.push('/story-create' as any);
         }
       }}
-    >
+      style={styles.itemContainer}>
       <View style={styles.avatarWrapper}>
-        <RocketAvatar
-          hasOrbit={hasOwnStory}
-          size={56}
-          source={profile.photoUrl}
-          initials={getProfileInitials(profile.displayName)}
-          color={getProfileColor(user.uid)}
-          style={hasOwnStory ? {} : { borderColor: 'transparent', borderWidth: 2 }}
-        />
-        {!hasOwnStory && (
-          <View style={[styles.addBadge, { backgroundColor: colors.primaryAccent, borderColor: colors.background }]}>
-            <RocketText style={styles.addGlyph} variant="captionBold">+</RocketText>
+        {hasOwnStory ? (
+          <LinearGradient
+            colors={['#7052FF', '#A855F7', '#FF3E83']}
+            end={{ x: 1, y: 1 }}
+            start={{ x: 0, y: 0 }}
+            style={styles.gradientRing}>
+            <View style={[styles.avatarGap, { backgroundColor: colors.background }]}>
+              <RocketAvatar
+                color={getProfileColor(user.uid)}
+                hasOrbit={false}
+                initials={getProfileInitials(profile.displayName)}
+                size={54}
+                source={profile.photoUrl}
+              />
+            </View>
+          </LinearGradient>
+        ) : (
+          <View style={[styles.createRing, { borderColor: colors.borderSubtle }]}>
+            <View style={[styles.avatarGap, { backgroundColor: colors.background }]}>
+              <RocketAvatar
+                color={getProfileColor(user.uid)}
+                hasOrbit={false}
+                initials={getProfileInitials(profile.displayName)}
+                size={54}
+                source={profile.photoUrl}
+              />
+            </View>
+            <View
+              style={[
+                styles.addBadge,
+                {
+                  backgroundColor: colors.primaryAccent,
+                  borderColor: colors.background,
+                },
+              ]}>
+              <Ionicons color="#FFFFFF" name="add" size={13} />
+            </View>
           </View>
         )}
       </View>
-      <RocketText variant="caption" color="secondary" style={styles.nameLabel} numberOfLines={1}>
+      <RocketText
+        color="secondary"
+        numberOfLines={1}
+        style={styles.nameLabel}
+        variant="caption">
         Your story
       </RocketText>
     </RocketPressable>
   );
 
-  const renderFriendStory = ({ item }: { item: { uid: string; storyState: 'unseen' | 'seen' | 'unknown'; name: string; photoUrl?: string } }) => (
-    <RocketPressable
-      accessibilityLabel={`${item.name}'s story${item.storyState === 'unseen' ? ', unseen' : item.storyState === 'seen' ? ', viewed' : ', view status unavailable'}`}
-      accessibilityRole="button"
-      style={styles.itemContainer}
-      onPress={() => router.push(`/story/${item.uid}` as any)}
-    >
-      <RocketAvatar
-        hasOrbit={true}
-        size={56}
-        source={item.photoUrl}
-        initials={getProfileInitials(item.name)}
-        color={getProfileColor(item.uid)}
-        style={{
-          borderColor: item.storyState === 'unseen'
-            ? colors.primaryAccent
+  const renderFriendStory = ({
+    item,
+  }: {
+    item: {
+      uid: string;
+      storyState: 'unseen' | 'seen' | 'unknown';
+      name: string;
+      photoUrl?: string;
+    };
+  }) => {
+    const isUnseen = item.storyState === 'unseen';
+
+    return (
+      <RocketPressable
+        accessibilityHint={`View stories from ${item.name}`}
+        accessibilityLabel={`${item.name}'s story${
+          isUnseen
+            ? ', unseen'
             : item.storyState === 'seen'
-              ? colors.border
-              : colors.secondaryAccent,
-        }}
-      />
-      <RocketText variant="caption" color="primary" style={styles.nameLabel} numberOfLines={1}>
-        {item.name}
-      </RocketText>
-    </RocketPressable>
-  );
+              ? ', viewed'
+              : ', view status unavailable'
+        }`}
+        accessibilityRole="button"
+        hitSlop={6}
+        onPress={() => router.push(`/story/${item.uid}` as any)}
+        style={styles.itemContainer}>
+        {isUnseen ? (
+          <LinearGradient
+            colors={['#7052FF', '#A855F7', '#FF3E83']}
+            end={{ x: 1, y: 1 }}
+            start={{ x: 0, y: 0 }}
+            style={styles.gradientRing}>
+            <View style={[styles.avatarGap, { backgroundColor: colors.background }]}>
+              <RocketAvatar
+                color={getProfileColor(item.uid)}
+                hasOrbit={false}
+                initials={getProfileInitials(item.name)}
+                size={54}
+                source={item.photoUrl}
+              />
+            </View>
+          </LinearGradient>
+        ) : (
+          <View
+            style={[
+              styles.seenRing,
+              {
+                borderColor:
+                  item.storyState === 'seen' ? colors.border : colors.borderSubtle,
+              },
+            ]}>
+            <View style={[styles.avatarGap, { backgroundColor: colors.background }]}>
+              <RocketAvatar
+                color={getProfileColor(item.uid)}
+                hasOrbit={false}
+                initials={getProfileInitials(item.name)}
+                size={54}
+                source={item.photoUrl}
+              />
+            </View>
+          </View>
+        )}
+        <RocketText
+          color={isUnseen ? 'primary' : 'secondary'}
+          numberOfLines={1}
+          style={styles.nameLabel}
+          variant="caption">
+          {item.name}
+        </RocketText>
+      </RocketPressable>
+    );
+  };
 
   return (
     <View style={styles.railContainer}>
       <FlatList
-        horizontal
-        showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.listContent}
-        data={friendStories.filter(s => !mutedUids.has(s.uid))}
-        keyExtractor={item => item.uid}
-        renderItem={renderFriendStory}
+        data={friendStories.filter((s) => !mutedUids.has(s.uid))}
+        horizontal
+        keyExtractor={(item) => item.uid}
         ListHeaderComponent={renderYourStory}
+        renderItem={renderFriendStory}
+        showsHorizontalScrollIndicator={false}
       />
     </View>
   );
@@ -185,40 +286,72 @@ export function RocketStoryRail() {
 
 const styles = StyleSheet.create({
   railContainer: {
-    paddingVertical: SpacingScale.sm,
-    marginBottom: SpacingScale.md,
+    paddingVertical: SpacingScale.xs,
+    marginBottom: SpacingScale.sm,
   },
   listContent: {
-    paddingHorizontal: SpacingScale.xl,
+    paddingHorizontal: SpacingScale.lg,
     gap: SpacingScale.md,
   },
   itemContainer: {
     alignItems: 'center',
-    width: 72,
+    width: 68,
     gap: SpacingScale.xs,
   },
   avatarWrapper: {
     position: 'relative',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gradientRing: {
+    width: 66,
+    height: 66,
+    borderRadius: 33,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  seenRing: {
+    width: 66,
+    height: 66,
+    borderRadius: 33,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  createRing: {
+    width: 66,
+    height: 66,
+    borderRadius: 33,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  avatarGap: {
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   addBadge: {
     position: 'absolute',
-    bottom: -2,
-    right: -2,
+    bottom: 0,
+    right: 0,
     width: 20,
     height: 20,
     borderRadius: 10,
     borderWidth: 2,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  addGlyph: {
-    color: '#FFF',
-    fontSize: 14,
-    lineHeight: 14,
-    marginTop: -1, // optical adjustment
+    elevation: 3,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.3,
+    shadowRadius: 2,
   },
   nameLabel: {
     textAlign: 'center',
     fontSize: 11,
+    letterSpacing: -0.1,
   },
 });

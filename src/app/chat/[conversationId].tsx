@@ -24,6 +24,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Ionicons } from '@expo/vector-icons';
 
 import { RocketChatSearchBar } from '@/components/RocketChatSearchBar';
 import { RocketForwardPickerModal } from '@/components/RocketForwardPickerModal';
@@ -1363,15 +1364,15 @@ export default function ChatScreen() {
         />
       ) : (
         <View style={[styles.header, { borderBottomColor: colors.borderSubtle }]}>
-          <RocketIconButton
+          <Pressable
             accessibilityHint="Go back to messages"
             accessibilityLabel="Go back"
-            glyph="‹"
-            glyphStyle={styles.backGlyph}
+            accessibilityRole="button"
+            hitSlop={8}
             onPress={() => router.back()}
-            size="sm"
-            variant="ghost"
-          />
+            style={styles.backButtonWrap}>
+            <Ionicons color={colors.primaryText} name="chevron-back" size={24} />
+          </Pressable>
 
           <View style={styles.headerInfo}>
             <RocketAvatar
@@ -1441,37 +1442,45 @@ export default function ChatScreen() {
 
           {/* Header Actions Slot: Search + Voice Call + Video Call */}
           <View style={styles.headerActions}>
-            <RocketIconButton
+            <Pressable
               accessibilityHint="Search messages in this conversation"
               accessibilityLabel="Search messages"
-              glyph="🔍"
-              glyphStyle={styles.searchGlyph}
+              accessibilityRole="button"
+              hitSlop={8}
               onPress={handleOpenSearch}
-              size="md"
-              variant="filled"
-            />
+              style={[styles.headerActionBtn, { backgroundColor: colors.surfaceSecondary }]}>
+              <Ionicons color={colors.primaryText} name="search-outline" size={18} />
+            </Pressable>
             {!isSelfChat ? (
               <>
-                <RocketIconButton
+                <Pressable
                   accessibilityHint="Start a voice call with this friend"
                   accessibilityLabel="Start voice call"
+                  accessibilityRole="button"
                   disabled={startingCall || isVoiceRecordingActive || isFriend === false || isBlockedByUser}
-                  glyph={startingCall ? '…' : '☎'}
-                  glyphStyle={styles.callGlyph}
+                  hitSlop={8}
                   onPress={() => void handleStartVoiceCall()}
-                  size="md"
-                  variant="filled"
-                />
-                <RocketIconButton
+                  style={[styles.headerActionBtn, { backgroundColor: colors.surfaceSecondary }]}>
+                  {startingCall ? (
+                    <RocketLoadingIndicator size="small" />
+                  ) : (
+                    <Ionicons color={colors.primaryText} name="call-outline" size={18} />
+                  )}
+                </Pressable>
+                <Pressable
                   accessibilityHint="Start a video call with this friend"
                   accessibilityLabel="Start video call"
+                  accessibilityRole="button"
                   disabled={startingVideoCall || isVoiceRecordingActive || isFriend === false || isBlockedByUser}
-                  glyph={startingVideoCall ? '…' : '📹'}
-                  glyphStyle={styles.callGlyph}
+                  hitSlop={8}
                   onPress={() => void handleStartVideoCall()}
-                  size="md"
-                  variant="filled"
-                />
+                  style={[styles.headerActionBtn, { backgroundColor: colors.surfaceSecondary }]}>
+                  {startingVideoCall ? (
+                    <RocketLoadingIndicator size="small" />
+                  ) : (
+                    <Ionicons color={colors.primaryText} name="videocam-outline" size={19} />
+                  )}
+                </Pressable>
               </>
             ) : null}
           </View>
@@ -1538,18 +1547,15 @@ export default function ChatScreen() {
                           borderColor: colors.borderSubtle,
                         },
                       ]}>
-                      <Text
-                        style={[
-                          styles.callHistoryIcon,
-                          {
-                            color:
-                              message.callOutcome === 'completed'
-                                ? colors.success
-                                : colors.emergency,
-                          },
-                        ]}>
-                        ☎
-                      </Text>
+                      <Ionicons
+                        color={
+                          message.callOutcome === 'completed'
+                            ? colors.success
+                            : colors.emergency
+                        }
+                        name="call"
+                        size={13}
+                      />
                       <RocketText
                         color="secondary"
                         style={styles.callHistoryText}
@@ -1619,13 +1625,12 @@ export default function ChatScreen() {
                     ]}>
                     {message.deletedAt ? (
                       <View style={styles.deletedContentRow}>
-                        <Text
-                          style={[
-                            styles.deletedIcon,
-                            { color: mine ? 'rgba(255, 255, 255, 0.75)' : colors.mutedText },
-                          ]}>
-                          ⊘
-                        </Text>
+                        <Ionicons
+                          color={mine ? 'rgba(255, 255, 255, 0.75)' : colors.mutedText}
+                          name="ban-outline"
+                          size={13}
+                          style={styles.deletedIcon}
+                        />
                         <Text
                           style={[
                             styles.deletedText,
@@ -1639,17 +1644,12 @@ export default function ChatScreen() {
                         {/* Forwarded Indicator */}
                         {message.forwarded ? (
                           <View style={styles.forwardedIndicatorRow}>
-                            <Text
-                              style={[
-                                styles.forwardedGlyph,
-                                {
-                                  color: mine
-                                    ? 'rgba(255, 255, 255, 0.75)'
-                                    : colors.mutedText,
-                                },
-                              ]}>
-                              ↗
-                            </Text>
+                            <Ionicons
+                              color={mine ? 'rgba(255, 255, 255, 0.75)' : colors.mutedText}
+                              name="arrow-redo"
+                              size={12}
+                              style={styles.forwardedGlyph}
+                            />
                             <Text
                               style={[
                                 styles.forwardedLabel,
@@ -1742,19 +1742,17 @@ export default function ChatScreen() {
                                     : colors.surfaceTertiary,
                                 },
                               ]}>
-                              <Text
-                                style={[
-                                  styles.viewOnceIcon,
-                                  {
-                                    color: mine
-                                      ? '#FFFFFF'
-                                      : message.viewedAt
-                                        ? colors.mutedText
-                                        : colors.primaryAccent,
-                                  },
-                                ]}>
-                                {message.viewedAt ? '✓' : '◉'}
-                              </Text>
+                              <Ionicons
+                                color={
+                                  mine
+                                    ? '#FFFFFF'
+                                    : message.viewedAt
+                                      ? colors.mutedText
+                                      : colors.primaryAccent
+                                }
+                                name={message.viewedAt ? 'checkmark' : 'eye-outline'}
+                                size={16}
+                              />
                             </View>
                             <View style={styles.viewOnceTextGroup}>
                               <Text
@@ -1827,13 +1825,11 @@ export default function ChatScreen() {
                                     : colors.surfaceSecondary,
                                 },
                               ]}>
-                              <Text
-                                style={[
-                                  styles.fileIcon,
-                                  { color: mine ? '#FFFFFF' : colors.primaryAccent },
-                                ]}>
-                                ▣
-                              </Text>
+                              <Ionicons
+                                color={mine ? '#FFFFFF' : colors.primaryAccent}
+                                name="document-text"
+                                size={18}
+                              />
                             </View>
                             <View style={styles.fileInfo}>
                               <RocketSearchHighlightText
@@ -1935,13 +1931,21 @@ export default function ChatScreen() {
                         <View style={styles.statusTickWrap}>
                           {message.seenAt ? (
                             <View style={styles.seenStatusGroup}>
-                              <Text style={[styles.statusTick, styles.statusTickSeen]}>✓✓</Text>
+                              <Ionicons color="#38BDF8" name="checkmark-done" size={14} />
                               <Text style={styles.statusTickSpark}>✦</Text>
                             </View>
                           ) : message.deliveredAt ? (
-                            <Text style={[styles.statusTick, styles.statusTickDelivered]}>✓✓</Text>
+                            <Ionicons
+                              color="rgba(255, 255, 255, 0.85)"
+                              name="checkmark-done"
+                              size={14}
+                            />
                           ) : (
-                            <Text style={[styles.statusTick, styles.statusTickSent]}>✓</Text>
+                            <Ionicons
+                              color="rgba(255, 255, 255, 0.65)"
+                              name="checkmark"
+                              size={13}
+                            />
                           )}
                         </View>
                       ) : null}
@@ -2295,16 +2299,16 @@ export default function ChatScreen() {
                 },
               ]}>
               {!isVoiceRecordingActive ? (
-                <RocketIconButton
+                <Pressable
                   accessibilityHint="Add photo, video, or document"
                   accessibilityLabel="Add attachment"
+                  accessibilityRole="button"
                   disabled={sending || !!editingMessage}
-                  glyph="＋"
-                  glyphStyle={styles.attachmentGlyph}
+                  hitSlop={8}
                   onPress={handlePickAttachment}
-                  size="md"
-                  variant="filled"
-                />
+                  style={[styles.composerIconButton, { backgroundColor: colors.surfaceSecondary }]}>
+                  <Ionicons color={colors.primaryText} name="add" size={22} />
+                </Pressable>
               ) : null}
 
               <TextInput
@@ -2334,18 +2338,33 @@ export default function ChatScreen() {
                   onActiveChange={setIsVoiceRecordingActive}
                 />
               ) : (
-                <RocketIconButton
+                <Pressable
                   accessibilityHint={editingMessage ? 'Save edited message' : 'Send your message'}
                   accessibilityLabel={editingMessage ? 'Save edit' : 'Send message'}
+                  accessibilityRole="button"
                   disabled={
                     (!text.trim() && selectedMedia.length === 0 && !selectedFile) || sending
                   }
-                  glyph={sending ? '…' : editingMessage ? '✓' : '↑'}
-                  glyphStyle={styles.sendGlyph}
+                  hitSlop={8}
                   onPress={() => void handleSend()}
-                  size="md"
-                  variant="accent"
-                />
+                  style={[
+                    styles.composerSendButton,
+                    {
+                      backgroundColor: colors.primaryAccent,
+                      opacity:
+                        (!text.trim() && selectedMedia.length === 0 && !selectedFile) || sending
+                          ? 0.5
+                          : 1,
+                    },
+                  ]}>
+                  {sending ? (
+                    <RocketLoadingIndicator size="small" />
+                  ) : editingMessage ? (
+                    <Ionicons color="#FFFFFF" name="checkmark" size={18} />
+                  ) : (
+                    <Ionicons color="#FFFFFF" name="arrow-up" size={18} />
+                  )}
+                </Pressable>
               )}
             </View>
           </View>
@@ -2411,7 +2430,12 @@ export default function ChatScreen() {
                   }
                 }}
                 style={styles.actionRow}>
-                <Text style={[styles.actionRowIcon, { color: colors.primaryAccent }]}>↩</Text>
+                <Ionicons
+                  color={colors.primaryAccent}
+                  name="arrow-undo-outline"
+                  size={18}
+                  style={styles.actionRowIcon}
+                />
                 <Text style={[styles.actionRowText, { color: colors.primaryText }]}>Reply</Text>
               </Pressable>
 
@@ -2435,7 +2459,12 @@ export default function ChatScreen() {
                     }
                   }}
                   style={styles.actionRow}>
-                  <Text style={[styles.actionRowIcon, { color: colors.highlight }]}>✎</Text>
+                  <Ionicons
+                    color={colors.highlight}
+                    name="pencil-outline"
+                    size={17}
+                    style={styles.actionRowIcon}
+                  />
                   <Text style={[styles.actionRowText, { color: colors.primaryText }]}>Edit</Text>
                 </Pressable>
               ) : null}
@@ -2453,7 +2482,12 @@ export default function ChatScreen() {
                     }
                   }}
                   style={styles.actionRow}>
-                  <Text style={[styles.actionRowIcon, { color: colors.error }]}>🗑</Text>
+                  <Ionicons
+                    color={colors.error}
+                    name="trash-outline"
+                    size={17}
+                    style={styles.actionRowIcon}
+                  />
                   <Text style={[styles.actionRowText, { color: colors.error }]}>
                     Delete for everyone
                   </Text>
@@ -2475,7 +2509,12 @@ export default function ChatScreen() {
                     }
                   }}
                   style={styles.actionRow}>
-                  <Text style={[styles.actionRowIcon, { color: colors.primaryAccent }]}>↗</Text>
+                  <Ionicons
+                    color={colors.primaryAccent}
+                    name="arrow-redo-outline"
+                    size={18}
+                    style={styles.actionRowIcon}
+                  />
                   <Text style={[styles.actionRowText, { color: colors.primaryText }]}>Forward</Text>
                 </Pressable>
               ) : null}
@@ -2588,6 +2627,19 @@ const styles = StyleSheet.create({
     paddingHorizontal: SpacingScale.md,
     paddingVertical: SpacingScale.sm,
     borderBottomWidth: 1,
+  },
+  backButtonWrap: {
+    padding: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 2,
+  },
+  headerActionBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   backGlyph: {
     fontSize: 28,
@@ -2709,13 +2761,13 @@ const styles = StyleSheet.create({
     maxWidth: '80%',
     paddingHorizontal: 14,
     paddingVertical: 9,
-    borderRadius: Radius.lg,
+    borderRadius: 18,
   },
   mineBubble: {
-    borderBottomRightRadius: Radius.xs,
+    borderBottomRightRadius: 4,
   },
   theirBubble: {
-    borderBottomLeftRadius: Radius.xs,
+    borderBottomLeftRadius: 4,
     borderWidth: 1,
   },
   messageText: {
@@ -2951,17 +3003,31 @@ const styles = StyleSheet.create({
     paddingTop: SpacingScale.sm,
     borderTopWidth: 1,
   },
+  composerIconButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  composerSendButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   attachmentGlyph: {
     fontSize: 22,
     lineHeight: 22,
   },
   composerInput: {
     flex: 1,
-    minHeight: 44,
+    minHeight: 42,
     maxHeight: 110,
-    borderRadius: Radius.lg,
+    borderRadius: 22,
     borderWidth: 1,
-    paddingHorizontal: SpacingScale.md + 2,
+    paddingHorizontal: 16,
     paddingVertical: 10,
     fontSize: 15,
     lineHeight: 20,

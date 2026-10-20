@@ -1,9 +1,20 @@
 import { router } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
-import { Alert, FlatList, ListRenderItem, StyleSheet, Text, View } from 'react-native';
+import {
+  Alert,
+  FlatList,
+  ListRenderItem,
+  Pressable,
+  StyleSheet,
+  TextInput,
+  View,
+} from 'react-native';
 import { Timestamp } from 'firebase/firestore';
+import { Ionicons } from '@expo/vector-icons';
 
 import { RocketChatActionSheet } from '@/components/RocketChatActionSheet';
+import { NotificationPromptModal } from '@/components/NotificationPromptModal';
+import { hasPromptedForNotifications } from '@/services/notification-service';
 import {
   Radius,
   RocketAvatar,
@@ -13,7 +24,6 @@ import {
   RocketCard,
   RocketChatRow,
   RocketEmptyState,
-  RocketIconButton,
   RocketLoadingIndicator,
   RocketPressable,
   RocketScreen,
@@ -85,9 +95,27 @@ export default function ChatsScreen() {
   const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [error, setError] = useState('');
   const [activeFilter, setActiveFilter] = useState<FilterType>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isSearchFocused, setIsSearchFocused] = useState(false);
 
   // Action sheet state
   const [selectedItem, setSelectedItem] = useState<UnifiedChatItem | null>(null);
+
+  // One-time friendly notification permission prompt for existing users
+  const [showNotificationPrompt, setShowNotificationPrompt] = useState(false);
+
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    void hasPromptedForNotifications().then((alreadyPrompted) => {
+      if (active && !alreadyPrompted) {
+        setShowNotificationPrompt(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [user]);
 
   const loading = !conversationsLoaded || !groupsLoaded;
 
@@ -156,12 +184,16 @@ export default function ChatsScreen() {
 
   const totalArchivedCount = archivedDirectCount + archivedGroupCount;
 
-  const visibleDirectCount = conversations.filter((c) => !preferences[c.id]?.deleted && !preferences[c.id]?.archived).length;
-  const visibleGroupCount = groups.filter((g) => !preferences[g.id]?.deleted && !preferences[g.id]?.archived).length;
+  const visibleDirectCount = conversations.filter(
+    (c) => !preferences[c.id]?.deleted && !preferences[c.id]?.archived
+  ).length;
+  const visibleGroupCount = groups.filter(
+    (g) => !preferences[g.id]?.deleted && !preferences[g.id]?.archived
+  ).length;
   const totalVisibleCount = visibleDirectCount + visibleGroupCount;
 
   // Ordered list: Pinned non-archived first, then normal non-archived, each sorted by sortTime desc.
-  const items: UnifiedChatItem[] = useMemo(() => {
+  const allItems: UnifiedChatItem[] = useMemo(() => {
     const pinnedList: UnifiedChatItem[] = [];
     const normalList: UnifiedChatItem[] = [];
 
@@ -184,7 +216,11 @@ export default function ChatsScreen() {
 
     if (activeFilter === 'all' || activeFilter === 'direct') {
       for (const conversation of conversations) {
-        if (conversation.otherUser && !preferences[conversation.id]?.archived && !preferences[conversation.id]?.deleted) {
+        if (
+          conversation.otherUser &&
+          !preferences[conversation.id]?.archived &&
+          !preferences[conversation.id]?.deleted
+        ) {
           const item: UnifiedChatItem = {
             kind: 'conversation',
             conversation,
@@ -204,6 +240,24 @@ export default function ChatsScreen() {
 
     return [...pinnedList, ...normalList];
   }, [activeFilter, groups, conversations, preferences]);
+
+  // Filter by local search query if typed
+  const items: UnifiedChatItem[] = useMemo(() => {
+    const clean = searchQuery.trim().toLowerCase();
+    if (!clean) return allItems;
+
+    return allItems.filter((item) => {
+      if (item.kind === 'group') {
+        return item.group.name.toLowerCase().includes(clean);
+      }
+      const other = item.conversation.otherUser;
+      if (!other) return false;
+      return (
+        other.displayName.toLowerCase().includes(clean) ||
+        other.username.toLowerCase().includes(clean)
+      );
+    });
+  }, [allItems, searchQuery]);
 
   const showFilters = visibleGroupCount > 0 && visibleDirectCount > 0;
 
@@ -325,11 +379,12 @@ export default function ChatsScreen() {
 
     return (
       <RocketChatRow
+        avatarColor={getProfileColor(otherUser.uid)}
+        avatarSource={otherUser.photoUrl}
         avatarUser={{
           initials: getProfileInitials(otherUser.displayName),
           color: getProfileColor(otherUser.uid),
         }}
-        avatarSource={otherUser.photoUrl}
         id={conversation.id}
         isGroup={false}
         isMuted={Boolean(pref?.muted)}
@@ -350,23 +405,25 @@ export default function ChatsScreen() {
       <RocketBrand compact showSpark />
 
       <View style={styles.headerActions}>
-        <RocketIconButton
+        <Pressable
           accessibilityHint="Create a new group conversation"
           accessibilityLabel="Create group"
-          glyph="👥"
+          accessibilityRole="button"
+          hitSlop={8}
           onPress={() => router.push('/group/create')}
-          size="md"
-          variant="filled"
-        />
+          style={[styles.headerIconButton, { backgroundColor: colors.surfaceSecondary }]}>
+          <Ionicons color={colors.primaryText} name="people-outline" size={19} />
+        </Pressable>
 
-        <RocketIconButton
+        <Pressable
           accessibilityHint="Select a friend to message"
           accessibilityLabel="Start conversation"
-          glyph="＋"
+          accessibilityRole="button"
+          hitSlop={8}
           onPress={() => router.push('/friends')}
-          size="md"
-          variant="accent"
-        />
+          style={[styles.headerIconButton, { backgroundColor: colors.surfaceSecondary }]}>
+          <Ionicons color={colors.primaryText} name="create-outline" size={19} />
+        </Pressable>
 
         <RocketPressable
           accessibilityHint="Go to your profile screen"
@@ -376,7 +433,7 @@ export default function ChatsScreen() {
           onPress={() => router.push('/profile')}
           style={styles.profileButton}>
           <RocketAvatar
-            hasOrbit
+            hasOrbit={false}
             size={36}
             source={profile?.photoUrl}
             user={currentUserAvatar}
@@ -406,6 +463,47 @@ export default function ChatsScreen() {
         </RocketText>
       </View>
 
+      {/* Rounded Instagram-Style Search Bar */}
+      <View
+        style={[
+          styles.searchBar,
+          {
+            backgroundColor: colors.surfaceSecondary,
+            borderColor: isSearchFocused ? colors.primaryAccent : colors.borderSubtle,
+          },
+        ]}>
+        <Ionicons
+          color={isSearchFocused ? colors.primaryAccent : colors.secondaryText}
+          name="search"
+          size={18}
+          style={styles.searchIcon}
+        />
+        <TextInput
+          autoCapitalize="none"
+          autoCorrect={false}
+          onBlur={() => setIsSearchFocused(false)}
+          onChangeText={setSearchQuery}
+          onFocus={() => setIsSearchFocused(true)}
+          placeholder="Search conversations..."
+          placeholderTextColor={colors.mutedText}
+          returnKeyType="search"
+          selectionColor={colors.primaryAccent}
+          style={[styles.searchInput, { color: colors.primaryText }]}
+          value={searchQuery}
+        />
+        {searchQuery.length > 0 ? (
+          <Pressable
+            accessibilityHint="Clear search query"
+            accessibilityLabel="Clear search"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => setSearchQuery('')}
+            style={styles.clearButton}>
+            <Ionicons color={colors.secondaryText} name="close-circle" size={18} />
+          </Pressable>
+        ) : null}
+      </View>
+
       {showFilters ? (
         <View style={styles.filterBar}>
           <RocketPressable
@@ -418,7 +516,7 @@ export default function ChatsScreen() {
               activeFilter === 'all'
                 ? {
                     backgroundColor: colors.surfaceSecondary,
-                    borderColor: colors.borderFocus,
+                    borderColor: colors.primaryAccent,
                   }
                 : {
                     backgroundColor: 'transparent',
@@ -443,7 +541,7 @@ export default function ChatsScreen() {
               activeFilter === 'direct'
                 ? {
                     backgroundColor: colors.surfaceSecondary,
-                    borderColor: colors.borderFocus,
+                    borderColor: colors.primaryAccent,
                   }
                 : {
                     backgroundColor: 'transparent',
@@ -468,7 +566,7 @@ export default function ChatsScreen() {
               activeFilter === 'groups'
                 ? {
                     backgroundColor: colors.surfaceSecondary,
-                    borderColor: colors.borderFocus,
+                    borderColor: colors.primaryAccent,
                   }
                 : {
                     backgroundColor: 'transparent',
@@ -503,7 +601,7 @@ export default function ChatsScreen() {
                 styles.archivedIconWrap,
                 { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderSubtle },
               ]}>
-              <Text style={styles.archivedGlyph}>📦</Text>
+              <Ionicons color={colors.primaryAccent} name="archive-outline" size={17} />
             </View>
             <View style={styles.archivedTextWrap}>
               <RocketText color="primary" variant="bodyMedium">
@@ -514,9 +612,7 @@ export default function ChatsScreen() {
               </RocketText>
             </View>
           </View>
-          <RocketText color="muted" style={styles.archivedChevron} variant="bodyMedium">
-            ›
-          </RocketText>
+          <Ionicons color={colors.mutedText} name="chevron-forward" size={16} />
         </RocketPressable>
       ) : null}
     </View>
@@ -544,6 +640,23 @@ export default function ChatsScreen() {
             </RocketText>
           </RocketCard>
         </View>
+      );
+    }
+
+    if (searchQuery.trim().length > 0) {
+      return (
+        <RocketEmptyState
+          action={
+            <RocketButton
+              label="Clear search"
+              onPress={() => setSearchQuery('')}
+              size="sm"
+              variant="outline"
+            />
+          }
+          body={`No conversations found matching "${searchQuery.trim()}".`}
+          title="No results"
+        />
       );
     }
 
@@ -611,6 +724,8 @@ export default function ChatsScreen() {
         keyExtractor={(item) =>
           item.kind === 'group' ? `group-${item.group.id}` : `conv-${item.conversation.id}`
         }
+        keyboardDismissMode="on-drag"
+        keyboardShouldPersistTaps="handled"
         ListEmptyComponent={renderEmptyComponent}
         ListHeaderComponent={renderListHeader}
         renderItem={renderItem}
@@ -629,6 +744,14 @@ export default function ChatsScreen() {
         onTogglePin={() => void handleTogglePin()}
         visible={!!selectedItem}
       />
+
+      {user ? (
+        <NotificationPromptModal
+          onClose={() => setShowNotificationPrompt(false)}
+          uid={user.uid}
+          visible={showNotificationPrompt}
+        />
+      ) : null}
     </RocketScreen>
   );
 }
@@ -651,19 +774,27 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: SpacingScale.sm,
   },
+  headerIconButton: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   profileButton: {
-    minWidth: 44,
-    minHeight: 44,
+    minWidth: 40,
+    minHeight: 40,
     justifyContent: 'center',
     alignItems: 'center',
+    borderRadius: 999,
   },
   listHeader: {
     paddingHorizontal: SpacingScale.lg,
-    paddingTop: SpacingScale.md,
-    paddingBottom: SpacingScale.md,
+    paddingTop: SpacingScale.xs,
+    paddingBottom: SpacingScale.sm,
   },
   titleSection: {
-    marginBottom: SpacingScale.md,
+    marginBottom: SpacingScale.sm,
   },
   titleRow: {
     flexDirection: 'row',
@@ -674,19 +805,42 @@ const styles = StyleSheet.create({
     letterSpacing: -0.6,
   },
   screenSubtitle: {
-    marginTop: 4,
+    marginTop: 2,
+  },
+  searchBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 44,
+    borderRadius: Radius.full,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    gap: 8,
+    marginTop: SpacingScale.xs,
+    marginBottom: SpacingScale.sm,
+  },
+  searchIcon: {
+    marginLeft: 2,
+  },
+  searchInput: {
+    flex: 1,
+    height: '100%',
+    fontSize: 14,
+    paddingVertical: 0,
+  },
+  clearButton: {
+    padding: 4,
   },
   filterBar: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: SpacingScale.sm,
-    marginTop: SpacingScale.xs,
+    marginTop: 2,
   },
   filterPill: {
-    minHeight: 34,
+    minHeight: 32,
     paddingHorizontal: SpacingScale.md,
-    paddingVertical: 6,
-    borderRadius: 9999,
+    paddingVertical: 5,
+    borderRadius: Radius.full,
     borderWidth: 1,
     justifyContent: 'center',
     alignItems: 'center',
@@ -717,20 +871,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  archivedGlyph: {
-    fontSize: 16,
-  },
   archivedTextWrap: {
     gap: 2,
   },
-  archivedChevron: {
-    fontSize: 20,
-    fontWeight: '300',
-    marginRight: SpacingScale.xs,
-  },
   listContent: {
     flexGrow: 1,
-    paddingBottom: SpacingScale.huge,
+    paddingBottom: 110,
   },
   stateCenter: {
     flex: 1,

@@ -9,10 +9,12 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { Image } from 'expo-image';
+import { Ionicons } from '@expo/vector-icons';
 
 import { useAuth } from '@/providers/auth-provider';
 import { createOrGetConversation } from '@/services/messaging-service';
@@ -39,6 +41,7 @@ import {
   UserProfile,
 } from '@/services/user-service';
 import {
+  Radius,
   RocketButton,
   RocketEmptyState,
   RocketIconButton,
@@ -48,14 +51,16 @@ import {
   RocketProfileHero,
   RocketScreen,
   RocketText,
+  SpacingScale,
   useRocketTheme,
 } from '@/design-system';
-import { Radius } from '@/design-system/tokens/radius';
-import { SpacingScale } from '@/design-system/tokens/spacing';
+
+type ViewMode = 'grid' | 'feed';
 
 export default function OtherUserProfileScreen() {
   const { user } = useAuth();
   const { colors } = useRocketTheme();
+  const { width } = useWindowDimensions();
   const params = useLocalSearchParams<{ uid?: string | string[] }>();
   const uid = Array.isArray(params.uid) ? params.uid[0] : params.uid;
   const normalizedUid = uid ? String(uid) : null;
@@ -83,6 +88,10 @@ export default function OtherUserProfileScreen() {
 
   const [profileLoading, setProfileLoading] = useState(true);
   const [postsLoading, setPostsLoading] = useState(true);
+  const [viewMode, setViewMode] = useState<ViewMode>('grid');
+  const [photoViewerUrl, setPhotoViewerUrl] = useState<string | null>(null);
+
+  const gridItemSize = Math.floor((width - 4) / 3);
 
   useEffect(() => {
     if (!uid) {
@@ -113,17 +122,15 @@ export default function OtherUserProfileScreen() {
             .catch(() => setRelationship(null));
         }
 
-        if (user?.uid === safeUid) {
-          void Promise.all([getFriends(safeUid), getPostCount(safeUid)])
-            .then(([friends, postsTotal]) => {
-              setFriendCount(friends.length);
-              setPostCount(postsTotal);
-            })
-            .catch(() => {
-              setFriendCount(0);
-              setPostCount(0);
-            });
-        }
+        void Promise.all([getFriends(safeUid), getPostCount(safeUid)])
+          .then(([friends, postsTotal]) => {
+            setFriendCount(friends.length);
+            setPostCount(postsTotal);
+          })
+          .catch(() => {
+            setFriendCount(0);
+            setPostCount(0);
+          });
       })
       .catch(() => {
         setProfile(null);
@@ -149,7 +156,7 @@ export default function OtherUserProfileScreen() {
     return () => unsubscribePosts();
   }, [uid, user?.uid]);
 
-  // Handlers for social actions
+  // Social action handlers
   async function handleSendRequest() {
     if (!user || !profile || sendingRequest || relationship !== 'add') return;
     setSendingRequest(true);
@@ -412,14 +419,14 @@ export default function OtherUserProfileScreen() {
     source: profile.photoUrl,
   };
 
-  // Determine primary action button for another user
+  // Determine primary action buttons
   const renderRelationshipActions = () => {
     if (isOwnProfile) {
       return (
         <RocketButton
           label="Edit profile"
           onPress={() => router.push('/edit-profile')}
-          size="md"
+          size="sm"
           variant="secondary"
         />
       );
@@ -433,18 +440,22 @@ export default function OtherUserProfileScreen() {
             label={unblocking ? 'Unblocking...' : 'Unblock user'}
             loading={unblocking}
             onPress={handleConfirmUnblock}
-            size="md"
+            size="sm"
             style={styles.primaryActionButton}
             variant="outline"
           />
-          <RocketIconButton
+          <Pressable
             accessibilityHint="More options for this user"
             accessibilityLabel="More options"
-            glyph="⋯"
+            accessibilityRole="button"
+            hitSlop={8}
             onPress={() => setShowActionSheet(true)}
-            size="md"
-            variant="filled"
-          />
+            style={[
+              styles.moreIconButton,
+              { backgroundColor: colors.surfaceSecondary },
+            ]}>
+            <Ionicons color={colors.primaryText} name="ellipsis-horizontal" size={18} />
+          </Pressable>
         </View>
       );
     }
@@ -453,22 +464,34 @@ export default function OtherUserProfileScreen() {
       return (
         <View style={styles.actionRow}>
           <RocketButton
-            iconLeft={<Text style={styles.buttonIcon}>💬</Text>}
+            iconLeft={<Ionicons color="#FFFFFF" name="chatbubble-outline" size={15} />}
             label={openingChat ? 'Opening...' : 'Message'}
             loading={openingChat}
             onPress={() => void handleOpenChat()}
-            size="md"
+            size="sm"
             style={styles.primaryActionButton}
             variant="primary"
           />
-          <RocketIconButton
+          <RocketButton
+            iconLeft={<Ionicons color={colors.secondaryText} name="checkmark" size={15} />}
+            label="Friends"
+            onPress={() => setShowActionSheet(true)}
+            size="sm"
+            style={styles.friendsStatusBtn}
+            variant="secondary"
+          />
+          <Pressable
             accessibilityHint="More options for this user"
             accessibilityLabel="More options"
-            glyph="⋯"
+            accessibilityRole="button"
+            hitSlop={8}
             onPress={() => setShowActionSheet(true)}
-            size="md"
-            variant="filled"
-          />
+            style={[
+              styles.moreIconButton,
+              { backgroundColor: colors.surfaceSecondary },
+            ]}>
+            <Ionicons color={colors.primaryText} name="ellipsis-horizontal" size={18} />
+          </Pressable>
         </View>
       );
     }
@@ -478,20 +501,24 @@ export default function OtherUserProfileScreen() {
         <View style={styles.actionRow}>
           <RocketButton
             disabled
-            iconLeft={<Text style={styles.buttonIcon}>✓</Text>}
-            label="Request sent"
-            size="md"
+            iconLeft={<Ionicons color={colors.secondaryText} name="checkmark" size={15} />}
+            label="Requested"
+            size="sm"
             style={styles.primaryActionButton}
             variant="secondary"
           />
-          <RocketIconButton
+          <Pressable
             accessibilityHint="More options for this user"
             accessibilityLabel="More options"
-            glyph="⋯"
+            accessibilityRole="button"
+            hitSlop={8}
             onPress={() => setShowActionSheet(true)}
-            size="md"
-            variant="filled"
-          />
+            style={[
+              styles.moreIconButton,
+              { backgroundColor: colors.surfaceSecondary },
+            ]}>
+            <Ionicons color={colors.primaryText} name="ellipsis-horizontal" size={18} />
+          </Pressable>
         </View>
       );
     }
@@ -500,20 +527,24 @@ export default function OtherUserProfileScreen() {
       return (
         <View style={styles.actionRow}>
           <RocketButton
-            label="View friend request"
+            label="View request"
             onPress={() => router.push('/friends')}
-            size="md"
+            size="sm"
             style={styles.primaryActionButton}
             variant="primary"
           />
-          <RocketIconButton
+          <Pressable
             accessibilityHint="More options for this user"
             accessibilityLabel="More options"
-            glyph="⋯"
+            accessibilityRole="button"
+            hitSlop={8}
             onPress={() => setShowActionSheet(true)}
-            size="md"
-            variant="filled"
-          />
+            style={[
+              styles.moreIconButton,
+              { backgroundColor: colors.surfaceSecondary },
+            ]}>
+            <Ionicons color={colors.primaryText} name="ellipsis-horizontal" size={18} />
+          </Pressable>
         </View>
       );
     }
@@ -522,23 +553,198 @@ export default function OtherUserProfileScreen() {
     return (
       <View style={styles.actionRow}>
         <RocketButton
-          iconLeft={<Text style={styles.buttonIcon}>＋</Text>}
+          iconLeft={<Ionicons color="#FFFFFF" name="person-add" size={14} />}
           label={sendingRequest ? 'Sending...' : 'Add friend'}
           loading={sendingRequest}
           onPress={() => void handleSendRequest()}
-          size="md"
+          size="sm"
           style={styles.primaryActionButton}
           variant="primary"
         />
-        <RocketIconButton
+        <Pressable
           accessibilityHint="More options for this user"
           accessibilityLabel="More options"
-          glyph="⋯"
+          accessibilityRole="button"
+          hitSlop={8}
           onPress={() => setShowActionSheet(true)}
-          size="md"
-          variant="filled"
-        />
+          style={[
+            styles.moreIconButton,
+            { backgroundColor: colors.surfaceSecondary },
+          ]}>
+          <Ionicons color={colors.primaryText} name="ellipsis-horizontal" size={18} />
+        </Pressable>
       </View>
+    );
+  };
+
+  const renderHeader = () => (
+    <View style={styles.headerContainer}>
+      {/* Header bar: Back button + Username + Options */}
+      <View style={styles.topBar}>
+        <Pressable
+          accessibilityHint="Go back"
+          accessibilityLabel="Back"
+          accessibilityRole="button"
+          hitSlop={8}
+          onPress={() => router.back()}
+          style={styles.backButtonWrap}>
+          <Ionicons color={colors.primaryText} name="chevron-back" size={24} />
+        </Pressable>
+
+        <RocketText
+          numberOfLines={1}
+          style={styles.topUsername}
+          variant="bodyMedium">
+          @{profile.username}
+        </RocketText>
+
+        {!isOwnProfile ? (
+          <Pressable
+            accessibilityHint="User options"
+            accessibilityLabel="Options"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => setShowActionSheet(true)}
+            style={styles.optionsButtonWrap}>
+            <Ionicons color={colors.primaryText} name="ellipsis-horizontal" size={20} />
+          </Pressable>
+        ) : (
+          <Pressable
+            accessibilityHint="Open settings"
+            accessibilityLabel="Settings"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => router.push('/settings')}
+            style={styles.optionsButtonWrap}>
+            <Ionicons color={colors.primaryText} name="settings-outline" size={20} />
+          </Pressable>
+        )}
+      </View>
+
+      {/* Profile Hero with Avatar, Stats, Identity & Relationship Actions */}
+      <RocketProfileHero
+        actions={renderRelationshipActions()}
+        avatar={avatar}
+        bio={profile.bio}
+        displayName={profile.displayName}
+        stats={[
+          {
+            label: 'Posts',
+            value: relationship === 'blocked' ? 0 : postCount,
+          },
+          {
+            label: 'Friends',
+            value: relationship === 'blocked' ? 0 : friendCount,
+          },
+        ]}
+        username={profile.username}
+      />
+
+      {/* Inline Action Error if any */}
+      {actionError ? (
+        <RocketText color="error" style={styles.actionError} variant="caption">
+          {actionError}
+        </RocketText>
+      ) : null}
+
+      {/* View Switcher Tabs (Grid vs Feed) */}
+      {relationship !== 'blocked' ? (
+        <View
+          style={[
+            styles.viewSwitcherBar,
+            { borderBottomColor: colors.borderSubtle },
+          ]}>
+          <Pressable
+            accessibilityHint="Switch to 3-column photo grid view"
+            accessibilityLabel="Grid view"
+            accessibilityRole="tab"
+            accessibilityState={{ selected: viewMode === 'grid' }}
+            onPress={() => setViewMode('grid')}
+            style={[
+              styles.viewTab,
+              viewMode === 'grid' && {
+                borderBottomColor: colors.primaryText,
+                borderBottomWidth: 2,
+              },
+            ]}>
+            <Ionicons
+              color={viewMode === 'grid' ? colors.primaryText : colors.mutedText}
+              name={viewMode === 'grid' ? 'grid' : 'grid-outline'}
+              size={22}
+            />
+          </Pressable>
+
+          <Pressable
+            accessibilityHint="Switch to full-width feed post view"
+            accessibilityLabel="Feed view"
+            accessibilityRole="tab"
+            accessibilityState={{ selected: viewMode === 'feed' }}
+            onPress={() => setViewMode('feed')}
+            style={[
+              styles.viewTab,
+              viewMode === 'feed' && {
+                borderBottomColor: colors.primaryText,
+                borderBottomWidth: 2,
+              },
+            ]}>
+            <Ionicons
+              color={viewMode === 'feed' ? colors.primaryText : colors.mutedText}
+              name={viewMode === 'feed' ? 'list' : 'list-outline'}
+              size={24}
+            />
+          </Pressable>
+        </View>
+      ) : null}
+    </View>
+  );
+
+  const renderGridItem = ({ item }: { item: Post }) => {
+    if (item.imageUrl) {
+      return (
+        <Pressable
+          accessibilityHint="View full photo"
+          accessibilityLabel={`Post from ${item.author.displayName}`}
+          accessibilityRole="imagebutton"
+          onPress={() => setPhotoViewerUrl(item.imageUrl)}
+          style={[styles.gridTile, { width: gridItemSize, height: gridItemSize }]}>
+          <Image
+            contentFit="cover"
+            source={item.imageUrl}
+            style={styles.gridImage}
+          />
+        </Pressable>
+      );
+    }
+
+    return (
+      <Pressable
+        accessibilityHint="View post text"
+        accessibilityLabel={`Text post from ${item.author.displayName}`}
+        accessibilityRole="button"
+        onPress={() => setViewMode('feed')}
+        style={[
+          styles.gridTile,
+          styles.gridTextTile,
+          {
+            width: gridItemSize,
+            height: gridItemSize,
+            backgroundColor: colors.surfaceSecondary,
+          },
+        ]}>
+        <Ionicons
+          color={colors.primaryAccent}
+          name="chatbubble-ellipses-outline"
+          size={18}
+          style={styles.gridTextIcon}
+        />
+        <RocketText
+          color="secondary"
+          numberOfLines={4}
+          style={styles.gridTextSnippet}
+          variant="caption">
+          {item.text}
+        </RocketText>
+      </Pressable>
     );
   };
 
@@ -548,102 +754,10 @@ export default function OtherUserProfileScreen() {
       edges={['top']}
       scroll={false}>
       <FlatList
+        key={viewMode === 'grid' ? 'user-grid-3' : 'user-feed-1'}
+        contentContainerStyle={styles.listContent}
         data={relationship === 'blocked' ? [] : posts}
         keyExtractor={(item) => item.postId}
-        renderItem={({ item }) => <RocketPostCard post={item} />}
-        contentContainerStyle={styles.listContent}
-        showsVerticalScrollIndicator={false}
-        ListHeaderComponent={
-          <View style={styles.headerContainer}>
-            {/* Header bar: Back button + User handle + Options menu */}
-            <View style={styles.topBar}>
-              <RocketIconButton
-                accessibilityHint="Go back"
-                accessibilityLabel="Back"
-                glyph="‹"
-                glyphStyle={styles.backGlyph}
-                onPress={() => router.back()}
-                size="md"
-                variant="ghost"
-              />
-              <RocketText
-                color="secondary"
-                numberOfLines={1}
-                style={styles.headerHandle}
-                variant="bodyMedium">
-                @{profile.username}
-              </RocketText>
-              {!isOwnProfile ? (
-                <RocketIconButton
-                  accessibilityHint="User options"
-                  accessibilityLabel="Options"
-                  glyph="⋯"
-                  glyphStyle={styles.optionsGlyph}
-                  onPress={() => setShowActionSheet(true)}
-                  size="md"
-                  variant="ghost"
-                />
-              ) : (
-                <RocketIconButton
-                  accessibilityHint="Open settings"
-                  accessibilityLabel="Settings"
-                  glyph="⚙"
-                  onPress={() => router.push('/settings')}
-                  size="md"
-                  variant="ghost"
-                />
-              )}
-            </View>
-
-            {/* Profile Hero with Orbit Avatar, Identity, and Action Controls */}
-            <RocketProfileHero
-              avatar={avatar}
-              bio={profile.bio}
-              displayName={profile.displayName}
-              stats={
-                isOwnProfile
-                  ? [
-                      { label: 'Posts', value: postCount },
-                      {
-                        label: 'Friends',
-                        value: friendCount,
-                        onPress: () => router.push('/friends'),
-                      },
-                    ]
-                  : [
-                      {
-                        label: 'Posts',
-                        value: relationship === 'blocked' ? 0 : posts.length,
-                      },
-                    ]
-              }
-              actions={renderRelationshipActions()}
-              username={profile.username}
-            />
-
-            {/* Inline Action Error if any */}
-            {actionError ? (
-              <RocketText color="error" style={styles.actionError} variant="caption">
-                {actionError}
-              </RocketText>
-            ) : null}
-
-            {/* Section Transition */}
-            <View style={styles.sectionHeaderRow}>
-              <RocketText
-                color="primary"
-                style={styles.sectionTitle}
-                variant="sectionTitle">
-                Posts
-              </RocketText>
-              {relationship !== 'blocked' && posts.length > 0 ? (
-                <RocketText color="secondary" variant="caption">
-                  {posts.length} {posts.length === 1 ? 'post' : 'posts'}
-                </RocketText>
-              ) : null}
-            </View>
-          </View>
-        }
         ListEmptyComponent={
           relationship === 'blocked' ? (
             <RocketEmptyState
@@ -658,15 +772,37 @@ export default function OtherUserProfileScreen() {
               </RocketText>
             </View>
           ) : (
-            <RocketEmptyState
-              body={`${profile.displayName} has not shared any posts yet.`}
-              title="No posts yet"
-            />
+            <View style={styles.emptyContainer}>
+              <View
+                style={[
+                  styles.emptyIconCircle,
+                  { backgroundColor: colors.surfaceSecondary },
+                ]}>
+                <Ionicons color={colors.primaryText} name="camera-outline" size={32} />
+              </View>
+              <RocketText style={styles.emptyTitle} variant="sectionTitle">
+                No posts yet
+              </RocketText>
+              <RocketText
+                color="secondary"
+                style={styles.emptySubtitle}
+                variant="bodySecondary">
+                {profile.displayName} has not shared any posts yet.
+              </RocketText>
+            </View>
           )
         }
+        ListHeaderComponent={renderHeader}
+        numColumns={viewMode === 'grid' ? 3 : 1}
+        renderItem={
+          viewMode === 'grid'
+            ? renderGridItem
+            : ({ item }) => <RocketPostCard post={item} />
+        }
+        showsVerticalScrollIndicator={false}
       />
 
-      {/* Secondary Options Action Sheet Modal */}
+      {/* User Options Action Sheet Modal */}
       <Modal
         animationType="fade"
         onRequestClose={() => setShowActionSheet(false)}
@@ -697,7 +833,7 @@ export default function OtherUserProfileScreen() {
                   disabled={unfriending || blocking || submittingReport}
                   onPress={handleConfirmUnfriend}
                   style={styles.sheetOption}>
-                  <Text style={styles.sheetOptionGlyph}>✕</Text>
+                  <Ionicons color={colors.emergency} name="person-remove-outline" size={20} />
                   <RocketText color="error" style={styles.sheetOptionText} variant="bodyMedium">
                     {unfriending ? 'Removing friend...' : 'Remove friend'}
                   </RocketText>
@@ -712,7 +848,7 @@ export default function OtherUserProfileScreen() {
                   disabled={unblocking || submittingReport}
                   onPress={handleConfirmUnblock}
                   style={styles.sheetOption}>
-                  <Text style={styles.sheetOptionGlyph}>✓</Text>
+                  <Ionicons color={colors.success} name="checkmark-circle-outline" size={20} />
                   <RocketText style={styles.sheetOptionText} variant="bodyMedium">
                     {unblocking ? 'Unblocking...' : 'Unblock user'}
                   </RocketText>
@@ -725,7 +861,7 @@ export default function OtherUserProfileScreen() {
                   disabled={blocking || unfriending || submittingReport}
                   onPress={handleConfirmBlock}
                   style={styles.sheetOption}>
-                  <Text style={styles.sheetOptionGlyph}>🚫</Text>
+                  <Ionicons color={colors.emergency} name="ban-outline" size={20} />
                   <RocketText color="error" style={styles.sheetOptionText} variant="bodyMedium">
                     {blocking ? 'Blocking...' : 'Block user'}
                   </RocketText>
@@ -739,7 +875,7 @@ export default function OtherUserProfileScreen() {
                 disabled={submittingReport || blocking || unfriending}
                 onPress={handleOpenReportModal}
                 style={styles.sheetOption}>
-                <Text style={styles.sheetOptionGlyph}>🚩</Text>
+                <Ionicons color={colors.secondaryText} name="flag-outline" size={20} />
                 <RocketText color="secondary" style={styles.sheetOptionText} variant="bodyMedium">
                   Report user
                 </RocketText>
@@ -800,43 +936,23 @@ export default function OtherUserProfileScreen() {
                   const isSelected = reportReason === r;
                   return (
                     <Pressable
-                      accessibilityRole="radio"
-                      accessibilityState={{ selected: isSelected }}
                       key={r}
                       onPress={() => setReportReason(r)}
                       style={[
-                        styles.reasonOption,
+                        styles.reasonChip,
                         {
                           backgroundColor: isSelected
-                            ? colors.primaryAccentSubtle
-                            : colors.surface,
+                            ? colors.primaryAccent
+                            : colors.surfaceSecondary,
                           borderColor: isSelected
                             ? colors.primaryAccent
                             : colors.borderSubtle,
                         },
                       ]}>
-                      <View
-                        style={[
-                          styles.radioCircle,
-                          {
-                            borderColor: isSelected
-                              ? colors.primaryAccent
-                              : colors.secondaryText,
-                          },
-                        ]}>
-                        {isSelected ? (
-                          <View
-                            style={[
-                              styles.radioInnerDot,
-                              { backgroundColor: colors.primaryAccent },
-                            ]}
-                          />
-                        ) : null}
-                      </View>
                       <RocketText
-                        color={isSelected ? 'primary' : 'secondary'}
+                        color={isSelected ? 'inverse' : 'primary'}
                         style={styles.reasonText}
-                        variant="body">
+                        variant="captionBold">
                         {REPORT_REASON_LABELS[r]}
                       </RocketText>
                     </Pressable>
@@ -844,68 +960,87 @@ export default function OtherUserProfileScreen() {
                 })}
               </View>
 
-              <View style={styles.detailsHeader}>
-                <RocketText
-                  color="secondary"
-                  style={styles.reportSectionLabel}
-                  variant="captionBold">
-                  Details (Optional)
-                </RocketText>
-                <RocketText color="muted" variant="caption">
-                  {reportDetails.length}/500
-                </RocketText>
-              </View>
+              <RocketText
+                color="secondary"
+                style={styles.reportSectionLabel}
+                variant="captionBold">
+                Details (Optional)
+              </RocketText>
               <TextInput
                 maxLength={500}
                 multiline
                 numberOfLines={3}
                 onChangeText={setReportDetails}
-                placeholder="Provide additional details..."
+                placeholder="Provide additional context to help our review..."
                 placeholderTextColor={colors.mutedText}
                 style={[
-                  styles.detailsInput,
+                  styles.reportDetailsInput,
                   {
-                    backgroundColor: colors.surface,
+                    backgroundColor: colors.surfaceSecondary,
                     borderColor: colors.borderSubtle,
                     color: colors.primaryText,
                   },
                 ]}
-                textAlignVertical="top"
                 value={reportDetails}
               />
-
-              {reportError ? (
-                <RocketText color="error" style={styles.reportError} variant="caption">
-                  {reportError}
-                </RocketText>
-              ) : null}
+              <RocketText color="muted" style={styles.charCount} variant="caption">
+                {reportDetails.length}/500
+              </RocketText>
             </ScrollView>
 
-            <View
-              style={[
-                styles.reportActions,
-                { borderTopColor: colors.borderSubtle },
-              ]}>
+            {reportError ? (
+              <RocketText color="error" style={styles.reportErrorText} variant="caption">
+                {reportError}
+              </RocketText>
+            ) : null}
+
+            <View style={styles.reportButtonsRow}>
               <RocketButton
                 disabled={submittingReport}
                 label="Cancel"
                 onPress={handleCloseReportModal}
                 size="md"
-                style={styles.modalHalfButton}
+                style={styles.reportButtonFlex}
                 variant="ghost"
               />
               <RocketButton
                 disabled={submittingReport}
-                label="Submit report"
+                label={submittingReport ? 'Submitting...' : 'Submit Report'}
                 loading={submittingReport}
                 onPress={() => void handleSubmitReport()}
                 size="md"
-                style={styles.modalHalfButton}
+                style={styles.reportButtonFlex}
                 variant="primary"
               />
             </View>
           </View>
         </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Full-screen Photo Viewer Modal */}
+      <Modal
+        animationType="fade"
+        onRequestClose={() => setPhotoViewerUrl(null)}
+        transparent={false}
+        visible={!!photoViewerUrl}>
+        <View style={styles.viewerContainer}>
+          <RocketIconButton
+            accessibilityLabel="Close photo viewer"
+            glyph="✕"
+            glyphStyle={styles.viewerCloseText}
+            onPress={() => setPhotoViewerUrl(null)}
+            size="md"
+            style={styles.viewerCloseButton}
+            variant="filled"
+          />
+          {photoViewerUrl ? (
+            <Image
+              contentFit="contain"
+              source={photoViewerUrl}
+              style={styles.viewerImage}
+            />
+          ) : null}
+        </View>
       </Modal>
     </RocketScreen>
   );
@@ -917,59 +1052,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   listContent: {
-    paddingHorizontal: SpacingScale.xl,
-    paddingBottom: SpacingScale.huge,
-  },
-  headerContainer: {
-    paddingTop: SpacingScale.sm,
-    marginBottom: SpacingScale.lg,
-  },
-  topBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: SpacingScale.md,
-  },
-  backGlyph: {
-    fontSize: 28,
-    fontWeight: '300',
-  },
-  headerHandle: {
-    fontWeight: '700',
-    maxWidth: 200,
-    textAlign: 'center',
-  },
-  optionsGlyph: {
-    fontSize: 22,
-    fontWeight: '800',
-  },
-  actionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: SpacingScale.sm,
-    width: '100%',
-  },
-  primaryActionButton: {
-    flex: 1,
-  },
-  buttonIcon: {
-    fontSize: 16,
-  },
-  actionError: {
-    textAlign: 'center',
-    marginTop: SpacingScale.sm,
-    paddingHorizontal: SpacingScale.lg,
-  },
-  sectionHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: SpacingScale.xl,
-    marginBottom: SpacingScale.sm,
-    paddingHorizontal: 2,
-  },
-  sectionTitle: {
-    letterSpacing: -0.3,
+    paddingBottom: 110,
   },
   centerContainer: {
     flex: 1,
@@ -979,6 +1062,108 @@ const styles = StyleSheet.create({
   },
   loadingText: {
     marginTop: SpacingScale.md,
+  },
+  headerContainer: {
+    paddingTop: SpacingScale.xs,
+  },
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: SpacingScale.md,
+    paddingBottom: SpacingScale.xs,
+  },
+  backButtonWrap: {
+    padding: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  topUsername: {
+    fontWeight: '700',
+    fontSize: 16,
+    letterSpacing: -0.2,
+  },
+  optionsButtonWrap: {
+    padding: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  actionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SpacingScale.sm,
+  },
+  primaryActionButton: {
+    flex: 1,
+  },
+  friendsStatusBtn: {
+    flex: 1,
+  },
+  moreIconButton: {
+    width: 38,
+    height: 38,
+    borderRadius: Radius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  actionError: {
+    textAlign: 'center',
+    marginHorizontal: SpacingScale.lg,
+    marginBottom: SpacingScale.sm,
+  },
+  viewSwitcherBar: {
+    flexDirection: 'row',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    marginTop: SpacingScale.sm,
+  },
+  viewTab: {
+    flex: 1,
+    height: 46,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gridTile: {
+    margin: 0.6,
+    overflow: 'hidden',
+  },
+  gridImage: {
+    width: '100%',
+    height: '100%',
+  },
+  gridTextTile: {
+    padding: 8,
+    justifyContent: 'space-between',
+  },
+  gridTextIcon: {
+    alignSelf: 'flex-start',
+  },
+  gridTextSnippet: {
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  emptyContainer: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: SpacingScale.xxl,
+    paddingHorizontal: SpacingScale.xl,
+  },
+  emptyIconCircle: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: SpacingScale.md,
+  },
+  emptyTitle: {
+    textAlign: 'center',
+    letterSpacing: -0.3,
+  },
+  emptySubtitle: {
+    textAlign: 'center',
+    marginTop: 6,
+    lineHeight: 20,
+    maxWidth: 280,
   },
   stateContainer: {
     alignItems: 'center',
@@ -990,23 +1175,20 @@ const styles = StyleSheet.create({
   },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.72)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: SpacingScale.xl,
+    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+    justifyContent: 'flex-end',
   },
   actionSheetCard: {
-    width: '100%',
-    maxWidth: 400,
-    borderRadius: Radius.xl,
+    borderTopLeftRadius: Radius.xxl,
+    borderTopRightRadius: Radius.xxl,
     borderWidth: 1,
-    padding: SpacingScale.xl,
+    padding: SpacingScale.lg,
   },
   actionSheetHandle: {
     width: 36,
     height: 4,
     borderRadius: 2,
-    backgroundColor: '#334155',
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
     alignSelf: 'center',
     marginBottom: SpacingScale.md,
   },
@@ -1020,103 +1202,95 @@ const styles = StyleSheet.create({
   sheetOption: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: SpacingScale.md,
     paddingVertical: SpacingScale.md,
-    paddingHorizontal: SpacingScale.md,
-    borderRadius: Radius.md,
-  },
-  sheetOptionGlyph: {
-    fontSize: 18,
-    width: 24,
-    textAlign: 'center',
+    paddingHorizontal: SpacingScale.sm,
+    gap: SpacingScale.md,
   },
   sheetOptionText: {
-    fontWeight: '700',
+    fontWeight: '600',
   },
   sheetCancelButton: {
     marginTop: SpacingScale.sm,
   },
   reportCard: {
-    width: '100%',
-    maxWidth: 420,
-    maxHeight: '85%',
-    borderRadius: Radius.xl,
+    borderRadius: Radius.xxl,
     borderWidth: 1,
-    padding: SpacingScale.xl,
+    padding: SpacingScale.lg,
+    margin: SpacingScale.lg,
   },
   reportModalTitle: {
-    textAlign: 'center',
+    marginBottom: 4,
   },
   reportModalSubtitle: {
-    textAlign: 'center',
-    marginTop: 4,
-    marginBottom: SpacingScale.lg,
+    marginBottom: SpacingScale.md,
+    lineHeight: 18,
   },
   reportScrollView: {
-    maxHeight: 340,
+    maxHeight: 280,
   },
   reportScrollContent: {
     paddingBottom: SpacingScale.sm,
   },
   reportSectionLabel: {
+    marginTop: SpacingScale.sm,
     marginBottom: SpacingScale.xs,
   },
   reasonsList: {
-    gap: SpacingScale.xs,
-    marginBottom: SpacingScale.lg,
-  },
-  reasonOption: {
     flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: SpacingScale.md - 2,
+    flexWrap: 'wrap',
+    gap: SpacingScale.xs,
+  },
+  reasonChip: {
     paddingHorizontal: SpacingScale.md,
-    borderRadius: Radius.md,
+    paddingVertical: 6,
+    borderRadius: Radius.full,
     borderWidth: 1,
-  },
-  radioCircle: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
-    borderWidth: 2,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: SpacingScale.md,
-  },
-  radioInnerDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
   },
   reasonText: {
-    flex: 1,
-    fontWeight: '600',
+    fontSize: 12,
   },
-  detailsHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: SpacingScale.xs,
-  },
-  detailsInput: {
-    height: 84,
-    borderRadius: Radius.md,
+  reportDetailsInput: {
     borderWidth: 1,
-    paddingHorizontal: SpacingScale.md,
-    paddingVertical: SpacingScale.sm,
-    fontSize: 14,
+    borderRadius: Radius.md,
+    padding: SpacingScale.sm,
+    fontSize: 13,
+    minHeight: 64,
+    textAlignVertical: 'top',
   },
-  reportError: {
-    marginTop: SpacingScale.sm,
+  charCount: {
+    alignSelf: 'flex-end',
+    marginTop: 2,
+  },
+  reportErrorText: {
+    marginTop: SpacingScale.xs,
     textAlign: 'center',
   },
-  reportActions: {
+  reportButtonsRow: {
     flexDirection: 'row',
-    gap: SpacingScale.md,
-    marginTop: SpacingScale.lg,
-    paddingTop: SpacingScale.md,
-    borderTopWidth: 1,
+    gap: SpacingScale.sm,
+    marginTop: SpacingScale.md,
   },
-  modalHalfButton: {
+  reportButtonFlex: {
     flex: 1,
+  },
+  viewerContainer: {
+    flex: 1,
+    backgroundColor: '#000000',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  viewerImage: {
+    width: '100%',
+    height: '100%',
+  },
+  viewerCloseButton: {
+    position: 'absolute',
+    top: 52,
+    right: 20,
+    zIndex: 10,
+  },
+  viewerCloseText: {
+    fontSize: 16,
+    fontWeight: '800',
   },
 });

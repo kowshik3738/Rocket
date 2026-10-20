@@ -44,5 +44,5 @@ export const Fonts = Platform.select({
 
 export const Spacing = DesignSystemSpacing;
 
-export const BottomTabInset = Platform.select({ ios: 50, android: 80 }) ?? 0;
+export const BottomTabInset = Platform.select({ ios: 88, android: 96 }) ?? 90;
 export const MaxContentWidth = 800;
