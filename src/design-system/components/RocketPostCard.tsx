@@ -30,6 +30,7 @@ import { useRocketTheme } from '../hooks/useRocketTheme';
 import { useReducedMotion } from '../hooks/useReducedMotion';
 import { RocketAvatar } from './RocketAvatar';
 import { RocketIconButton } from './RocketIconButton';
+import { RocketPostImage } from './RocketPostImage';
 import { RocketText } from './RocketText';
 
 export interface RocketPostCardProps {
@@ -439,12 +440,12 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
           accessibilityRole="imagebutton"
           onPress={handlePhotoPress}
           style={[styles.imageContainer, { backgroundColor: colors.surfaceSecondary }]}>
-          <Image
+          <RocketPostImage
             contentFit="cover"
             onLoad={({ source }) =>
               setPhotoSize({ width: source.width || 1, height: source.height || 1 })
             }
-            source={post.imageUrl}
+            sourceUrl={post.imageUrl}
             style={[
               styles.image,
               {
@@ -634,9 +635,9 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
             variant="filled"
           />
           {post.imageUrl ? (
-            <Image
+            <RocketPostImage
               contentFit="contain"
-              source={post.imageUrl}
+              sourceUrl={post.imageUrl}
               style={styles.viewerImage}
             />
           ) : null}

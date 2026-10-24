@@ -1,5 +1,6 @@
 import React from 'react';
-import { StyleProp, StyleSheet, Text, View, ViewStyle } from 'react-native';
+import { Image, StyleProp, StyleSheet, Text, View, ViewStyle } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { useRocketTheme } from '../hooks/useRocketTheme';
 import { Radius } from '../tokens/radius';
 import { SpacingScale } from '../tokens/spacing';
@@ -7,30 +8,48 @@ import { SpacingScale } from '../tokens/spacing';
 export interface RocketBrandProps {
   compact?: boolean;
   showSpark?: boolean;
+  useAssetLogo?: boolean;
   style?: StyleProp<ViewStyle>;
 }
 
 /**
  * Rocket Brand Mark and Logotype
+ * Refined, balanced header branding with dark violet/pink aesthetic.
  */
 export function RocketBrand({
   compact = false,
   showSpark = false,
+  useAssetLogo = false,
   style,
 }: RocketBrandProps) {
   const { colors } = useRocketTheme();
 
   return (
     <View style={[styles.brand, style]}>
-      <View
-        style={[
-          styles.brandMark,
-          {
-            backgroundColor: colors.primaryAccent,
-          },
-        ]}>
-        <Text style={styles.brandMarkText}>R</Text>
-      </View>
+      {useAssetLogo ? (
+        <Image
+          source={require('@/assets/images/rocket-logo.png')}
+          style={[styles.assetLogo, compact && styles.assetLogoCompact]}
+          resizeMode="cover"
+        />
+      ) : (
+        <View
+          style={[
+            styles.brandMark,
+            compact && styles.brandMarkCompact,
+            {
+              backgroundColor: colors.primaryAccentSubtle,
+              borderColor: 'rgba(112, 82, 255, 0.28)',
+            },
+          ]}>
+          <Ionicons
+            name="rocket"
+            size={compact ? 15 : 18}
+            color={colors.primaryAccent}
+          />
+        </View>
+      )}
+
       <View style={styles.textWrap}>
         <Text
           style={[
@@ -38,7 +57,7 @@ export function RocketBrand({
             { color: colors.primaryText },
             compact && styles.brandTextCompact,
           ]}>
-          rocket
+          Rocket
         </Text>
         {showSpark ? (
           <Text
@@ -58,35 +77,47 @@ const styles = StyleSheet.create({
   brand: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: SpacingScale.sm + 1,
+    gap: SpacingScale.sm,
   },
   brandMark: {
-    width: 36,
-    height: 36,
-    borderRadius: Radius.md,
+    width: 32,
+    height: 32,
+    borderRadius: Radius.sm + 1,
+    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    transform: [{ rotate: '-8deg' }],
   },
-  brandMarkText: {
-    color: '#FFFFFF',
-    fontSize: 21,
-    fontWeight: '900',
+  brandMarkCompact: {
+    width: 28,
+    height: 28,
+    borderRadius: Radius.sm,
+  },
+  assetLogo: {
+    width: 32,
+    height: 32,
+    borderRadius: Radius.sm + 1,
+  },
+  assetLogoCompact: {
+    width: 28,
+    height: 28,
+    borderRadius: Radius.sm,
   },
   textWrap: {
     flexDirection: 'row',
-    alignItems: 'baseline',
+    alignItems: 'center',
     gap: 3,
   },
   brandText: {
-    fontSize: 26,
+    fontSize: 24,
     fontWeight: '800',
-    letterSpacing: -0.8,
+    letterSpacing: -0.5,
   },
   brandTextCompact: {
     fontSize: 20,
+    letterSpacing: -0.4,
   },
   sparkMark: {
     fontSize: 12,
+    marginLeft: 1,
   },
 });

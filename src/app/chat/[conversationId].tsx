@@ -47,6 +47,7 @@ import {
 } from '@/design-system';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/providers/auth-provider';
+import { ACTIVE_CALL_BANNER_OFFSET, useActiveCall } from '@/providers/call-provider';
 import { getResumableCallForConversation, startOutgoingCall } from '@/services/call-service';
 import { uploadChatFile, uploadChatVideo, uploadPostImage, uploadVoiceMessage } from '@/services/cloudinary-service';
 import { Coordinates, LiveLocationDuration } from '@/services/location-service';
@@ -108,13 +109,16 @@ function isCallHistoryMessage(message: ChatMessage) {
 
 function callHistoryLabel(message: ChatMessage, currentUid: string | undefined) {
   const outgoing = message.callerId === currentUid;
+  const isVideo = message.callType === 'video';
+  const typeLabel = isVideo ? 'video call' : 'voice call';
+
   if (message.callOutcome === 'cancelled') {
-    return outgoing ? 'Outgoing voice call · Cancelled' : 'Missed voice call';
+    return outgoing ? `Outgoing ${typeLabel} · Cancelled` : `Missed ${typeLabel}`;
   }
   if (message.callOutcome === 'declined') {
-    return outgoing ? 'Outgoing voice call · Declined' : 'Incoming voice call · Declined';
+    return outgoing ? `Outgoing ${typeLabel} · Declined` : `Incoming ${typeLabel} · Declined`;
   }
-  return `${outgoing ? 'Outgoing' : 'Incoming'} voice call · ${formatCallDuration(message)}`;
+  return `${outgoing ? 'Outgoing' : 'Incoming'} ${typeLabel} · ${formatCallDuration(message)}`;
 }
 
 function formatFileSize(size: number | null) {
@@ -355,6 +359,9 @@ export default function ChatScreen() {
   const router = useRouter();
   const { user } = useAuth();
   const insets = useSafeAreaInsets();
+  const activeCall = useActiveCall();
+  const isCallActive = !!activeCall;
+  const bannerSpacing = isCallActive ? ACTIVE_CALL_BANNER_OFFSET : 0;
   const { colors } = useRocketTheme();
 
   const [conversation, setConversation] = useState<Conversation | null>(null);
@@ -1341,7 +1348,7 @@ export default function ChatScreen() {
         styles.screen,
         {
           backgroundColor: colors.background,
-          paddingTop: Math.max(insets.top, 10),
+          paddingTop: Math.max(insets.top, 10) + bannerSpacing,
         },
       ]}>
       <StatusBar style="light" />
@@ -1553,7 +1560,7 @@ export default function ChatScreen() {
                             ? colors.success
                             : colors.emergency
                         }
-                        name="call"
+                        name={message.callType === 'video' ? 'videocam' : 'call'}
                         size={13}
                       />
                       <RocketText

@@ -86,6 +86,7 @@ export type ChatMessage = {
   callerId: string | null;
   calleeId: string | null;
   callOutcome: 'cancelled' | 'declined' | 'completed' | null;
+  callType?: 'voice' | 'video' | null;
   callAnsweredAt: Timestamp | null;
   callEndedAt: Timestamp | null;
   createdAt: Timestamp | null;
@@ -213,6 +214,7 @@ export type CallHistoryRecord = {
   outcome: 'cancelled' | 'declined' | 'completed';
   answeredAt: FirestoreTimestampValue | null;
   endedAt: FirestoreTimestampValue;
+  callType?: 'voice' | 'video';
 };
 
 export function getConversationId(firstUid: string, secondUid: string): string {
@@ -385,6 +387,7 @@ export function subscribeToMessages(
         callOutcome: data.callOutcome === 'cancelled' || data.callOutcome === 'declined' || data.callOutcome === 'completed'
           ? data.callOutcome
           : null,
+        callType: data.callType === 'video' ? ('video' as const) : (data.callType === 'voice' || data.callId ? ('voice' as const) : null),
         callAnsweredAt: (data.callAnsweredAt as Timestamp | undefined) ?? null,
         callEndedAt: (data.callEndedAt as Timestamp | undefined) ?? null,
         createdAt: (data.createdAt as Timestamp | undefined) ?? null,
@@ -449,6 +452,7 @@ export async function getOlderMessages(
       callOutcome: data.callOutcome === 'cancelled' || data.callOutcome === 'declined' || data.callOutcome === 'completed'
         ? data.callOutcome
         : null,
+      callType: data.callType === 'video' ? ('video' as const) : (data.callType === 'voice' || data.callId ? ('voice' as const) : null),
       callAnsweredAt: (data.callAnsweredAt as Timestamp | undefined) ?? null,
       callEndedAt: (data.callEndedAt as Timestamp | undefined) ?? null,
       createdAt: (data.createdAt as Timestamp | undefined) ?? null,
@@ -478,7 +482,7 @@ export async function recordCallHistory(call: CallHistoryRecord): Promise<void> 
     const existing = await transaction.get(messageRef);
     if (existing.exists()) return;
 
-    transaction.set(messageRef, {
+    const data: Record<string, unknown> = {
       callId: call.callId,
       callerId: call.callerId,
       calleeId: call.calleeId,
@@ -486,7 +490,16 @@ export async function recordCallHistory(call: CallHistoryRecord): Promise<void> 
       ...(call.outcome === 'completed' ? { callAnsweredAt: call.answeredAt } : {}),
       callEndedAt: call.endedAt,
       createdAt: call.endedAt,
-    });
+    };
+
+    // Only write callType for video calls. Voice calls omit callType so they are
+    // immediately compatible with production Firestore rules that do not include
+    // callType in hasOnly. The reader in mapChatMessage treats calls without callType as voice.
+    if (call.callType === 'video') {
+      data.callType = 'video';
+    }
+
+    transaction.set(messageRef, data);
   });
 }
 

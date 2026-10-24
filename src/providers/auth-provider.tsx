@@ -30,6 +30,7 @@ import { AppState } from 'react-native';
 
 import { getAuthErrorMessage } from '@/lib/auth-errors';
 import { auth } from '@/lib/firebase';
+import { getGoogleWebClientId } from '@/lib/firebase-config';
 import { startDeliveryObserver } from '@/services/messaging-service';
 import { clearLocalDevicePushToken, deleteDevicePushToken } from '@/services/notification-service';
 import { setUserOffline, setUserOnline } from '@/services/presence-service';
@@ -66,12 +67,14 @@ type AuthContextValue = {
 };
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
-const GOOGLE_WEB_CLIENT_ID = '1058072751694-r3ha5mfngv35l65m8aupch0mq32sfgt6.apps.googleusercontent.com';
+const GOOGLE_WEB_CLIENT_ID = getGoogleWebClientId();
 const VERIFICATION_RESEND_COOLDOWN_MS = 60_000;
 const verificationResendTimestamps = new Map<string, number>();
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-GoogleSignin.configure({ webClientId: GOOGLE_WEB_CLIENT_ID });
+if (GOOGLE_WEB_CLIENT_ID) {
+  GoogleSignin.configure({ webClientId: GOOGLE_WEB_CLIENT_ID });
+}
 
 function verificationCooldownKey(uid: string): string {
   return `rocket:verification-email-last-sent:${uid}`;
@@ -295,6 +298,9 @@ export function AuthProvider({ children }: PropsWithChildren) {
         }
       },
       signInWithGoogle: async () => {
+        if (!GOOGLE_WEB_CLIENT_ID) {
+          throw new Error('Google Sign-In is not configured for this preview environment. Please sign in with email and password.');
+        }
         try {
           if (!(await GoogleSignin.hasPlayServices({ showPlayServicesUpdateDialog: true }))) {
             throw new Error('Google Play services are unavailable. Update them and try again.');
@@ -392,6 +398,9 @@ export function AuthProvider({ children }: PropsWithChildren) {
                   throw linkError;
                 }
               } else {
+                if (!GOOGLE_WEB_CLIENT_ID) {
+                  throw new Error('Google reauthentication is not configured for this preview environment.');
+                }
                 if (!(await GoogleSignin.hasPlayServices({ showPlayServicesUpdateDialog: true }))) {
                   throw new Error('Google Play services are unavailable. Update them and try again.');
                 }

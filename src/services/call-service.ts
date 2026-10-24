@@ -25,10 +25,16 @@ import {
 import { dispatchPushNotification } from '@/services/notification-service';
 import InCallManager from 'react-native-incall-manager';
 
-const STUN_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+const STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
 const TERMINAL_PHASES = new Set<CallPhase>(['cancelled', 'declined', 'failed', 'ended']);
 const TERMINAL_HISTORY_READ_ATTEMPTS = 3;
 const TERMINAL_HISTORY_RETRY_DELAY_MS = 200;
+const CONNECTION_TIMEOUT_MS = 25_000;
 
 function firestoreErrorDetails(error: Error) {
   const firestoreError = error as Error & { code?: string };
@@ -92,6 +98,9 @@ type CallSession = {
   receivedCandidateIds: Set<string>;
   hasConnected: boolean;
   terminalTransitionInFlight: boolean;
+  connectionTimeoutTimer: ReturnType<typeof setTimeout> | null;
+  localCandidatesGathered: number;
+  remoteCandidatesApplied: number;
   unsubscribeCall: (() => void) | null;
   unsubscribeRemoteCandidates: (() => void) | null;
 };
@@ -295,6 +304,9 @@ function createSession(callId: string, userId: string, role: CallRole | null = n
     receivedCandidateIds: new Set<string>(),
     hasConnected: false,
     terminalTransitionInFlight: false,
+    connectionTimeoutTimer: null,
+    localCandidatesGathered: 0,
+    remoteCandidatesApplied: 0,
     unsubscribeCall: null,
     unsubscribeRemoteCandidates: null,
   };
@@ -370,7 +382,35 @@ function stopInCallAudio(session: CallSession) {
   session.speakerphoneOn = false;
 }
 
+function clearConnectionTimeout(session: CallSession) {
+  if (session.connectionTimeoutTimer) {
+    clearTimeout(session.connectionTimeoutTimer);
+    session.connectionTimeoutTimer = null;
+  }
+}
+
+function startConnectionTimeout(session: CallSession) {
+  clearConnectionTimeout(session);
+  session.connectionTimeoutTimer = setTimeout(() => {
+    if (activeSession !== session || session.hasConnected || TERMINAL_PHASES.has(session.call?.phase ?? 'ended')) {
+      return;
+    }
+    console.warn('[Rocket call diagnostic] Connection timeout triggered after 25s without media connectivity', {
+      callId: session.callId,
+      role: session.role,
+      peerState: session.peer?.connectionState ?? 'null',
+      iceState: session.peer?.iceConnectionState ?? 'null',
+      localCandidates: session.localCandidatesGathered,
+      remoteCandidates: session.remoteCandidatesApplied,
+      timeoutTrigger: 'connection_negotiation_timeout',
+    });
+    void failConnection(session);
+    setError(session, 'Call connection timed out.', 'ended');
+  }, CONNECTION_TIMEOUT_MS);
+}
+
 function stopTransport(session: CallSession, _reason: string) {
+  clearConnectionTimeout(session);
   stopOutgoingRingback();
   stopIncomingRingtone();
   session.unsubscribeRemoteCandidates?.();
@@ -455,6 +495,7 @@ async function persistTerminalHistory(session: CallSession) {
     outcome,
     answeredAt: call.answeredAt,
     endedAt: call.endedAt,
+    callType: 'voice',
   });
 }
 
@@ -523,7 +564,25 @@ async function addRemoteCandidate(session: CallSession, candidate: CandidatePayl
     session.remoteCandidateQueue.push(candidate);
     return;
   }
-  await session.peer.addIceCandidate(new RTCIceCandidate(candidate));
+  if (!candidate.candidate || candidate.candidate.trim().length === 0) return;
+  if (candidate.sdpMid == null && candidate.sdpMLineIndex == null) return;
+
+  try {
+    await session.peer.addIceCandidate(new RTCIceCandidate(candidate));
+    session.remoteCandidatesApplied += 1;
+    console.log('[Rocket call diagnostic] remote ICE candidate applied', {
+      callId: session.callId,
+      role: session.role,
+      count: session.remoteCandidatesApplied,
+      sdpMid: candidate.sdpMid,
+      sdpMLineIndex: candidate.sdpMLineIndex,
+    });
+  } catch (error) {
+    console.warn('[Rocket call diagnostic] addIceCandidate failed', {
+      callId: session.callId,
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 async function flushRemoteCandidates(session: CallSession) {
@@ -569,26 +628,106 @@ async function preparePeer(session: CallSession) {
   session.localStream = localStream;
   session.peer = peer;
   localStream.getTracks().forEach((track) => peer.addTrack(track, localStream));
+
   peer.onicecandidate = (event: { candidate: RTCIceCandidate | null }) => {
-    if (event.candidate) {
+    if (
+      event.candidate &&
+      typeof event.candidate.candidate === 'string' &&
+      event.candidate.candidate.trim().length > 0
+    ) {
+      session.localCandidatesGathered += 1;
+      console.log('[Rocket call diagnostic] local ICE candidate gathered', {
+        callId: session.callId,
+        role: session.role,
+        count: session.localCandidatesGathered,
+        sdpMid: event.candidate.sdpMid,
+        sdpMLineIndex: event.candidate.sdpMLineIndex,
+      });
       const candidate = candidatePayload(event.candidate);
       queueOrWriteLocalCandidate(session, candidate);
     }
   };
-  peer.onconnectionstatechange = () => {
+
+  peer.onsignalingstatechange = () => {
     if (activeSession !== session) return;
-    if (peer.connectionState === 'connected') {
+    console.log('[Rocket call diagnostic] signalingState changed', {
+      callId: session.callId,
+      role: session.role,
+      signalingState: peer.signalingState,
+    });
+  };
+
+  peer.onicegatheringstatechange = () => {
+    if (activeSession !== session) return;
+    console.log('[Rocket call diagnostic] iceGatheringState changed', {
+      callId: session.callId,
+      role: session.role,
+      iceGatheringState: peer.iceGatheringState,
+    });
+  };
+
+  peer.oniceconnectionstatechange = () => {
+    if (activeSession !== session) return;
+    const iceState = peer.iceConnectionState;
+    console.log('[Rocket call diagnostic] iceConnectionState changed', {
+      callId: session.callId,
+      role: session.role,
+      iceConnectionState: iceState,
+      connectionState: peer.connectionState,
+    });
+
+    if (iceState === 'connected' || iceState === 'completed') {
       stopOutgoingRingback();
       stopIncomingRingtone();
+      clearConnectionTimeout(session);
       session.hasConnected = true;
       session.status = 'connected';
       publish(session);
-    } else if (peer.connectionState === 'connecting') {
-      session.status = 'connecting';
+    } else if (iceState === 'failed') {
+      console.warn('[Rocket call diagnostic] ICE connection failed', {
+        callId: session.callId,
+        role: session.role,
+        failureReason: 'ice-failed',
+      });
+      clearConnectionTimeout(session);
+      if (session.hasConnected) {
+        void endCall().catch(() => undefined);
+      } else {
+        void failConnection(session);
+      }
+      setError(session, 'The voice connection failed.', 'ended');
+    }
+  };
+
+  peer.onconnectionstatechange = () => {
+    if (activeSession !== session) return;
+    const connState = peer.connectionState;
+    console.log('[Rocket call diagnostic] connectionState changed', {
+      callId: session.callId,
+      role: session.role,
+      connectionState: connState,
+      iceConnectionState: peer.iceConnectionState,
+    });
+
+    if (connState === 'connected') {
+      stopOutgoingRingback();
+      stopIncomingRingtone();
+      clearConnectionTimeout(session);
+      session.hasConnected = true;
+      session.status = 'connected';
       publish(session);
-    } else if (peer.connectionState === 'failed') {
-      // An accepted SDP exchange is not a connected call. Preserve a completed
-      // history event only when this peer actually reached `connected` first.
+    } else if (connState === 'connecting') {
+      if (!session.hasConnected) {
+        session.status = 'connecting';
+        publish(session);
+      }
+    } else if (connState === 'failed') {
+      console.warn('[Rocket call diagnostic] peer connection failed', {
+        callId: session.callId,
+        role: session.role,
+        failureReason: 'peer-connection-failed',
+      });
+      clearConnectionTimeout(session);
       if (session.hasConnected) {
         void endCall().catch(() => undefined);
       } else {
@@ -634,6 +773,9 @@ async function processCallSnapshot(session: CallSession, call: CallRecord) {
     await startInCallAudio(session);
     if (activeSession !== session || TERMINAL_PHASES.has(session.call?.phase ?? 'ended')) return;
     session.status = session.hasConnected ? 'connected' : 'connecting';
+    if (!session.hasConnected) {
+      startConnectionTimeout(session);
+    }
     publish(session);
     if (role === 'caller') {
       try {
@@ -814,6 +956,9 @@ export async function acceptIncomingCall() {
     await startInCallAudio(session);
     if (activeSession !== session || TERMINAL_PHASES.has(session.call?.phase ?? 'ended')) return;
     session.status = session.hasConnected ? 'connected' : 'connecting';
+    if (!session.hasConnected) {
+      startConnectionTimeout(session);
+    }
     publish(session);
   } catch (error) {
     stopTransport(session, 'incoming-accept-failed');

@@ -62,6 +62,7 @@ export function RocketUserRow({
       <View style={styles.infoCol}>
         <RocketText
           color="primary"
+          ellipsizeMode="tail"
           numberOfLines={1}
           style={styles.nameText}
           variant="bodyMedium">
@@ -70,6 +71,7 @@ export function RocketUserRow({
         {username ? (
           <RocketText
             color="secondary"
+            ellipsizeMode="tail"
             numberOfLines={1}
             style={styles.usernameText}
             variant="caption">
@@ -79,6 +81,7 @@ export function RocketUserRow({
         {subtitle ? (
           <RocketText
             color="muted"
+            ellipsizeMode="tail"
             numberOfLines={1}
             style={styles.subtitleText}
             variant="caption">
@@ -108,6 +111,7 @@ export function RocketUserRow({
           accessibilityHint={accessibilityHint || `View @${username}'s profile`}
           accessibilityLabel={accessibilityLabel || `${displayName}, @${username}`}
           accessibilityRole="button"
+          contentContainerStyle={styles.pressableContent}
           disabled={disabled}
           hitSlop={4}
           onPress={onPress}
@@ -140,13 +144,21 @@ const styles = StyleSheet.create({
   },
   pressableArea: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     marginRight: SpacingScale.sm,
     borderRadius: Radius.md,
   },
+  pressableContent: {
+    flex: 1,
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
   mainContent: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: SpacingScale.md,
@@ -154,9 +166,11 @@ const styles = StyleSheet.create({
   avatarWrap: {
     justifyContent: 'center',
     alignItems: 'center',
+    flexShrink: 0,
   },
   infoCol: {
     flex: 1,
+    minWidth: 0,
     justifyContent: 'center',
   },
   nameText: {
@@ -173,5 +187,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: SpacingScale.xs,
+    flexShrink: 0,
   },
 });

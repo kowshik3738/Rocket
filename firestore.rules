@@ -568,36 +568,16 @@ service cloud.firestore {
             && validReplyTarget(get(/databases/$(database)/documents/conversations/$(conversationId)/messages/$(msgData.replyToMessageId)).data, msgData);
         }
 
-        function validCallHistory(messageId) {
-          return request.auth != null
-            && request.resource.data.keys().hasAll([
-              'callId', 'callerId', 'calleeId', 'callOutcome',
-              'callEndedAt', 'createdAt'
-            ])
-            && request.resource.data.keys().hasOnly([
-              'callId', 'callerId', 'calleeId', 'callOutcome',
-              'callAnsweredAt', 'callEndedAt', 'createdAt'
-            ])
-            && request.resource.data.callId is string
-            && request.resource.data.callerId is string
-            && request.resource.data.calleeId is string
-            && request.resource.data.callEndedAt is timestamp
-            && request.resource.data.createdAt is timestamp
-            && messageId == 'call_' + request.resource.data.callId
-            && validCallHistoryForTerminalCall();
-        }
-
-        function validCallHistoryForTerminalCall() {
-          let call = get(/databases/$(database)/documents/calls/$(request.resource.data.callId)).data;
-          let conversation = get(/databases/$(database)/documents/conversations/$(conversationId)).data;
+        function validTerminalCall(call, conversation) {
           return call.conversationId == conversationId
-            && call.kind == 'voice'
             && call.callerId == request.resource.data.callerId
             && call.calleeId == request.resource.data.calleeId
             && call.callerId != call.calleeId
             && (request.auth.uid == call.callerId || request.auth.uid == call.calleeId)
             && ((conversation.participantA == call.callerId && conversation.participantB == call.calleeId)
               || (conversation.participantB == call.callerId && conversation.participantA == call.calleeId))
+            && ((call.kind == 'voice' && (!request.resource.data.keys().hasAny(['callType']) || request.resource.data.callType == 'voice'))
+              || (call.kind == 'video' && request.resource.data.keys().hasAll(['callType']) && request.resource.data.callType == 'video'))
             && call.endedAt is timestamp
             && request.resource.data.callEndedAt == call.endedAt
             && request.resource.data.createdAt == call.endedAt
@@ -613,6 +593,56 @@ service cloud.firestore {
                 && request.resource.data.keys().hasAll(['callAnsweredAt'])
                 && request.resource.data.callAnsweredAt is timestamp
                 && request.resource.data.callAnsweredAt == call.answeredAt));
+        }
+
+        function validVoiceCallHistory() {
+          return (!request.resource.data.keys().hasAny(['callType']) || request.resource.data.callType == 'voice')
+            && exists(/databases/$(database)/documents/calls/$(request.resource.data.callId))
+            && exists(/databases/$(database)/documents/conversations/$(conversationId))
+            && get(/databases/$(database)/documents/calls/$(request.resource.data.callId)).data.kind == 'voice'
+            && validTerminalCall(
+              get(/databases/$(database)/documents/calls/$(request.resource.data.callId)).data,
+              get(/databases/$(database)/documents/conversations/$(conversationId)).data
+            );
+        }
+
+        function validVideoCallHistory() {
+          return request.resource.data.keys().hasAll(['callType'])
+            && request.resource.data.callType == 'video'
+            && exists(/databases/$(database)/documents/videoCalls/$(request.resource.data.callId))
+            && exists(/databases/$(database)/documents/conversations/$(conversationId))
+            && get(/databases/$(database)/documents/videoCalls/$(request.resource.data.callId)).data.kind == 'video'
+            && validTerminalCall(
+              get(/databases/$(database)/documents/videoCalls/$(request.resource.data.callId)).data,
+              get(/databases/$(database)/documents/conversations/$(conversationId)).data
+            );
+        }
+
+        function validCallHistoryForTerminalCall() {
+          return validVoiceCallHistory() || validVideoCallHistory();
+        }
+
+        function validCallHistory(messageId) {
+          return request.auth != null
+            && request.resource.data.keys().hasAll([
+              'callId', 'callerId', 'calleeId', 'callOutcome',
+              'callEndedAt', 'createdAt'
+            ])
+            && request.resource.data.keys().hasOnly([
+              'callId', 'callerId', 'calleeId', 'callOutcome',
+              'callType', 'callAnsweredAt', 'callEndedAt', 'createdAt'
+            ])
+            && request.resource.data.callId is string
+            && request.resource.data.callerId is string
+            && request.resource.data.calleeId is string
+            && request.resource.data.callOutcome is string
+            && request.resource.data.callEndedAt is timestamp
+            && request.resource.data.createdAt is timestamp
+            && (!request.resource.data.keys().hasAny(['callType'])
+              || (request.resource.data.callType is string
+                && (request.resource.data.callType == 'voice' || request.resource.data.callType == 'video')))
+            && messageId == 'call_' + request.resource.data.callId
+            && validCallHistoryForTerminalCall();
         }
 
         allow read: if request.auth != null

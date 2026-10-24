@@ -1,8 +1,7 @@
-import { usePathname, useRouter } from 'expo-router';
+import { useRouter } from 'expo-router';
 import React, { PropsWithChildren, useEffect, useRef, useState } from 'react';
-import { AppState, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, StyleSheet, View } from 'react-native';
 
-import { useRocketTheme } from '@/design-system';
 import { useAuth } from '@/providers/auth-provider';
 import {
   disposeVideoCallSession,
@@ -18,8 +17,6 @@ export function VideoCallProvider({ children }: PropsWithChildren) {
   const router = useRouter();
   const routerRef = useRef(router);
   routerRef.current = router;
-  const pathname = usePathname();
-  const { colors } = useRocketTheme();
 
   const appState = useRef(AppState.currentState);
   const incomingCalls = useRef<VideoCallRecord[]>([]);
@@ -103,47 +100,9 @@ export function VideoCallProvider({ children }: PropsWithChildren) {
     };
   }, [loading, profileError, profileMissing, user?.uid]);
 
-  const activeCall = callState.call;
-  const isVideoCallScreen = pathname.startsWith('/video-call/');
-  const showActiveCallBar =
-    !!activeCall &&
-    !['cancelled', 'declined', 'failed', 'ended'].includes(activeCall.phase) &&
-    !isVideoCallScreen;
-
-  return (
-    <View style={styles.root}>
-      {children}
-      {showActiveCallBar ? (
-        <Pressable
-          accessibilityLabel="Return to active video call"
-          onPress={() => {
-            router.push(`/video-call/${activeCall.id}` as any);
-          }}
-          style={[styles.activeCallBar, { backgroundColor: colors.highlight }]}>
-          <Text style={styles.activeCallTitle}>📹 Video call active</Text>
-          <Text style={styles.activeCallAction}>Return</Text>
-        </Pressable>
-      ) : null}
-    </View>
-  );
+  return <View style={styles.root}>{children}</View>;
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  activeCallBar: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    top: 54,
-    minHeight: 46,
-    borderRadius: 14,
-    paddingHorizontal: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    zIndex: 999,
-    elevation: 10,
-  },
-  activeCallTitle: { color: '#FFF', fontSize: 14, fontWeight: '700' },
-  activeCallAction: { color: '#FFF', fontSize: 13, fontWeight: '800', opacity: 0.9 },
 });

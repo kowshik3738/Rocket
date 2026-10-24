@@ -25,10 +25,23 @@ import {
 } from 'react-native-webrtc';
 
 import { db } from '@/lib/firebase';
+import {
+  FirestoreTimestampValue,
+  getFirestoreTimestampMillis,
+  recordCallHistory,
+} from '@/services/messaging-service';
 import { dispatchPushNotification } from '@/services/notification-service';
 
-const STUN_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+const STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
 const TERMINAL_PHASES = new Set<VideoCallPhase>(['cancelled', 'declined', 'failed', 'ended']);
+const TERMINAL_HISTORY_READ_ATTEMPTS = 3;
+const TERMINAL_HISTORY_RETRY_DELAY_MS = 200;
+const CONNECTION_TIMEOUT_MS = 25_000;
 
 export type VideoCallPhase = 'ringing' | 'accepted' | 'cancelled' | 'declined' | 'failed' | 'ended';
 export type VideoCallRole = 'caller' | 'callee';
@@ -91,6 +104,9 @@ type VideoCallSession = {
   receivedCandidateIds: Set<string>;
   hasConnected: boolean;
   terminalTransitionInFlight: boolean;
+  connectionTimeoutTimer: ReturnType<typeof setTimeout> | null;
+  localCandidatesGathered: number;
+  remoteCandidatesApplied: number;
   unsubscribeCall: (() => void) | null;
   unsubscribeRemoteCandidates: (() => void) | null;
 };
@@ -217,7 +233,34 @@ function stopInCallAudio(session: VideoCallSession) {
   }
 }
 
+function clearConnectionTimeout(session: VideoCallSession) {
+  if (session.connectionTimeoutTimer) {
+    clearTimeout(session.connectionTimeoutTimer);
+    session.connectionTimeoutTimer = null;
+  }
+}
+
+function startConnectionTimeout(session: VideoCallSession) {
+  clearConnectionTimeout(session);
+  session.connectionTimeoutTimer = setTimeout(() => {
+    if (activeSession !== session || session.hasConnected || TERMINAL_PHASES.has(session.call?.phase ?? 'ended')) {
+      return;
+    }
+    console.warn('[Rocket video diagnostic] Connection timeout triggered after 25s without media connectivity', {
+      callId: session.callId,
+      role: session.role,
+      peerState: session.peer?.connectionState ?? 'null',
+      iceState: session.peer?.iceConnectionState ?? 'null',
+      localCandidates: session.localCandidatesGathered,
+      remoteCandidates: session.remoteCandidatesApplied,
+      timeoutTrigger: 'connection_negotiation_timeout',
+    });
+    void failConnection(session);
+  }, CONNECTION_TIMEOUT_MS);
+}
+
 function cleanupLocalMedia(session: VideoCallSession) {
+  clearConnectionTimeout(session);
   if (session.localStream) {
     session.localStream.getTracks().forEach((track) => {
       try {
@@ -237,6 +280,7 @@ function disposeSession() {
   activeSession = null;
 
   stopInCallAudio(session);
+  clearConnectionTimeout(session);
   cleanupLocalMedia(session);
 
   if (session.unsubscribeCall) {
@@ -259,6 +303,126 @@ function disposeSession() {
 
   session.remoteStream = null;
   publish(null);
+}
+
+type TerminalHistoryCall = {
+  callId: string;
+  conversationId: string | null;
+  callerId: string | null;
+  calleeId: string | null;
+  phase: VideoCallPhase | null;
+  answeredAt: FirestoreTimestampValue | null;
+  endedAt: FirestoreTimestampValue | null;
+  answeredAtMillis: number | null;
+  endedAtMillis: number | null;
+  endedBy: string | null;
+  callerAndCalleeDiffer: boolean;
+  authenticatedUidIsParticipant: boolean;
+  failedPredicates: string[];
+};
+
+function historyTimestampOrNull(value: unknown): FirestoreTimestampValue | null {
+  return getFirestoreTimestampMillis(value) == null ? null : value as FirestoreTimestampValue;
+}
+
+function mapTerminalHistoryCall(callId: string, data: Record<string, unknown>, userId: string): TerminalHistoryCall {
+  const conversationId = typeof data.conversationId === 'string' ? data.conversationId : null;
+  const callerId = typeof data.callerId === 'string' ? data.callerId : null;
+  const calleeId = typeof data.calleeId === 'string' ? data.calleeId : null;
+  const phase = (data.phase === 'cancelled' || data.phase === 'declined' || data.phase === 'failed' || data.phase === 'ended')
+    ? data.phase
+    : null;
+  const answeredAt = historyTimestampOrNull(data.answeredAt);
+  const endedAt = historyTimestampOrNull(data.endedAt);
+  const answeredAtMillis = getFirestoreTimestampMillis(data.answeredAt);
+  const endedAtMillis = getFirestoreTimestampMillis(data.endedAt);
+  const endedBy = typeof data.endedBy === 'string' ? data.endedBy : null;
+  const callerAndCalleeDiffer = !!callerId && !!calleeId && callerId !== calleeId;
+  const authenticatedUidIsParticipant = !!callerId && !!calleeId && (userId === callerId || userId === calleeId);
+  const failedPredicates: string[] = [];
+
+  if (!conversationId) failedPredicates.push('conversationId is a string');
+  if (!callerId) failedPredicates.push('callerId is a string');
+  if (!calleeId) failedPredicates.push('calleeId is a string');
+  if (phase !== 'cancelled' && phase !== 'declined' && phase !== 'failed' && phase !== 'ended') failedPredicates.push('phase is terminal');
+  if (!endedAt) failedPredicates.push('endedAt does not yield finite timestamp milliseconds');
+  if (phase === 'ended' && !answeredAt) failedPredicates.push('answeredAt does not yield finite timestamp milliseconds for completed calls');
+
+  return {
+    callId,
+    conversationId,
+    callerId,
+    calleeId,
+    phase,
+    answeredAt,
+    endedAt,
+    answeredAtMillis,
+    endedAtMillis,
+    endedBy,
+    callerAndCalleeDiffer,
+    authenticatedUidIsParticipant,
+    failedPredicates,
+  };
+}
+
+function delayTerminalHistoryRead() {
+  return new Promise<void>((resolve) => setTimeout(resolve, TERMINAL_HISTORY_RETRY_DELAY_MS));
+}
+
+function hasOnlyPendingTimestampFailures(call: TerminalHistoryCall) {
+  return call.failedPredicates.length > 0
+    && call.failedPredicates.every((predicate) => predicate.startsWith('endedAt does not yield') || predicate.startsWith('answeredAt does not yield'));
+}
+
+async function readTerminalHistoryCall(callId: string, userId: string): Promise<TerminalHistoryCall> {
+  for (let attempt = 1; attempt <= TERMINAL_HISTORY_READ_ATTEMPTS; attempt += 1) {
+    const snapshot = await getDocFromServer(callRef(callId));
+    if (!snapshot.exists()) {
+      throw new Error('The terminal video call could not be read.');
+    }
+
+    const data = snapshot.data() as Record<string, unknown>;
+    const call = mapTerminalHistoryCall(snapshot.id, data, userId);
+    if (!hasOnlyPendingTimestampFailures(call) || attempt === TERMINAL_HISTORY_READ_ATTEMPTS) return call;
+    await delayTerminalHistoryRead();
+  }
+
+  throw new Error('The terminal video call could not be read.');
+}
+
+async function persistTerminalHistory(callId: string, userId: string) {
+  const call = await readTerminalHistoryCall(callId, userId);
+  if (call.failedPredicates.length > 0 || !call.conversationId || !call.callerId || !call.calleeId || !call.endedAt) {
+    throw new Error(`The terminal video call does not contain valid history data: ${call.failedPredicates.join(', ')}`);
+  }
+
+  if (call.phase !== 'cancelled' && call.phase !== 'declined' && call.phase !== 'failed' && call.phase !== 'ended') {
+    throw new Error('The terminal video call does not contain a terminal phase.');
+  }
+
+  if (call.phase === 'failed') return;
+
+  const outcome = call.phase === 'ended' ? 'completed' : call.phase;
+  await recordCallHistory({
+    callId: call.callId,
+    conversationId: call.conversationId,
+    callerId: call.callerId,
+    calleeId: call.calleeId,
+    outcome,
+    answeredAt: call.answeredAt,
+    endedAt: call.endedAt,
+    callType: 'video',
+  });
+}
+
+function scheduleTerminalHistory(callId: string, userId: string) {
+  void persistTerminalHistory(callId, userId).catch((error) => {
+    console.error('[Rocket video call history] persistence failed', {
+      callId,
+      uid: userId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
 }
 
 export function disposeVideoCallSession() {
@@ -300,28 +464,38 @@ async function flushLocalCandidates(session: VideoCallSession) {
   }
 }
 
-function applyOrQueueRemoteCandidate(session: VideoCallSession, candidate: CandidatePayload) {
+async function applyOrQueueRemoteCandidate(session: VideoCallSession, candidate: CandidatePayload) {
   if (!session.peer || !session.remoteDescriptionSet) {
     session.remoteCandidateQueue.push(candidate);
     return;
   }
+  if (!candidate.candidate || candidate.candidate.trim().length === 0) return;
+  if (candidate.sdpMid == null && candidate.sdpMLineIndex == null) return;
+
   try {
-    void session.peer.addIceCandidate(new RTCIceCandidate(candidate));
+    await session.peer.addIceCandidate(new RTCIceCandidate(candidate));
+    session.remoteCandidatesApplied += 1;
+    console.log('[Rocket video diagnostic] remote ICE candidate applied', {
+      callId: session.callId,
+      role: session.role,
+      count: session.remoteCandidatesApplied,
+      sdpMid: candidate.sdpMid,
+      sdpMLineIndex: candidate.sdpMLineIndex,
+    });
   } catch (err) {
-    console.warn('[Rocket video] addIceCandidate error', err);
+    console.warn('[Rocket video diagnostic] addIceCandidate error', {
+      callId: session.callId,
+      reason: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 
-function flushRemoteCandidates(session: VideoCallSession) {
+async function flushRemoteCandidates(session: VideoCallSession) {
   if (!session.peer || !session.remoteDescriptionSet) return;
   const candidates = session.remoteCandidateQueue.splice(0);
-  candidates.forEach((candidate) => {
-    try {
-      void session.peer?.addIceCandidate(new RTCIceCandidate(candidate));
-    } catch (err) {
-      console.warn('[Rocket video] flush remote candidate error', err);
-    }
-  });
+  for (const candidate of candidates) {
+    await applyOrQueueRemoteCandidate(session, candidate);
+  }
 }
 
 function subscribeToRemoteCandidates(session: VideoCallSession) {
@@ -334,8 +508,13 @@ function subscribeToRemoteCandidates(session: VideoCallSession) {
       if (change.type !== 'added' || session.receivedCandidateIds.has(change.doc.id)) return;
       session.receivedCandidateIds.add(change.doc.id);
       const data = change.doc.data();
-      applyOrQueueRemoteCandidate(session, {
-        candidate: data.candidate as string,
+      if (
+        typeof data.candidate !== 'string'
+        || (data.sdpMid != null && typeof data.sdpMid !== 'string')
+        || (data.sdpMLineIndex != null && !Number.isInteger(data.sdpMLineIndex))
+      ) return;
+      void applyOrQueueRemoteCandidate(session, {
+        candidate: data.candidate,
         sdpMid: (data.sdpMid as string | undefined) ?? null,
         sdpMLineIndex: (data.sdpMLineIndex as number | undefined) ?? null,
       });
@@ -347,28 +526,114 @@ function createPeerConnection(session: VideoCallSession): RTCPeerConnection {
   const peer = new RTCPeerConnection({ iceServers: STUN_SERVERS });
 
   peer.onicecandidate = (event: { candidate: RTCIceCandidate | null }) => {
-    if (event.candidate) {
+    if (
+      event.candidate &&
+      typeof event.candidate.candidate === 'string' &&
+      event.candidate.candidate.trim().length > 0
+    ) {
+      session.localCandidatesGathered += 1;
+      console.log('[Rocket video diagnostic] local ICE candidate gathered', {
+        callId: session.callId,
+        role: session.role,
+        count: session.localCandidatesGathered,
+        sdpMid: event.candidate.sdpMid,
+        sdpMLineIndex: event.candidate.sdpMLineIndex,
+      });
       queueOrWriteLocalCandidate(session, candidatePayload(event.candidate));
     }
   };
 
   peer.ontrack = (event: { streams: MediaStream[] }) => {
+    console.log('[Rocket video diagnostic] ontrack received media stream', {
+      callId: session.callId,
+      role: session.role,
+      streamCount: event.streams?.length ?? 0,
+    });
     if (event.streams && event.streams[0]) {
       session.remoteStream = event.streams[0];
       publish(session);
     }
   };
 
-  peer.onconnectionstatechange = () => {
-    if (peer.connectionState === 'connected') {
+  peer.onsignalingstatechange = () => {
+    if (activeSession !== session) return;
+    console.log('[Rocket video diagnostic] signalingState changed', {
+      callId: session.callId,
+      role: session.role,
+      signalingState: peer.signalingState,
+    });
+  };
+
+  peer.onicegatheringstatechange = () => {
+    if (activeSession !== session) return;
+    console.log('[Rocket video diagnostic] iceGatheringState changed', {
+      callId: session.callId,
+      role: session.role,
+      iceGatheringState: peer.iceGatheringState,
+    });
+  };
+
+  peer.oniceconnectionstatechange = () => {
+    if (activeSession !== session) return;
+    const iceState = peer.iceConnectionState;
+    console.log('[Rocket video diagnostic] iceConnectionState changed', {
+      callId: session.callId,
+      role: session.role,
+      iceConnectionState: iceState,
+      connectionState: peer.connectionState,
+    });
+
+    if (iceState === 'connected' || iceState === 'completed') {
+      clearConnectionTimeout(session);
       session.hasConnected = true;
       session.status = 'connected';
       startInCallAudio(session);
       publish(session);
-    } else if (peer.connectionState === 'failed') {
+    } else if (iceState === 'failed') {
+      console.warn('[Rocket video diagnostic] ICE connection failed', {
+        callId: session.callId,
+        role: session.role,
+        failureReason: 'ice-failed',
+      });
+      clearConnectionTimeout(session);
       void failConnection(session);
-    } else if (peer.connectionState === 'disconnected') {
-      // Disconnection might recover; if it drops permanently, failConnection triggers
+    }
+  };
+
+  peer.onconnectionstatechange = () => {
+    if (activeSession !== session) return;
+    const connState = peer.connectionState;
+    console.log('[Rocket video diagnostic] connectionState changed', {
+      callId: session.callId,
+      role: session.role,
+      connectionState: connState,
+      iceConnectionState: peer.iceConnectionState,
+    });
+
+    if (connState === 'connected') {
+      clearConnectionTimeout(session);
+      session.hasConnected = true;
+      session.status = 'connected';
+      startInCallAudio(session);
+      publish(session);
+    } else if (connState === 'connecting') {
+      if (!session.hasConnected) {
+        session.status = 'connecting';
+        publish(session);
+      }
+    } else if (connState === 'failed') {
+      console.warn('[Rocket video diagnostic] peer connection failed', {
+        callId: session.callId,
+        role: session.role,
+        failureReason: 'peer-connection-failed',
+      });
+      clearConnectionTimeout(session);
+      void failConnection(session);
+    } else if (connState === 'disconnected') {
+      console.log('[Rocket video diagnostic] peer connection disconnected (may recover)', {
+        callId: session.callId,
+        role: session.role,
+      });
     }
   };
 
@@ -376,6 +641,9 @@ function createPeerConnection(session: VideoCallSession): RTCPeerConnection {
 }
 
 async function failConnection(session: VideoCallSession) {
+  clearConnectionTimeout(session);
+  stopInCallAudio(session);
+  cleanupLocalMedia(session);
   if (
     activeSession !== session ||
     !session.call ||
@@ -456,6 +724,9 @@ export async function startOutgoingVideoCall(
     remoteCandidateQueue: [],
     receivedCandidateIds: new Set(),
     hasConnected: false,
+    connectionTimeoutTimer: null,
+    localCandidatesGathered: 0,
+    remoteCandidatesApplied: 0,
     terminalTransitionInFlight: false,
     unsubscribeCall: null,
     unsubscribeRemoteCandidates: null,
@@ -536,24 +807,32 @@ export async function startOutgoingVideoCall(
       session.call = callData;
 
       if (callData.phase === 'accepted' && callData.answerSdp && !session.answerApplied) {
+        const answerSdp = callData.answerSdp;
         session.answerApplied = true;
         session.status = 'connecting';
+        if (!session.hasConnected) {
+          startConnectionTimeout(session);
+        }
         publish(session);
 
-        void peer
-          .setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: callData.answerSdp }))
-          .then(() => {
+        void (async () => {
+          try {
+            await peer.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: answerSdp }));
             session.remoteDescriptionSet = true;
-            flushRemoteCandidates(session);
-          })
-          .catch((err) => {
+            await flushRemoteCandidates(session);
+          } catch (err) {
             console.error('[Rocket video] setRemoteDescription error', err);
-          });
+            clearConnectionTimeout(session);
+            void failConnection(session);
+          }
+        })();
       } else if (TERMINAL_PHASES.has(callData.phase)) {
+        clearConnectionTimeout(session);
         session.status = 'ended';
         stopInCallAudio(session);
         cleanupLocalMedia(session);
         publish(session);
+        scheduleTerminalHistory(session.callId, session.userId);
       }
     });
 
@@ -608,6 +887,9 @@ export async function joinVideoCallSession(callId: string, userId: string): Prom
       remoteCandidateQueue: [],
       receivedCandidateIds: new Set(),
       hasConnected: false,
+      connectionTimeoutTimer: null,
+      localCandidatesGathered: 0,
+      remoteCandidatesApplied: 0,
       terminalTransitionInFlight: false,
       unsubscribeCall: null,
       unsubscribeRemoteCandidates: null,
@@ -639,10 +921,12 @@ export async function joinVideoCallSession(callId: string, userId: string): Prom
         if (!updated) return;
         session.call = updated;
         if (TERMINAL_PHASES.has(updated.phase)) {
+          clearConnectionTimeout(session);
           session.status = 'ended';
           stopInCallAudio(session);
           cleanupLocalMedia(session);
           publish(session);
+          scheduleTerminalHistory(session.callId, session.userId);
         }
       });
 
@@ -662,6 +946,9 @@ export async function acceptVideoCall(callId: string, calleeId: string): Promise
 
   try {
     session.status = 'connecting';
+    if (!session.hasConnected) {
+      startConnectionTimeout(session);
+    }
     publish(session);
 
     await session.peer.setRemoteDescription(
@@ -703,6 +990,7 @@ export async function declineVideoCall(callId: string, calleeId: string): Promis
       session.status = 'ended';
       publish(session);
     }
+    scheduleTerminalHistory(callId, calleeId);
     disposeSession();
   }
 }
@@ -722,6 +1010,7 @@ export async function cancelVideoCall(callId: string, callerId: string): Promise
       session.status = 'ended';
       publish(session);
     }
+    scheduleTerminalHistory(callId, callerId);
     disposeSession();
   }
 }
@@ -729,6 +1018,17 @@ export async function cancelVideoCall(callId: string, callerId: string): Promise
 export async function endActiveVideoCall(): Promise<void> {
   const session = activeSession;
   if (!session || !session.call) {
+    disposeSession();
+    return;
+  }
+
+  if (session.call.phase === 'ringing') {
+    if (session.role === 'caller') return cancelVideoCall(session.callId, session.userId);
+    return declineVideoCall(session.callId, session.userId);
+  }
+
+  if (!session.hasConnected) {
+    await failConnection(session);
     disposeSession();
     return;
   }
@@ -747,6 +1047,7 @@ export async function endActiveVideoCall(): Promise<void> {
   } finally {
     session.status = 'ended';
     publish(session);
+    scheduleTerminalHistory(callId, userId);
     disposeSession();
   }
 }

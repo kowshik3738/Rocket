@@ -16,6 +16,12 @@ import {
 
 import { useAuth } from '@/providers/auth-provider';
 import { uploadPostImage } from '@/services/cloudinary-service';
+import {
+  deleteMediaFromR2,
+  isR2PostMediaEnabled,
+  isR2ServerOrNetworkError,
+  uploadMediaToR2,
+} from '@/services/media-api-client';
 import { createPost } from '@/services/posts-service';
 import { getProfileColor, getProfileInitials } from '@/services/user-service';
 import {
@@ -92,11 +98,52 @@ export default function CreatePostScreen() {
     if (!user || publishing || (!text.trim() && !image)) return;
     setError('');
     setPublishing(true);
+    let uploadedR2Key: string | null = null;
     try {
-      const imageUrl = image
-        ? await uploadPostImage(image.base64, image.mimeType)
-        : null;
-      await createPost(user.uid, text, imageUrl);
+      let imageUrl: string | null = null;
+      if (image) {
+        if (isR2PostMediaEnabled()) {
+          // Limited pilot: Upload to Cloudflare R2 with automatic fallback to Cloudinary on server/network failure
+          try {
+            const result = await uploadMediaToR2({
+              base64: image.base64,
+              fileUri: image.uri,
+              mimeType: image.mimeType || 'image/jpeg',
+              fileName: image.fileName || undefined,
+              kind: 'post',
+              visibility: 'private',
+            });
+            imageUrl = result.url;
+            uploadedR2Key = result.key;
+          } catch (r2Error: unknown) {
+            // Re-throw client-side validation errors (400, 413, 415) so user sees the validation message
+            if (!isR2ServerOrNetworkError(r2Error)) {
+              throw r2Error;
+            }
+            console.warn(
+              '[Rocket post upload] R2 upload unavailable, falling back to Cloudinary:',
+              r2Error instanceof Error ? r2Error.message : r2Error
+            );
+            imageUrl = await uploadPostImage(image.base64, image.mimeType);
+          }
+        } else {
+          // Existing production path: Upload to Cloudinary
+          imageUrl = await uploadPostImage(image.base64, image.mimeType);
+        }
+      }
+
+      try {
+        await createPost(user.uid, text, imageUrl);
+      } catch (firestoreError) {
+        // If Firestore write fails and an R2 asset was created, attempt cleanup
+        if (uploadedR2Key) {
+          deleteMediaFromR2(uploadedR2Key).catch((cleanupErr) => {
+            console.warn('[Rocket post cleanup] Failed to delete orphaned R2 asset:', cleanupErr);
+          });
+        }
+        throw firestoreError;
+      }
+
       setText('');
       setImage(null);
       if (router.canGoBack()) {

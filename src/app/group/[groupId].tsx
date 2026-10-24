@@ -38,6 +38,7 @@ import {
   useRocketTheme,
 } from '@/design-system';
 import { useAuth } from '@/providers/auth-provider';
+import { ACTIVE_CALL_BANNER_OFFSET, useActiveCall } from '@/providers/call-provider';
 import { uploadChatFile, uploadChatVideo, uploadPostImage, uploadVoiceMessage } from '@/services/cloudinary-service';
 import { RocketLocationCard } from '@/components/RocketLocationCard';
 import { RocketVoiceMessage } from '@/components/RocketVoiceMessage';
@@ -211,6 +212,9 @@ export default function GroupChatScreen() {
   const router = useRouter();
   const { user } = useAuth();
   const insets = useSafeAreaInsets();
+  const activeCall = useActiveCall();
+  const isCallActive = !!activeCall;
+  const bannerSpacing = isCallActive ? ACTIVE_CALL_BANNER_OFFSET : 0;
   const { colors } = useRocketTheme();
 
   const [group, setGroup] = useState<Group | null>(null);
@@ -748,7 +752,7 @@ export default function GroupChatScreen() {
         styles.screen,
         {
           backgroundColor: colors.background,
-          paddingTop: Math.max(insets.top, 10),
+          paddingTop: Math.max(insets.top, 10) + bannerSpacing,
         },
       ]}>
       <StatusBar style="light" />

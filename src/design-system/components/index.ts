@@ -15,5 +15,6 @@ export * from './RocketEmptyState';
 export * from './RocketBrand';
 export * from './RocketChatRow';
 export * from './RocketPostCard';
+export * from './RocketPostImage';
 export * from './RocketProfileHero';
 export * from './RocketUserRow';

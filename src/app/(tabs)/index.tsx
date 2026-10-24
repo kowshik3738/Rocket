@@ -178,7 +178,8 @@ export default function FeedScreen() {
                 hitSlop={8}
                 onPress={() => {
                   listRef.current?.scrollToOffset({ offset: 0, animated: true });
-                }}>
+                }}
+                style={({ pressed }) => [{ opacity: pressed ? 0.75 : 1 }]}>
                 <RocketBrand compact showSpark />
               </Pressable>
 
@@ -187,29 +188,39 @@ export default function FeedScreen() {
                   accessibilityHint="View activity and friend requests"
                   accessibilityLabel="Activity and requests"
                   accessibilityRole="button"
-                  hitSlop={8}
+                  hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
                   onPress={() => router.push('/friends')}
-                  style={[
+                  style={({ pressed }) => [
                     styles.headerIconButton,
-                    { backgroundColor: colors.surfaceSecondary },
+                    {
+                      backgroundColor: colors.surfaceSecondary,
+                      borderColor: colors.borderSubtle,
+                      opacity: pressed ? 0.8 : 1,
+                      transform: [{ scale: pressed ? 0.94 : 1 }],
+                    },
                   ]}>
-                  <Ionicons color={colors.primaryText} name="heart-outline" size={21} />
+                  <Ionicons color={colors.primaryText} name="heart-outline" size={20} />
                 </Pressable>
 
                 <Pressable
                   accessibilityHint="Open direct messages"
                   accessibilityLabel="Direct messages"
                   accessibilityRole="button"
-                  hitSlop={8}
+                  hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
                   onPress={() => router.push('/(tabs)/chats')}
-                  style={[
+                  style={({ pressed }) => [
                     styles.headerIconButton,
-                    { backgroundColor: colors.surfaceSecondary },
+                    {
+                      backgroundColor: colors.surfaceSecondary,
+                      borderColor: colors.borderSubtle,
+                      opacity: pressed ? 0.8 : 1,
+                      transform: [{ scale: pressed ? 0.94 : 1 }],
+                    },
                   ]}>
                   <Ionicons
                     color={colors.primaryText}
                     name="paper-plane-outline"
-                    size={19}
+                    size={18}
                   />
                 </Pressable>
               </View>
@@ -257,7 +268,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: SpacingScale.lg,
-    paddingBottom: SpacingScale.xs,
+    paddingVertical: SpacingScale.xs,
+    minHeight: 48,
   },
   headerActions: {
     flexDirection: 'row',
@@ -268,6 +280,7 @@ const styles = StyleSheet.create({
     width: 38,
     height: 38,
     borderRadius: 19,
+    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },

@@ -47,6 +47,7 @@ import {
   RocketIconButton,
   RocketLoadingIndicator,
   RocketPostCard,
+  RocketPostImage,
   RocketPressable,
   RocketProfileHero,
   RocketScreen,
@@ -707,9 +708,9 @@ export default function OtherUserProfileScreen() {
           accessibilityRole="imagebutton"
           onPress={() => setPhotoViewerUrl(item.imageUrl)}
           style={[styles.gridTile, { width: gridItemSize, height: gridItemSize }]}>
-          <Image
+          <RocketPostImage
             contentFit="cover"
-            source={item.imageUrl}
+            sourceUrl={item.imageUrl}
             style={styles.gridImage}
           />
         </Pressable>
@@ -1034,9 +1035,9 @@ export default function OtherUserProfileScreen() {
             variant="filled"
           />
           {photoViewerUrl ? (
-            <Image
+            <RocketPostImage
               contentFit="contain"
-              source={photoViewerUrl}
+              sourceUrl={photoViewerUrl}
               style={styles.viewerImage}
             />
           ) : null}

@@ -14,7 +14,7 @@ import { useReducedMotion } from '../hooks/useReducedMotion';
 
 export interface RocketPressableProps extends Omit<PressableProps, 'style'> {
   children: React.ReactNode | ((state: { pressed: boolean }) => React.ReactNode);
-  style?: StyleProp<ViewStyle>;
+  style?: StyleProp<ViewStyle> | ((state: { pressed: boolean }) => StyleProp<ViewStyle>);
   pressedStyle?: StyleProp<ViewStyle>;
   contentContainerStyle?: StyleProp<ViewStyle>;
   pressScale?: number;
@@ -90,26 +90,49 @@ export function RocketPressable({
       hitSlop={hitSlop}
       onPressIn={handlePressIn}
       onPressOut={handlePressOut}
-      style={({ pressed }) => [
-        styles.base,
-        disabled && styles.disabled,
-        typeof style === 'function' ? null : style,
-        pressed && pressedStyle,
-      ]}
+      style={(state) => {
+        const userStyle = typeof style === 'function' ? style(state) : style;
+        return [
+          styles.base,
+          disabled && styles.disabled,
+          userStyle,
+          state.pressed && pressedStyle,
+        ];
+      }}
       {...rest}>
-      {({ pressed }) => (
-        <Animated.View
-          style={[
-            styles.animatedContainer,
-            contentContainerStyle,
-            {
-              transform: [{ scale }],
-              opacity: disabled ? AnimationOpacities.disabled : opacity,
-            },
-          ]}>
-          {typeof children === 'function' ? children({ pressed }) : children}
-        </Animated.View>
-      )}
+      {(state) => {
+        const userStyle = typeof style === 'function' ? style(state) : style;
+        const flatStyle = StyleSheet.flatten(userStyle);
+
+        const isFullWidthOrFlex =
+          flatStyle?.flex === 1 ||
+          flatStyle?.width === '100%' ||
+          flatStyle?.alignSelf === 'stretch';
+
+        const dynamicAnimatedStyle: ViewStyle = {
+          ...(isFullWidthOrFlex && { width: '100%', alignSelf: 'stretch' }),
+          ...(flatStyle?.flex !== undefined && { flex: flatStyle.flex }),
+          ...(flatStyle?.flexDirection && { flexDirection: flatStyle.flexDirection }),
+          ...(flatStyle?.justifyContent && { justifyContent: flatStyle.justifyContent }),
+          ...(flatStyle?.alignItems && { alignItems: flatStyle.alignItems }),
+          ...(flatStyle?.gap !== undefined && { gap: flatStyle.gap }),
+        };
+
+        return (
+          <Animated.View
+            style={[
+              styles.animatedContainer,
+              dynamicAnimatedStyle,
+              contentContainerStyle,
+              {
+                transform: [{ scale }],
+                opacity: disabled ? AnimationOpacities.disabled : opacity,
+              },
+            ]}>
+            {typeof children === 'function' ? children(state) : children}
+          </Animated.View>
+        );
+      }}
     </Pressable>
   );
 }

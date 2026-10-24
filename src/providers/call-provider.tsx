@@ -1,10 +1,78 @@
+import { Ionicons } from '@expo/vector-icons';
 import { usePathname, useRouter } from 'expo-router';
 import { PropsWithChildren, useEffect, useRef, useState } from 'react';
 import { AppState, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors } from '@/components/rocket-ui';
 import { useAuth } from '@/providers/auth-provider';
-import { CallRecord, CallState, disposeCallSession, getCallState, subscribeToCallState, subscribeToIncomingCalls } from '@/services/call-service';
+import {
+  CallRecord,
+  CallState,
+  disposeCallSession,
+  getCallState,
+  subscribeToCallState,
+  subscribeToIncomingCalls,
+} from '@/services/call-service';
+import {
+  getVideoCallState,
+  subscribeToVideoCallState,
+  VideoCallRecord,
+} from '@/services/video-call-service';
+
+export const ACTIVE_CALL_BANNER_HEIGHT = 42;
+export const ACTIVE_CALL_BANNER_OFFSET = 50;
+
+export type ActiveCall = {
+  type: 'voice' | 'video';
+  id: string;
+} | null;
+
+export function useActiveCall(): ActiveCall {
+  const [voiceCall, setVoiceCall] = useState<CallRecord | null>(() => {
+    const call = getCallState().call;
+    return call && !['cancelled', 'declined', 'failed', 'ended'].includes(call.phase)
+      ? call
+      : null;
+  });
+  const [videoCall, setVideoCall] = useState<VideoCallRecord | null>(() => {
+    const call = getVideoCallState().call;
+    return call && !['cancelled', 'declined', 'failed', 'ended'].includes(call.phase)
+      ? call
+      : null;
+  });
+
+  useEffect(() => {
+    const unsubVoice = subscribeToCallState((nextState) => {
+      const call =
+        nextState.call &&
+        !['cancelled', 'declined', 'failed', 'ended'].includes(nextState.call.phase)
+          ? nextState.call
+          : null;
+      setVoiceCall(call);
+    });
+    const unsubVideo = subscribeToVideoCallState((nextState) => {
+      const call =
+        nextState.call &&
+        !['cancelled', 'declined', 'failed', 'ended'].includes(nextState.call.phase)
+          ? nextState.call
+          : null;
+      setVideoCall(call);
+    });
+    return () => {
+      unsubVoice();
+      unsubVideo();
+    };
+  }, []);
+
+  if (videoCall) {
+    return { type: 'video', id: videoCall.id };
+  }
+  if (voiceCall) {
+    return { type: 'voice', id: voiceCall.id };
+  }
+  return null;
+}
 
 export function CallProvider({ children }: PropsWithChildren) {
   const { loading, profileError, profileMissing, user } = useAuth();
@@ -12,11 +80,14 @@ export function CallProvider({ children }: PropsWithChildren) {
   const routerRef = useRef(router);
   routerRef.current = router;
   const pathname = usePathname();
+  const insets = useSafeAreaInsets();
   const appState = useRef(AppState.currentState);
   const incomingCalls = useRef<CallRecord[]>([]);
   const navigatedCallIds = useRef(new Set<string>());
   const terminalCallIds = useRef(new Set<string>());
-  const [callState, setCallState] = useState<CallState>(getCallState());
+  const [_callState, setCallState] = useState<CallState>(getCallState());
+
+  const activeCall = useActiveCall();
 
   useEffect(() => subscribeToCallState((nextState) => {
     if (nextState.call && ['cancelled', 'declined', 'failed', 'ended'].includes(nextState.call.phase)) {
@@ -79,42 +150,96 @@ export function CallProvider({ children }: PropsWithChildren) {
     };
   }, [loading, profileError, profileMissing, user?.uid]);
 
-  const activeCall = callState.call;
-  const isCallScreen = pathname.startsWith('/call/');
-  const showActiveCallBar = !!activeCall
-    && !['cancelled', 'declined', 'failed', 'ended'].includes(activeCall.phase)
-    && !isCallScreen;
+  const isCallScreen =
+    pathname.startsWith('/call/') || pathname.startsWith('/video-call/');
+  const showActiveCallBar = !!activeCall && !isCallScreen;
 
-  return <View style={styles.root}>
-    {children}
-    {showActiveCallBar ? (
-      <Pressable accessibilityLabel="Return to active voice call" onPress={() => {
-        router.push(`/call/${activeCall.id}`);
-      }} style={styles.activeCallBar}>
-        <Text style={styles.activeCallTitle}>Voice call active</Text>
-        <Text style={styles.activeCallAction}>Return</Text>
-      </Pressable>
-    ) : null}
-  </View>;
+  return (
+    <View style={styles.root}>
+      {children}
+      {showActiveCallBar ? (
+        <Pressable
+          accessibilityLabel={
+            activeCall.type === 'video'
+              ? 'Return to active video call'
+              : 'Return to active voice call'
+          }
+          onPress={() => {
+            if (activeCall.type === 'video') {
+              router.push(`/video-call/${activeCall.id}` as any);
+            } else {
+              router.push(`/call/${activeCall.id}`);
+            }
+          }}
+          style={[
+            styles.activeCallBar,
+            {
+              top: Math.max(insets.top, 8) + 2,
+              backgroundColor: activeCall.type === 'video' ? '#FF3E83' : colors.accent,
+            },
+          ]}>
+          <View style={styles.activeCallLeft}>
+            <Ionicons
+              color="#FFF"
+              name={activeCall.type === 'video' ? 'videocam' : 'call'}
+              size={16}
+            />
+            <Text style={styles.activeCallTitle}>
+              {activeCall.type === 'video' ? 'Video call active' : 'Voice call active'}
+            </Text>
+          </View>
+          <View style={styles.activeCallActionWrap}>
+            <Text style={styles.activeCallAction}>Return ›</Text>
+          </View>
+        </Pressable>
+      ) : null}
+    </View>
+  );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
   activeCallBar: {
     position: 'absolute',
-    left: 16,
-    right: 16,
-    top: 108,
-    minHeight: 46,
-    borderRadius: 14,
+    left: 12,
+    right: 12,
+    height: ACTIVE_CALL_BANNER_HEIGHT,
+    borderRadius: 12,
     paddingHorizontal: 14,
-    backgroundColor: colors.accent,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    zIndex: 100,
-    elevation: 8,
+    zIndex: 9999,
+    elevation: 20,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.25,
+    shadowRadius: 4,
   },
-  activeCallTitle: { color: '#FFF', fontSize: 15, fontWeight: '900' },
-  activeCallAction: { color: '#EAF5FF', fontSize: 13, fontWeight: '800' },
+  activeCallLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+  },
+  activeCallTitle: {
+    color: '#FFF',
+    fontSize: 14,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  activeCallActionWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  activeCallAction: {
+    color: '#FFF',
+    fontSize: 12,
+    fontWeight: '800',
+  },
 });

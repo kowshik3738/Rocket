@@ -23,6 +23,7 @@ import {
   saveNotificationPreferences,
   syncPushTokenPreferences,
 } from '@/services/notification-service';
+import { testMediaApiAuth } from '@/services/media-api-client';
 import {
   RocketButton,
   RocketCard,
@@ -50,6 +51,7 @@ function SettingsRow({ title, detail, icon, onPress }: SettingsRowProps) {
       accessibilityHint={`Open ${title}`}
       accessibilityLabel={`${title}, ${detail}`}
       accessibilityRole="button"
+      contentContainerStyle={styles.rowContent}
       onPress={onPress}
       pressScale={0.985}
       pressedStyle={{ backgroundColor: colors.surfaceSecondary }}
@@ -63,10 +65,10 @@ function SettingsRow({ title, detail, icon, onPress }: SettingsRowProps) {
           <Text style={styles.rowIcon}>{icon}</Text>
         </View>
         <View style={styles.rowInfo}>
-          <RocketText style={styles.rowTitle} variant="bodyMedium">
+          <RocketText ellipsizeMode="tail" numberOfLines={1} style={styles.rowTitle} variant="bodyMedium">
             {title}
           </RocketText>
-          <RocketText color="secondary" variant="caption">
+          <RocketText color="secondary" ellipsizeMode="tail" numberOfLines={2} style={styles.rowDetail} variant="caption">
             {detail}
           </RocketText>
         </View>
@@ -103,6 +105,52 @@ export default function SettingsScreen() {
   const [notificationSettingsLoading, setNotificationSettingsLoading] = useState(true);
   const [notificationWorking, setNotificationWorking] = useState(false);
   const [notificationStatus, setNotificationStatus] = useState('');
+  const [testingMediaApi, setTestingMediaApi] = useState(false);
+  const [mediaApiTestStatus, setMediaApiTestStatus] = useState<{
+    success: boolean;
+    title: string;
+    detail: string;
+  } | null>(null);
+
+  async function handleTestMediaApi() {
+    if (testingMediaApi) return;
+    setTestingMediaApi(true);
+    try {
+      const result = await testMediaApiAuth();
+      if (result.authenticated) {
+        const detail = `HTTP ${result.httpStatus} OK\nAuthentication: Succeeded\nAuthenticated UID: ${result.uid}`;
+        setMediaApiTestStatus({
+          success: true,
+          title: 'Media API: Authenticated',
+          detail,
+        });
+        Alert.alert(
+          'Media API Test Succeeded',
+          `HTTP Status: ${result.httpStatus} OK\nAuthentication: Succeeded\nUser ID: ${result.uid}`,
+          [{ text: 'OK' }]
+        );
+      } else {
+        const detail = `HTTP Status: ${result.httpStatus > 0 ? result.httpStatus : 'N/A'}\nAuthentication: Failed\nReason: ${result.errorMessage || 'Unknown error'}${result.errorCode ? `\nCode: ${result.errorCode}` : ''}`;
+        setMediaApiTestStatus({
+          success: false,
+          title: 'Media API: Authentication Failed',
+          detail,
+        });
+        Alert.alert('Media API Test Failed', detail, [{ text: 'OK' }]);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unexpected test error';
+      const detail = `Authentication: Failed\nError: ${message}`;
+      setMediaApiTestStatus({
+        success: false,
+        title: 'Media API: Error',
+        detail,
+      });
+      Alert.alert('Media API Error', detail, [{ text: 'OK' }]);
+    } finally {
+      setTestingMediaApi(false);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -341,6 +389,7 @@ export default function SettingsScreen() {
                       accessibilityLabel={`${label}${selected ? ', selected' : ''}`}
                       accessibilityRole="radio"
                       accessibilityState={{ checked: selected, disabled: appLockWorking }}
+                      contentContainerStyle={styles.timeoutOptionContent}
                       disabled={appLockWorking}
                       key={timeout}
                       onPress={() => void handleLockTimeoutChange(timeout)}
@@ -516,6 +565,55 @@ export default function SettingsScreen() {
           </RocketCard>
         </View>
 
+        {/* DEVELOPER TOOLS (DEVELOPMENT-ONLY) */}
+        {__DEV__ ? (
+          <View style={styles.section}>
+            <RocketText
+              color="secondary"
+              style={styles.sectionHeader}
+              variant="captionBold">
+              Developer (Debug)
+            </RocketText>
+            <RocketCard padding="md" style={styles.devCard} variant="default">
+              <RocketText
+                color="secondary"
+                style={styles.devDescription}
+                variant="bodySmall">
+                Verify Cloudflare R2 Media API authentication with your Firebase ID token.
+              </RocketText>
+              <RocketButton
+                accessibilityHint="Test Cloudflare Worker authentication with your Firebase ID token"
+                accessibilityLabel="Test Media API"
+                disabled={testingMediaApi}
+                label={testingMediaApi ? 'Testing Media API...' : 'Test Media API'}
+                loading={testingMediaApi}
+                onPress={handleTestMediaApi}
+                size="md"
+                variant="secondary"
+              />
+              {mediaApiTestStatus ? (
+                <View
+                  style={[
+                    styles.devResultBox,
+                    { backgroundColor: colors.surfaceSecondary },
+                  ]}>
+                  <RocketText
+                    color={mediaApiTestStatus.success ? 'success' : 'error'}
+                    variant="captionBold">
+                    {mediaApiTestStatus.title}
+                  </RocketText>
+                  <RocketText
+                    color="muted"
+                    style={styles.devResultText}
+                    variant="caption">
+                    {mediaApiTestStatus.detail}
+                  </RocketText>
+                </View>
+              ) : null}
+            </RocketCard>
+          </View>
+        ) : null}
+
         {/* SESSION SECTION */}
         <View style={styles.section}>
           <RocketText
@@ -632,6 +730,12 @@ const styles = StyleSheet.create({
     minHeight: 44,
     paddingVertical: SpacingScale.xs,
   },
+  timeoutOptionContent: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
   radioOuter: {
     alignItems: 'center',
     borderRadius: 10,
@@ -668,11 +772,19 @@ const styles = StyleSheet.create({
     paddingVertical: SpacingScale.md,
     paddingHorizontal: SpacingScale.lg,
   },
+  rowContent: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
   rowLeft: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: SpacingScale.md,
     flex: 1,
+    minWidth: 0,
+    marginRight: SpacingScale.sm,
   },
   iconContainer: {
     width: 38,
@@ -680,21 +792,27 @@ const styles = StyleSheet.create({
     borderRadius: Radius.md,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   rowIcon: {
     fontSize: 18,
   },
   rowInfo: {
     flex: 1,
+    minWidth: 0,
     justifyContent: 'center',
   },
   rowTitle: {
     fontWeight: '700',
   },
+  rowDetail: {
+    marginTop: 1,
+  },
   rowChevron: {
     fontSize: 22,
     lineHeight: 22,
-    marginLeft: SpacingScale.sm,
+    marginLeft: SpacingScale.xs,
+    flexShrink: 0,
   },
   rowDivider: {
     height: 1,
@@ -702,6 +820,23 @@ const styles = StyleSheet.create({
   },
   signOutCard: {
     borderRadius: Radius.lg,
+  },
+  devCard: {
+    borderRadius: Radius.lg,
+    gap: SpacingScale.sm,
+  },
+  devDescription: {
+    lineHeight: 18,
+  },
+  devResultBox: {
+    borderRadius: Radius.sm,
+    marginTop: SpacingScale.xs,
+    padding: SpacingScale.sm,
+  },
+  devResultText: {
+    lineHeight: 18,
+    marginTop: 2,
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
   },
   errorBox: {
     marginTop: SpacingScale.sm,
