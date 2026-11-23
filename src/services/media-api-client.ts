@@ -316,6 +316,58 @@ export async function getMediaApiHealth(): Promise<{ status: string; service: st
   return response.json();
 }
 
+function guessExtensionAndMime(
+  mimeType?: string | null,
+  uri?: string | null,
+  fileName?: string | null
+): { ext: string; mime: string } {
+  let mime = mimeType?.toLowerCase().trim() || '';
+  let ext = '';
+
+  if (fileName) {
+    const match = fileName.match(/\.([a-zA-Z0-9]+)$/);
+    if (match) ext = match[1].toLowerCase();
+  } else if (uri) {
+    const match = uri.match(/\.([a-zA-Z0-9]+)(?:[?#]|$)/);
+    if (match) ext = match[1].toLowerCase();
+  }
+
+  if (!mime) {
+    if (ext === 'jpg' || ext === 'jpeg') mime = 'image/jpeg';
+    else if (ext === 'png') mime = 'image/png';
+    else if (ext === 'webp') mime = 'image/webp';
+    else if (ext === 'gif') mime = 'image/gif';
+    else if (ext === 'heic') mime = 'image/heic';
+    else if (ext === 'mp4') mime = 'video/mp4';
+    else if (ext === 'mov') mime = 'video/quicktime';
+    else if (ext === 'webm') mime = 'video/webm';
+    else if (ext === 'm4a') mime = 'audio/m4a';
+    else if (ext === 'mp3') mime = 'audio/mpeg';
+    else if (ext === 'wav') mime = 'audio/wav';
+    else if (ext === 'pdf') mime = 'application/pdf';
+    else if (ext === 'txt') mime = 'text/plain';
+    else mime = 'application/octet-stream';
+  }
+
+  if (!ext) {
+    if (mime.includes('png')) ext = 'png';
+    else if (mime.includes('webp')) ext = 'webp';
+    else if (mime.includes('gif')) ext = 'gif';
+    else if (mime.includes('heic')) ext = 'heic';
+    else if (mime.includes('mp4')) ext = 'mp4';
+    else if (mime.includes('quicktime') || mime.includes('mov')) ext = 'mov';
+    else if (mime.includes('webm')) ext = 'webm';
+    else if (mime.includes('m4a') || mime.includes('audio/mp4')) ext = 'm4a';
+    else if (mime.includes('mpeg') || mime.includes('mp3')) ext = 'mp3';
+    else if (mime.includes('wav')) ext = 'wav';
+    else if (mime.includes('pdf')) ext = 'pdf';
+    else if (mime.includes('text')) ext = 'txt';
+    else ext = 'jpg';
+  }
+
+  return { ext, mime };
+}
+
 export interface R2UploadOptions {
   fileUri?: string | null;
   base64?: string | null;
@@ -371,13 +423,17 @@ export async function uploadMediaToR2(options: R2UploadOptions): Promise<R2Uploa
       }),
     });
   } else if (options.fileUri) {
+    const { ext, mime } = guessExtensionAndMime(
+      options.mimeType,
+      options.fileUri,
+      options.fileName
+    );
+    const defaultFileName = `upload_${Date.now()}.${ext}`;
     const formData = new FormData();
-    const extension = options.mimeType === 'image/png' ? 'png' : 'jpg';
-    const defaultFileName = `upload_${Date.now()}.${extension}`;
     formData.append('file', {
       uri: options.fileUri,
       name: options.fileName || defaultFileName,
-      type: options.mimeType || 'image/jpeg',
+      type: mime,
     } as any);
 
     if (options.kind) formData.append('kind', options.kind);
@@ -414,6 +470,107 @@ export async function uploadMediaToR2(options: R2UploadOptions): Promise<R2Uploa
   }
 
   return payload.data;
+}
+
+/**
+ * Uploads a user avatar to Cloudflare R2 with public visibility.
+ * Returns the permanent HTTPS URL for storage in the user profile document.
+ */
+export async function uploadProfilePhoto(options: {
+  fileUri?: string | null;
+  base64?: string | null;
+  mimeType?: string | null;
+}): Promise<string> {
+  const result = await uploadMediaToR2({
+    ...options,
+    kind: 'profile',
+    visibility: 'public',
+  });
+  return result.url;
+}
+
+/**
+ * Uploads media for direct or group chat messages to Cloudflare R2 with private visibility.
+ * Returns the permanent HTTPS URL for storage in the chat message document.
+ */
+export async function uploadChatMessageMedia(options: {
+  fileUri?: string | null;
+  base64?: string | null;
+  mimeType?: string | null;
+  fileName?: string | null;
+  conversationId?: string | null;
+  groupId?: string | null;
+  recipientUid?: string | null;
+}): Promise<string> {
+  const result = await uploadMediaToR2({
+    ...options,
+    kind: 'chat',
+    visibility: 'private',
+  });
+  return result.url;
+}
+
+/**
+ * Uploads a recorded voice message to Cloudflare R2 with private visibility.
+ * Returns the permanent HTTPS URL for storage in the chat message document.
+ */
+export async function uploadChatVoiceMessage(
+  uri: string,
+  context?: {
+    conversationId?: string | null;
+    groupId?: string | null;
+    recipientUid?: string | null;
+  }
+): Promise<string> {
+  const isWebm = uri.endsWith('.webm');
+  const result = await uploadMediaToR2({
+    fileUri: uri,
+    mimeType: isWebm ? 'audio/webm' : 'audio/m4a',
+    fileName: `voice_${Date.now()}.${isWebm ? 'webm' : 'm4a'}`,
+    kind: 'chat',
+    visibility: 'private',
+    conversationId: context?.conversationId || undefined,
+    groupId: context?.groupId || undefined,
+    recipientUid: context?.recipientUid || undefined,
+  });
+  return result.url;
+}
+
+/**
+ * Uploads story media (photo or video) to Cloudflare R2 with private visibility.
+ * Returns the permanent HTTPS URL for storage in the stories collection.
+ */
+export async function uploadStoryMedia(options: {
+  fileUri: string;
+  mimeType?: string | null;
+  fileName?: string | null;
+}): Promise<string> {
+  const result = await uploadMediaToR2({
+    fileUri: options.fileUri,
+    mimeType: options.mimeType || 'image/jpeg',
+    fileName: options.fileName,
+    kind: 'post',
+    visibility: 'private',
+  });
+  return result.url;
+}
+
+/**
+ * Uploads post image to Cloudflare R2 with private visibility.
+ * Returns the permanent HTTPS URL for storage in the posts collection.
+ */
+export async function uploadPostMedia(options: {
+  fileUri?: string | null;
+  base64?: string | null;
+  mimeType?: string | null;
+  fileName?: string | null;
+}): Promise<string> {
+  const result = await uploadMediaToR2({
+    ...options,
+    kind: 'post',
+    visibility: 'private',
+  });
+  return result.url;
 }
 
 /**

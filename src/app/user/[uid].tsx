@@ -13,7 +13,6 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 
 import { useAuth } from '@/providers/auth-provider';
@@ -96,17 +95,11 @@ export default function OtherUserProfileScreen() {
 
   useEffect(() => {
     if (!uid) {
-      setProfile(null);
-      setProfileLoading(false);
       return;
     }
 
     const safeUid = String(uid);
     let unsubscribePosts: () => void = () => undefined;
-    setProfileLoading(true);
-    setPostsLoading(true);
-    setActionError('');
-
     void getUserProfile(safeUid)
       .then((nextProfile) => {
         setProfile(nextProfile);

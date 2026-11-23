@@ -11,7 +11,8 @@
         "APP_ENV": "development",
         "EXPO_PUBLIC_APP_ENV": "development",
         "EXPO_PUBLIC_NOTIFICATION_BACKEND_URL": "https://rocket-notifications.vercel.app",
-        "EXPO_PUBLIC_ENABLE_R2_POST_MEDIA": "false",
+        "EXPO_PUBLIC_ENABLE_R2_POST_MEDIA": "true",
+        "EXPO_PUBLIC_MEDIA_API_BASE_URL": "https://rocket-media-api.kkowshikreddy19.workers.dev",
         "EXPO_PUBLIC_FIREBASE_PROJECT_ID": "rocket-preview",
         "EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET": "rocket-preview.firebasestorage.app",
         "EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN": "rocket-preview.firebaseapp.com",
@@ -22,11 +23,15 @@
     },
     "preview": {
       "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
       "env": {
         "APP_ENV": "preview",
         "EXPO_PUBLIC_APP_ENV": "preview",
         "EXPO_PUBLIC_NOTIFICATION_BACKEND_URL": "https://rocket-notifications.vercel.app",
-        "EXPO_PUBLIC_ENABLE_R2_POST_MEDIA": "false",
+        "EXPO_PUBLIC_ENABLE_R2_POST_MEDIA": "true",
+        "EXPO_PUBLIC_MEDIA_API_BASE_URL": "https://rocket-media-api.kkowshikreddy19.workers.dev",
         "EXPO_PUBLIC_FIREBASE_PROJECT_ID": "rocket-preview",
         "EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET": "rocket-preview.firebasestorage.app",
         "EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN": "rocket-preview.firebaseapp.com",
@@ -35,13 +40,33 @@
         "EXPO_PUBLIC_FIREBASE_API_KEY": "AIzaSyAMEe3xju8SCFs8QK8MkYk4biAKVNG5rks"
       }
     },
+    "production-apk": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "APP_ENV": "production",
+        "EXPO_PUBLIC_APP_ENV": "production",
+        "EXPO_PUBLIC_NOTIFICATION_BACKEND_URL": "https://rocket-notifications.vercel.app",
+        "EXPO_PUBLIC_ENABLE_R2_POST_MEDIA": "true",
+        "EXPO_PUBLIC_MEDIA_API_BASE_URL": "https://rocket-media-api.kkowshikreddy19.workers.dev",
+        "EXPO_PUBLIC_FIREBASE_PROJECT_ID": "rocket-87c6a",
+        "EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET": "rocket-87c6a.firebasestorage.app",
+        "EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN": "rocket-87c6a.firebaseapp.com",
+        "EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID": "1058072751694",
+        "EXPO_PUBLIC_FIREBASE_APP_ID": "1:1058072751694:web:a271e2529f7574e37d5d1f",
+        "EXPO_PUBLIC_FIREBASE_API_KEY": "AIzaSyChm-KB17nuhSkOE7sofYt6npa65D9ywAY"
+      }
+    },
     "production": {
       "autoIncrement": true,
       "env": {
         "APP_ENV": "production",
         "EXPO_PUBLIC_APP_ENV": "production",
         "EXPO_PUBLIC_NOTIFICATION_BACKEND_URL": "https://rocket-notifications.vercel.app",
-        "EXPO_PUBLIC_ENABLE_R2_POST_MEDIA": "false",
+        "EXPO_PUBLIC_ENABLE_R2_POST_MEDIA": "true",
+        "EXPO_PUBLIC_MEDIA_API_BASE_URL": "https://rocket-media-api.kkowshikreddy19.workers.dev",
         "EXPO_PUBLIC_FIREBASE_PROJECT_ID": "rocket-87c6a",
         "EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET": "rocket-87c6a.firebasestorage.app",
         "EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN": "rocket-87c6a.firebaseapp.com",

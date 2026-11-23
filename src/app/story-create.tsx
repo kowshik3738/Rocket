@@ -22,7 +22,7 @@ import {
 import { Radius } from '@/design-system/tokens/radius';
 import { SpacingScale } from '@/design-system/tokens/spacing';
 import { getFriends, Friend } from '@/services/social-service';
-import { uploadChatVideo, uploadPostImage } from '@/services/cloudinary-service';
+import { uploadStoryMedia } from '@/services/media-api-client';
 import {
   createImageStory,
   createVideoStory,
@@ -37,7 +37,7 @@ type StoryMedia = ImagePicker.ImagePickerAsset & {
 
 type PublishStage = 'idle' | 'uploading' | 'publishing';
 
-const AUDIENCES: Array<{ value: StoryTier; label: string; detail: string }> = [
+const AUDIENCES: { value: StoryTier; label: string; detail: string }[] = [
   { value: 'friends', label: 'Friends', detail: 'All accepted friends' },
   { value: 'closeFriends', label: 'Close Friends', detail: 'Your Close Friends list' },
   { value: 'selected', label: 'Selected Friends', detail: 'Choose up to 50 friends' },
@@ -144,9 +144,11 @@ export default function StoryCreateScreen() {
     setError('');
     try {
       setStage('uploading');
-      const mediaUrl = media.type === 'video'
-        ? await uploadChatVideo(media.uri, media.mimeType, media.fileName)
-        : await uploadPostImage(media.base64, media.mimeType);
+      const mediaUrl = await uploadStoryMedia({
+        fileUri: media.uri,
+        mimeType: media.mimeType,
+        fileName: media.fileName || undefined,
+      });
 
       setStage('publishing');
       if (media.type === 'video') {

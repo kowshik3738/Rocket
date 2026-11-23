@@ -8,7 +8,7 @@ const {
 // Stricter email-verification policy (for future hardened rules deployment)
 test('Unverified users cannot read protected user profiles (hardened policy)', async () => {
   const testEnv = await initializeTestEnvironment({
-    projectId: 'rocket-87c6a',
+    projectId: 'rocket-hardened-email-ver',
     firestore: {
       host: '127.0.0.1',
       port: 8080,

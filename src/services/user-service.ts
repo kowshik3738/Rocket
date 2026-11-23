@@ -11,6 +11,8 @@ import {
 
 import { db } from '@/lib/firebase';
 
+import { isR2MediaUrl } from '@/services/media-api-client';
+
 export type UserProfile = {
   uid: string;
   displayName: string;
@@ -26,9 +28,16 @@ const USERNAME_MIN_LENGTH = 3;
 const USERNAME_MAX_LENGTH = 30;
 const PROFILE_PHOTO_URL_PATTERN =
   /^https:\/\/res[.]cloudinary[.]com\/cmpoe94k\/image\/upload\/[A-Za-z0-9_-][A-Za-z0-9_.-]*(\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$/;
+const R2_PROFILE_PHOTO_URL_PATTERN =
+  /^https:\/\/rocket-media-api[.]kkowshikreddy19[.]workers[.]dev\/media\/profile\/[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+$/;
 
 export function isValidProfilePhotoUrl(photoUrl: string): boolean {
-  return PROFILE_PHOTO_URL_PATTERN.test(photoUrl);
+  if (!photoUrl || typeof photoUrl !== 'string') return false;
+  return (
+    PROFILE_PHOTO_URL_PATTERN.test(photoUrl) ||
+    R2_PROFILE_PHOTO_URL_PATTERN.test(photoUrl) ||
+    (isR2MediaUrl(photoUrl) && photoUrl.includes('/media/profile/'))
+  );
 }
 
 export function normalizeUsername(username: string): string {

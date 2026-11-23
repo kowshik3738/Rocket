@@ -1,6 +1,5 @@
-import { Image } from 'expo-image';
 import { router } from 'expo-router';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
@@ -65,7 +64,6 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
     commentCount: post.commentCount,
     likedByViewer: post.likedByViewer,
   });
-  const [_likeBusy, setLikeBusy] = useState(false);
   const [photoSize, setPhotoSize] = useState({ width: 1, height: 1 });
   const [photoViewerVisible, setPhotoViewerVisible] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -78,9 +76,9 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
   const desiredLike = useRef<boolean | null>(null);
   const likeSyncRunning = useRef(false);
 
-  const heartScale = useRef(new Animated.Value(0.6)).current;
-  const heartOpacity = useRef(new Animated.Value(0)).current;
-  const likeBtnScale = useRef(new Animated.Value(1)).current;
+  const heartScale = useMemo(() => new Animated.Value(0.6), []);
+  const heartOpacity = useMemo(() => new Animated.Value(0), []);
+  const likeBtnScale = useMemo(() => new Animated.Value(1), []);
 
   const avatar = {
     initials: getProfileInitials(post.author.displayName),
@@ -126,7 +124,7 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
         }
       }
     });
-  }, [post.postId, user?.uid]);
+  }, [post.postId, user]);
 
   const handleToggleSave = async () => {
     if (!user) return;
@@ -165,7 +163,6 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
   async function syncDesiredLike() {
     if (!user || likeSyncRunning.current) return;
     likeSyncRunning.current = true;
-    setLikeBusy(true);
     try {
       while (desiredLike.current !== null) {
         const desired = desiredLike.current;
@@ -191,7 +188,6 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
       );
     } finally {
       likeSyncRunning.current = false;
-      setLikeBusy(false);
     }
   }
 
@@ -316,11 +312,11 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
 
   const handleMoreOptions = () => {
     const isAuthor = user?.uid === post.authorUid;
-    const options: Array<{
+    const options: {
       text: string;
       style?: 'default' | 'cancel' | 'destructive';
       onPress?: () => void;
-    }> = [];
+    }[] = [];
 
     if (isAuthor) {
       options.push({

@@ -1,5 +1,5 @@
 import { router } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FlatList,
   Modal,
@@ -10,7 +10,6 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
-import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 
 import { useAuth } from '@/providers/auth-provider';
@@ -18,14 +17,12 @@ import { getPostCount, Post, subscribeToFeed } from '@/services/posts-service';
 import { getFriends } from '@/services/social-service';
 import { getProfileColor, getProfileInitials } from '@/services/user-service';
 import {
-  Radius,
   RocketButton,
   RocketEmptyState,
   RocketIconButton,
   RocketLoadingIndicator,
   RocketPostCard,
   RocketPostImage,
-  RocketPressable,
   RocketProfileHero,
   RocketScreen,
   RocketText,
@@ -43,58 +40,79 @@ export default function ProfileScreen() {
   const [friendCount, setFriendCount] = useState(0);
   const [postCount, setPostCount] = useState(0);
   const [posts, setPosts] = useState<Post[]>([]);
+  const [postsOwnerUid, setPostsOwnerUid] = useState<string | null>(null);
+  const [statsOwnerUid, setStatsOwnerUid] = useState<string | null>(null);
   const [postsLoading, setPostsLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [photoViewerUrl, setPhotoViewerUrl] = useState<string | null>(null);
+  const feedGeneration = useRef(0);
+  const feedSubscription = useRef<(() => void) | null>(null);
 
   const gridItemSize = Math.floor((width - 4) / 3);
 
-  const loadData = (isRefresh = false) => {
-    if (!user) return () => undefined;
-
-    if (isRefresh) {
-      setRefreshing(true);
-    } else {
-      setPostsLoading(true);
-    }
+  const startFeed = useCallback(() => {
+    if (!user) return;
+    const generation = ++feedGeneration.current;
+    feedSubscription.current?.();
+    feedSubscription.current = null;
 
     void Promise.all([getFriends(user.uid), getPostCount(user.uid)])
       .then(([friends, postsTotal]) => {
+        if (generation !== feedGeneration.current) return;
         setFriendCount(friends.length);
         setPostCount(postsTotal);
+        setStatsOwnerUid(user.uid);
       })
       .catch(() => {
+        if (generation !== feedGeneration.current) return;
         setFriendCount(0);
         setPostCount(0);
+        setStatsOwnerUid(user.uid);
       });
 
-    const unsubscribe = subscribeToFeed(
+    feedSubscription.current = subscribeToFeed(
       user.uid,
       [user.uid],
       (nextPosts) => {
+        if (generation !== feedGeneration.current) return;
         setPosts(nextPosts);
+        setPostsOwnerUid(user.uid);
         setPostsLoading(false);
         setRefreshing(false);
       },
       () => {
+        if (generation !== feedGeneration.current) return;
         setPosts([]);
+        setPostsOwnerUid(user.uid);
         setPostsLoading(false);
         setRefreshing(false);
       }
     );
+  }, [user]);
 
-    return unsubscribe;
-  };
+  const loadData = useCallback((isRefresh = false) => {
+    if (isRefresh) setRefreshing(true);
+    else setPostsLoading(true);
+    startFeed();
+  }, [startFeed]);
 
   useEffect(() => {
-    const unsub = loadData(false);
-    return () => unsub();
-  }, [user]);
+    startFeed();
+    return () => {
+      feedGeneration.current += 1;
+      feedSubscription.current?.();
+      feedSubscription.current = null;
+    };
+  }, [startFeed]);
 
   const handleRefresh = () => {
     loadData(true);
   };
+  const visiblePosts = postsOwnerUid === user?.uid ? posts : [];
+  const isPostsLoading = postsLoading || postsOwnerUid !== user?.uid;
+  const visibleFriendCount = statsOwnerUid === user?.uid ? friendCount : 0;
+  const visiblePostCount = statsOwnerUid === user?.uid ? postCount : 0;
 
   const handleShareProfile = async () => {
     if (!profile) return;
@@ -184,13 +202,13 @@ export default function ProfileScreen() {
         stats={[
           {
             label: 'Posts',
-            value: postCount,
+            value: visiblePostCount,
           },
           {
             label: 'Friends',
-            value: friendCount,
+            value: visibleFriendCount,
             onPress: () => router.push('/friends'),
-            accessibilityLabel: `${friendCount} friends, tap to view friends`,
+            accessibilityLabel: `${visibleFriendCount} friends, tap to view friends`,
           },
         ]}
         username={profile.username}
@@ -303,10 +321,10 @@ export default function ProfileScreen() {
       <FlatList
         key={viewMode === 'grid' ? 'my-profile-grid-3' : 'my-profile-feed-1'}
         contentContainerStyle={styles.listContent}
-        data={posts}
+        data={visiblePosts}
         keyExtractor={(item) => item.postId}
         ListEmptyComponent={
-          postsLoading ? (
+          isPostsLoading ? (
             <View style={styles.stateContainer}>
               <RocketLoadingIndicator size="normal" />
               <RocketText color="secondary" style={styles.stateText} variant="caption">

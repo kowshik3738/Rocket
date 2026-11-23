@@ -12,12 +12,14 @@ import { doc, onSnapshot } from 'firebase/firestore';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  ImageStyle,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
   ScrollView,
+  StyleProp,
   StyleSheet,
   Text,
   TextInput,
@@ -49,7 +51,12 @@ import { db } from '@/lib/firebase';
 import { useAuth } from '@/providers/auth-provider';
 import { ACTIVE_CALL_BANNER_OFFSET, useActiveCall } from '@/providers/call-provider';
 import { getResumableCallForConversation, startOutgoingCall } from '@/services/call-service';
-import { uploadChatFile, uploadChatVideo, uploadPostImage, uploadVoiceMessage } from '@/services/cloudinary-service';
+import {
+  getAuthenticatedMediaUrl,
+  uploadChatMessageMedia,
+  uploadChatVoiceMessage,
+} from '@/services/media-api-client';
+import { usePostImageSource } from '@/design-system/components/RocketPostImage';
 import { Coordinates, LiveLocationDuration } from '@/services/location-service';
 import {
   ALLOWED_REACTIONS,
@@ -191,8 +198,50 @@ function redactFileOpenError(error: unknown) {
   return message.replace(/https?:\/\/\S+/g, '[remote URL]');
 }
 
+function ChatImage({
+  url,
+  style,
+  contentFit = 'cover',
+  onLoad,
+  onError,
+}: {
+  url?: string | null;
+  style?: StyleProp<ImageStyle>;
+  contentFit?: 'cover' | 'contain';
+  onLoad?: () => void;
+  onError?: () => void;
+}) {
+  const source = usePostImageSource(url);
+  if (!url || !source) return <View style={[style, { backgroundColor: '#141829' }]} />;
+  return (
+    <Image
+      contentFit={contentFit}
+      onError={onError}
+      onLoad={onLoad}
+      source={source}
+      style={style}
+    />
+  );
+}
+
 function ChatVideo({ url, onPress }: { url: string; onPress?: () => void }) {
-  const player = useVideoPlayer(url, (videoPlayer) => {
+  const [playableUrl, setPlayableUrl] = useState<string>(url);
+
+  useEffect(() => {
+    let active = true;
+    void getAuthenticatedMediaUrl(url)
+      .then((resolved) => {
+        if (active) setPlayableUrl(resolved);
+      })
+      .catch(() => {
+        if (active) setPlayableUrl(url);
+      });
+    return () => {
+      active = false;
+    };
+  }, [url]);
+
+  const player = useVideoPlayer(playableUrl, (videoPlayer) => {
     videoPlayer.loop = false;
   });
 
@@ -210,7 +259,23 @@ function ChatVideo({ url, onPress }: { url: string; onPress?: () => void }) {
 }
 
 function ViewOnceVideo({ url, onAvailable }: { url: string; onAvailable: () => void }) {
-  const player = useVideoPlayer(url, (videoPlayer) => {
+  const [playableUrl, setPlayableUrl] = useState<string>(url);
+
+  useEffect(() => {
+    let active = true;
+    void getAuthenticatedMediaUrl(url)
+      .then((resolved) => {
+        if (active) setPlayableUrl(resolved);
+      })
+      .catch(() => {
+        if (active) setPlayableUrl(url);
+      });
+    return () => {
+      active = false;
+    };
+  }, [url]);
+
+  const player = useVideoPlayer(playableUrl, (videoPlayer) => {
     videoPlayer.loop = false;
   });
 
@@ -227,7 +292,23 @@ function ViewOnceVideo({ url, onAvailable }: { url: string; onAvailable: () => v
 }
 
 function FullscreenVideoViewer({ url, onClose }: { url: string; onClose: () => void }) {
-  const player = useVideoPlayer(url, (videoPlayer) => {
+  const [playableUrl, setPlayableUrl] = useState<string>(url);
+
+  useEffect(() => {
+    let active = true;
+    void getAuthenticatedMediaUrl(url)
+      .then((resolved) => {
+        if (active) setPlayableUrl(resolved);
+      })
+      .catch(() => {
+        if (active) setPlayableUrl(url);
+      });
+    return () => {
+      active = false;
+    };
+  }, [url]);
+
+  const player = useVideoPlayer(playableUrl, (videoPlayer) => {
     videoPlayer.loop = false;
   });
 
@@ -301,12 +382,12 @@ function ViewOnceViewer({
           variant="filled"
         />
         {message.imageUrl ? (
-          <Image
+          <ChatImage
             contentFit="contain"
             onError={() => setLoadFailed(true)}
             onLoad={handleAvailable}
-            source={message.imageUrl}
             style={viewOnceStyles.media}
+            url={message.imageUrl}
           />
         ) : null}
         {message.videoUrl ? (
@@ -327,7 +408,7 @@ function ViewOnceViewer({
 function getMessageReactionChips(
   reactions: Record<string, string> | null | undefined,
   currentUserId: string | undefined
-): Array<{ emoji: string; count: number; reactedByMe: boolean }> {
+): { emoji: string; count: number; reactedByMe: boolean }[] {
   if (!reactions) return [];
   const counts = new Map<string, { count: number; reactedByMe: boolean }>();
   for (const [uid, emoji] of Object.entries(reactions)) {
@@ -381,14 +462,20 @@ export default function ChatScreen() {
   const [isForwardModalVisible, setIsForwardModalVisible] = useState(false);
   const [forwardSuccessMessage, setForwardSuccessMessage] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadedConversationId, setLoadedConversationId] = useState<string | null>(null);
+  const [loadedMessagesConversationId, setLoadedMessagesConversationId] = useState<string | null>(
+    null,
+  );
   const [sending, setSending] = useState(false);
   const [sendingProgress, setSendingProgress] = useState<{ current: number; total: number } | null>(
     null
   );
   const [startingCall, setStartingCall] = useState(false);
   const [startingVideoCall, setStartingVideoCall] = useState(false);
-  const [isFriend, setIsFriend] = useState<boolean | null>(null);
-  const [isBlockedByUser, setIsBlockedByUser] = useState(false);
+  const [friendStatus, setFriendStatus] = useState<boolean | null>(null);
+  const [friendStatusConversationId, setFriendStatusConversationId] = useState<string | null>(null);
+  const [blockedStatus, setBlockedStatus] = useState(false);
+  const [blockedStatusConversationId, setBlockedStatusConversationId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [presence, setPresence] = useState<UserPresence | null>(null);
   const [isOtherUserTyping, setIsOtherUserTyping] = useState(false);
@@ -414,6 +501,15 @@ export default function ChatScreen() {
   }, []);
 
   const isSelfChat = !!user && conversationId === `${user.uid}_${user.uid}`;
+  const isFriend = isSelfChat
+    ? true
+    : friendStatusConversationId === conversationId
+      ? friendStatus
+      : null;
+  const isBlockedByUser =
+    !isSelfChat &&
+    blockedStatusConversationId === conversationId &&
+    blockedStatus;
 
   const [isLocationSheetOpen, setIsLocationSheetOpen] = useState(false);
 
@@ -426,7 +522,10 @@ export default function ChatScreen() {
     setSending(true);
     setError('');
     try {
-      const secureUrl = await uploadVoiceMessage(uri);
+      const secureUrl = await uploadChatVoiceMessage(uri, {
+        conversationId,
+        recipientUid: otherUser?.uid,
+      });
       await sendMessage(
         conversation,
         user.uid,
@@ -501,7 +600,9 @@ export default function ChatScreen() {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [currentMatchIndex, setCurrentMatchIndex] = useState(0);
   const [isSearchingOlder, setIsSearchingOlder] = useState(false);
-  const [hasReachedBeginning, setHasReachedBeginning] = useState(false);
+  const [searchReachedBeginning, setSearchReachedBeginning] = useState(false);
+  const hasReachedBeginning =
+    searchReachedBeginning || (messages.length > 0 && messages.length < 200);
   const [olderMessages, setOlderMessages] = useState<ChatMessage[]>([]);
   const messageYPositions = useRef<Record<string, number>>({});
 
@@ -531,12 +632,6 @@ export default function ChatScreen() {
     return list;
   }, [olderMessages, messages]);
 
-  useEffect(() => {
-    if (messages.length > 0 && messages.length < 200) {
-      setHasReachedBeginning(true);
-    }
-  }, [messages.length]);
-
   const matchingMessages = useMemo(() => {
     const trimmed = debouncedQuery.trim().toLowerCase();
     if (!isSearchOpen || !trimmed) return [];
@@ -562,65 +657,23 @@ export default function ChatScreen() {
     }
   }, [activeHighlightMessageId]);
 
-  const lastActiveMatchIdRef = useRef<string | null>(null);
-  const prevDebouncedQueryRef = useRef<string>(debouncedQuery);
-
-  useEffect(() => {
-    const queryChanged = prevDebouncedQueryRef.current !== debouncedQuery;
-    prevDebouncedQueryRef.current = debouncedQuery;
-
-    if (matchingMessages.length === 0) {
-      setCurrentMatchIndex(0);
-      lastActiveMatchIdRef.current = null;
-      return;
-    }
-
-    if (queryChanged) {
-      const nextIndex = matchingMessages.length - 1;
-      setCurrentMatchIndex(nextIndex);
-      lastActiveMatchIdRef.current = matchingMessages[nextIndex]?.id ?? null;
-      return;
-    }
-
-    setCurrentMatchIndex((prevIndex) => {
-      const targetId = lastActiveMatchIdRef.current;
-      if (targetId) {
-        const foundIndex = matchingMessages.findIndex((m) => m.id === targetId);
-        if (foundIndex !== -1) {
-          return foundIndex;
-        }
-      }
-
-      const clampedIndex = Math.min(Math.max(0, prevIndex), matchingMessages.length - 1);
-      lastActiveMatchIdRef.current = matchingMessages[clampedIndex]?.id ?? null;
-      return clampedIndex;
-    });
-  }, [matchingMessages, debouncedQuery]);
-
   const handleNextMatch = useCallback(() => {
     if (matchingMessages.length <= 1) return;
-    setCurrentMatchIndex((prev) => {
-      const next = prev < matchingMessages.length - 1 ? prev + 1 : 0;
-      lastActiveMatchIdRef.current = matchingMessages[next]?.id ?? null;
-      return next;
-    });
-  }, [matchingMessages]);
+    setCurrentMatchIndex((currentMatchIndex + 1) % matchingMessages.length);
+  }, [currentMatchIndex, matchingMessages.length]);
 
   const handlePrevMatch = useCallback(() => {
     if (matchingMessages.length <= 1) return;
-    setCurrentMatchIndex((prev) => {
-      const prevIdx = prev > 0 ? prev - 1 : matchingMessages.length - 1;
-      lastActiveMatchIdRef.current = matchingMessages[prevIdx]?.id ?? null;
-      return prevIdx;
-    });
-  }, [matchingMessages]);
+    setCurrentMatchIndex(
+      currentMatchIndex > 0 ? currentMatchIndex - 1 : matchingMessages.length - 1
+    );
+  }, [currentMatchIndex, matchingMessages.length]);
 
   const handleOpenSearch = useCallback(() => {
     setIsSearchOpen(true);
     setSearchQuery('');
     setDebouncedQuery('');
     setCurrentMatchIndex(0);
-    lastActiveMatchIdRef.current = null;
   }, []);
 
   const handleCloseSearch = useCallback(() => {
@@ -628,21 +681,20 @@ export default function ChatScreen() {
     setSearchQuery('');
     setDebouncedQuery('');
     setCurrentMatchIndex(0);
-    lastActiveMatchIdRef.current = null;
   }, []);
 
   const handleSearchOlder = useCallback(async () => {
     if (isSearchingOlder || hasReachedBeginning || allMessages.length === 0) return;
     const oldest = allMessages[0];
     if (!oldest.createdAt) {
-      setHasReachedBeginning(true);
+      setSearchReachedBeginning(true);
       return;
     }
     setIsSearchingOlder(true);
     try {
       const older = await getOlderMessages(conversationId, oldest.createdAt, oldest.id, 50);
       if (older.length < 50) {
-        setHasReachedBeginning(true);
+        setSearchReachedBeginning(true);
       }
       if (older.length > 0) {
         setOlderMessages((prev) => [...older, ...prev]);
@@ -659,17 +711,19 @@ export default function ChatScreen() {
     setActiveChatConversationId(conversationId);
     let active = true;
     initialScrollPending.current = true;
-    setLoading(true);
-    setError('');
 
     void getConversation(conversationId, user.uid)
       .then((nextConversation) => {
         if (!active) return;
         setConversation(nextConversation);
+        setLoadedConversationId(conversationId);
+        setError('');
         setLoading(false);
       })
       .catch((loadError) => {
         if (!active) return;
+        setConversation(null);
+        setLoadedConversationId(conversationId);
         const firestoreError = loadError as Error & { code?: string };
         console.error('[Rocket chat Firestore] operation failed', {
           operation: 'get',
@@ -691,20 +745,19 @@ export default function ChatScreen() {
     let unsubscribePresence: () => void = () => undefined;
     let unsubscribeTyping: () => void = () => undefined;
 
-    if (isSelfChat) {
-      setIsFriend(true);
-      setIsBlockedByUser(false);
-    } else {
+    if (!isSelfChat) {
       const friendshipRef = doc(db, 'friendships', conversationId);
       unsubscribeFriendship = onSnapshot(
         friendshipRef,
         (snapshot) => {
           if (!active) return;
-          setIsFriend(snapshot.exists());
+          setFriendStatus(snapshot.exists());
+          setFriendStatusConversationId(conversationId);
         },
         () => {
           if (!active) return;
-          setIsFriend(false);
+          setFriendStatus(false);
+          setFriendStatusConversationId(conversationId);
         }
       );
 
@@ -715,11 +768,13 @@ export default function ChatScreen() {
           blockRef,
           (snapshot) => {
             if (!active) return;
-            setIsBlockedByUser(snapshot.exists());
+            setBlockedStatus(snapshot.exists());
+            setBlockedStatusConversationId(conversationId);
           },
           () => {
             if (!active) return;
-            setIsBlockedByUser(false);
+            setBlockedStatus(false);
+            setBlockedStatusConversationId(conversationId);
           }
         );
 
@@ -738,12 +793,14 @@ export default function ChatScreen() {
     const unsubscribe = subscribeToMessages(
       conversationId,
       (nextMessages) => {
+        if (!active) return;
         setMessages(nextMessages);
+        setLoadedMessagesConversationId(conversationId);
         if (nextMessages.length === 0) initialScrollPending.current = false;
 
         // Automatically mark incoming messages as seen (1:1 direct chat only)
         if (user && !isSelfChat) {
-          const unseenMessages: Array<{ id: string; deliveredAt?: any }> = [];
+          const unseenMessages: { id: string; deliveredAt?: any }[] = [];
           for (const msg of nextMessages) {
             if (
               msg.recipientId === user.uid &&
@@ -765,6 +822,7 @@ export default function ChatScreen() {
       },
       (messageError) => {
         if (!active) return;
+        setLoadedMessagesConversationId(conversationId);
         const firestoreError = messageError as Error & { code?: string };
         console.error('[Rocket chat Firestore] operation failed', {
           operation: 'list',
@@ -794,7 +852,7 @@ export default function ChatScreen() {
         void setTypingState(conversationId, user.uid, false);
       }
     };
-  }, [conversationId, user]);
+  }, [conversationId, isSelfChat, user]);
 
   async function handlePickMedia() {
     if (isFriend === false || isBlockedByUser) return;
@@ -1029,7 +1087,7 @@ export default function ChatScreen() {
 
   function handlePickAttachment() {
     if (isFriend === false || isBlockedByUser) return;
-    const options: Array<{ text: string; onPress?: () => void; style?: 'cancel' }> = [
+    const options: { text: string; onPress?: () => void; style?: 'cancel' }[] = [
       { text: 'Photos & videos', onPress: () => void handlePickMedia() },
       { text: 'Camera', onPress: () => void handleCaptureCamera() },
       { text: 'File', onPress: () => void handlePickFile() },
@@ -1241,7 +1299,13 @@ export default function ChatScreen() {
         await sendMessage(conversation, user.uid, text, null, null, null, false, replyMetadata);
       } else if (selectedFile) {
         setSendingProgress({ current: 1, total: 1 });
-        const fileUrl = await uploadChatFile(selectedFile.uri, selectedFile.name);
+        const fileUrl = await uploadChatMessageMedia({
+          fileUri: selectedFile.uri,
+          fileName: selectedFile.name,
+          mimeType: selectedFile.mimeType || 'application/octet-stream',
+          conversationId,
+          recipientUid: otherUser?.uid,
+        });
         const file: ChatFile = {
           fileUrl,
           fileName: selectedFile.name,
@@ -1260,15 +1324,24 @@ export default function ChatScreen() {
           try {
             const imageUrl =
               media.kind === 'image'
-                ? await uploadPostImage(media.asset.base64, media.asset.mimeType)
+                ? await uploadChatMessageMedia({
+                    fileUri: media.asset.uri,
+                    base64: media.asset.base64,
+                    mimeType: media.asset.mimeType || 'image/jpeg',
+                    fileName: media.asset.fileName || undefined,
+                    conversationId,
+                    recipientUid: otherUser?.uid,
+                  })
                 : null;
             const videoUrl =
               media.kind === 'video'
-                ? await uploadChatVideo(
-                    media.asset.uri,
-                    media.asset.mimeType,
-                    media.asset.fileName
-                  )
+                ? await uploadChatMessageMedia({
+                    fileUri: media.asset.uri,
+                    mimeType: media.asset.mimeType || 'video/mp4',
+                    fileName: media.asset.fileName || undefined,
+                    conversationId,
+                    recipientUid: otherUser?.uid,
+                  })
                 : null;
             await sendMessage(
               conversation,
@@ -1304,7 +1377,11 @@ export default function ChatScreen() {
     }
   }
 
-  if (loading) {
+  if (
+    loading ||
+    loadedConversationId !== conversationId ||
+    loadedMessagesConversationId !== conversationId
+  ) {
     return (
       <View style={[styles.stateContainer, { backgroundColor: colors.background }]}>
         <StatusBar style="light" />
@@ -1726,7 +1803,7 @@ export default function ChatScreen() {
                             accessibilityLabel={viewOnceState}
                             accessibilityRole="button"
                             disabled={
-                              mine || !!message.viewedAt || openingViewOnceIds.current.has(message.id)
+                              mine || !!message.viewedAt || viewOnceMessage?.id === message.id
                             }
                             onPress={() => handleOpenViewOnce(message)}
                             style={[
@@ -1792,10 +1869,10 @@ export default function ChatScreen() {
                             accessibilityLabel="Attached photo"
                             accessibilityRole="imagebutton"
                             onPress={() => setPhotoViewerUrl(message.imageUrl)}>
-                            <Image
+                            <ChatImage
                               contentFit="cover"
-                              source={message.imageUrl}
                               style={styles.messageImage}
+                              url={message.imageUrl}
                             />
                           </Pressable>
                         ) : null}
@@ -2555,10 +2632,10 @@ export default function ChatScreen() {
             variant="filled"
           />
           {photoViewerUrl ? (
-            <Image
+            <ChatImage
               contentFit="contain"
-              source={photoViewerUrl}
               style={viewerModalStyles.image}
+              url={photoViewerUrl}
             />
           ) : null}
         </View>

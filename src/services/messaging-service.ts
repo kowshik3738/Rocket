@@ -318,7 +318,7 @@ export function subscribeToConversations(
       .catch(onError);
   };
 
-  const handleSnapshot = (target: Map<string, Conversation>, snapshot: { docs: Array<{ id: string; data: () => Record<string, unknown> }> }) => {
+  const handleSnapshot = (target: Map<string, Conversation>, snapshot: { docs: { id: string; data: () => Record<string, unknown> }[] }) => {
     const currentIds = new Set(snapshot.docs.map((item) => item.id));
     snapshot.docs.forEach((item) => target.set(item.id, mapConversation(item, currentUid)));
     Array.from(target.keys()).forEach((id) => {
@@ -763,8 +763,8 @@ export async function deleteMessage(
         liveShareIdToStop = data.liveLocationShareId;
       }
     }
-  } catch (e) {
-    // Ignore error fetching pre-transaction state
+  } catch (error) {
+    console.warn('[Rocket messaging] could not inspect live-location state before deletion', error);
   }
 
   try {
@@ -865,7 +865,7 @@ export type MessageToMarkSeen = {
 
 export async function markMessagesSeen(
   conversationId: string,
-  messages: Array<string | MessageToMarkSeen>,
+  messages: (string | MessageToMarkSeen)[],
   recipientId: string,
 ): Promise<void> {
   if (!conversationId || messages.length === 0) return;

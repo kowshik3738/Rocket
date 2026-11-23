@@ -1,5 +1,5 @@
 import { router } from 'expo-router';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FlatList,
   Pressable,
@@ -31,57 +31,71 @@ export default function FeedScreen() {
   const listRef = useRef<FlatList<Post>>(null);
 
   const [posts, setPosts] = useState<Post[]>([]);
+  const [postsOwnerUid, setPostsOwnerUid] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
+  const feedGeneration = useRef(0);
+  const feedSubscription = useRef<(() => void) | null>(null);
 
-  const loadFeed = (showRefreshIndicator = false) => {
-    if (!user) return () => undefined;
-    if (showRefreshIndicator) {
-      setRefreshing(true);
-    } else {
-      setLoading(true);
-    }
-    setError('');
-
-    let unsubscribePosts: () => void = () => undefined;
+  const startFeed = useCallback(() => {
+    if (!user) return;
+    const generation = ++feedGeneration.current;
+    feedSubscription.current?.();
+    feedSubscription.current = null;
 
     void getFriends(user.uid)
       .then((friends) => {
-        unsubscribePosts = subscribeToFeed(
+        if (generation !== feedGeneration.current) return;
+        feedSubscription.current = subscribeToFeed(
           user.uid,
           [user.uid, ...friends.map((friend) => friend.uid)],
           (nextPosts) => {
+            if (generation !== feedGeneration.current) return;
             setPosts(nextPosts);
+            setPostsOwnerUid(user.uid);
             setLoading(false);
             setRefreshing(false);
           },
           (feedError) => {
+            if (generation !== feedGeneration.current) return;
             setError(feedError.message || 'We could not load your feed.');
             setLoading(false);
             setRefreshing(false);
           }
         );
-        setLoading(false);
-        setRefreshing(false);
       })
       .catch(() => {
+        if (generation !== feedGeneration.current) return;
+        setPosts([]);
+        setPostsOwnerUid(user.uid);
         setError('We could not load your orbit. Check your connection and try again.');
         setLoading(false);
         setRefreshing(false);
       });
+  }, [user]);
 
-    return () => unsubscribePosts();
-  };
+  const loadFeed = useCallback((isRefresh = false) => {
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError('');
+    startFeed();
+  }, [startFeed]);
 
   useEffect(() => {
-    const unsub = loadFeed(false);
-    return () => unsub();
-  }, [user]);
+    startFeed();
+    return () => {
+      feedGeneration.current += 1;
+      feedSubscription.current?.();
+      feedSubscription.current = null;
+    };
+  }, [startFeed]);
 
   const handleRefresh = () => {
     loadFeed(true);
   };
+  const visiblePosts = postsOwnerUid === user?.uid ? posts : [];
+  const isFeedLoading = loading || postsOwnerUid !== user?.uid;
 
   if (!profile) {
     return (
@@ -110,10 +124,10 @@ export default function FeedScreen() {
       <FlatList
         ref={listRef}
         contentContainerStyle={styles.listContent}
-        data={posts}
+        data={visiblePosts}
         keyExtractor={(item) => item.postId}
         ListEmptyComponent={
-          loading ? (
+          isFeedLoading ? (
             <View style={styles.stateContainer}>
               <RocketLoadingIndicator size="normal" />
               <RocketText color="secondary" style={styles.stateText} variant="caption">
@@ -127,7 +141,7 @@ export default function FeedScreen() {
               </RocketText>
               <RocketButton
                 label="Retry"
-                onPress={() => loadFeed(false)}
+                onPress={loadFeed}
                 size="sm"
                 style={styles.retryButton}
                 variant="outline"
@@ -158,11 +172,11 @@ export default function FeedScreen() {
           )
         }
         ListFooterComponent={
-          posts.length > 0 ? (
+          visiblePosts.length > 0 ? (
             <View style={styles.footerContainer}>
               <Ionicons color={colors.primaryAccent} name="sparkles" size={16} />
               <RocketText color="muted" style={styles.footerText} variant="caption">
-                You're all caught up in orbit
+                You&apos;re all caught up in orbit
               </RocketText>
             </View>
           ) : null

@@ -1,11 +1,10 @@
 import {
-  ChatMessage,
   createOrGetConversation,
   ForwardableMessagePayload,
   getConversation,
   sendMessage,
 } from '@/services/messaging-service';
-import { getGroups, Group, GroupMessage, sendGroupMessage } from '@/services/group-service';
+import { getGroups, Group, sendGroupMessage } from '@/services/group-service';
 import { getFriends } from '@/services/social-service';
 import { getProfileColor, getProfileInitials, getUserProfile } from '@/services/user-service';
 

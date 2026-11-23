@@ -43,10 +43,6 @@ export type PostComment = {
 const MAX_POST_LENGTH = 1000;
 const MAX_COMMENT_LENGTH = 500;
 
-function canPublishToFeed(authorUid: string, viewerUid: string, friendIds: Set<string>) {
-  return authorUid === viewerUid || friendIds.has(authorUid);
-}
-
 export async function createPost(authorUid: string, text: string, imageUrl?: string | null): Promise<void> {
   const cleanText = text.trim();
   if (!cleanText && !imageUrl) throw new Error('Add a photo or write something before publishing.');
@@ -72,7 +68,7 @@ export function subscribeToFeed(
 ): () => void {
   const postsById = new Map<string, Omit<Post, 'author' | 'likeCount' | 'commentCount' | 'likedByViewer'>>();
   const authorProfiles = new Map<string, UserProfile>();
-  const unsubscribers: Array<() => void> = [];
+  const unsubscribers: (() => void)[] = [];
   let disposed = false;
   const publish = () => {
     void Promise.all(Array.from(postsById.values()).map(async (post) => {

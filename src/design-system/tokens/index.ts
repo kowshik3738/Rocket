@@ -1,10 +1,3 @@
-export * from './colors';
-export * from './spacing';
-export * from './radius';
-export * from './typography';
-export * from './elevation';
-export * from './animation';
-
 import { RocketColorsDark, RocketColorsLight } from './colors';
 import { Spacing, SpacingScale } from './spacing';
 import { Radius } from './radius';
@@ -16,6 +9,13 @@ import {
   AnimationScales,
   AnimationOpacities,
 } from './animation';
+
+export * from './colors';
+export * from './spacing';
+export * from './radius';
+export * from './typography';
+export * from './elevation';
+export * from './animation';
 
 export const tokens = {
   colors: {

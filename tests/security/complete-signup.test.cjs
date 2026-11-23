@@ -7,7 +7,7 @@ const {
 
 test('Unverified user can create profile and reserve username together', async () => {
   const testEnv = await initializeTestEnvironment({
-    projectId: 'rocket-87c6a',
+    projectId: 'rocket-complete-signup',
     firestore: {
       host: '127.0.0.1',
       port: 8080,

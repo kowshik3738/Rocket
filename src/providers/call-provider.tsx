@@ -8,7 +8,6 @@ import { colors } from '@/components/rocket-ui';
 import { useAuth } from '@/providers/auth-provider';
 import {
   CallRecord,
-  CallState,
   disposeCallSession,
   getCallState,
   subscribeToCallState,
@@ -78,22 +77,21 @@ export function CallProvider({ children }: PropsWithChildren) {
   const { loading, profileError, profileMissing, user } = useAuth();
   const router = useRouter();
   const routerRef = useRef(router);
-  routerRef.current = router;
+  useEffect(() => {
+    routerRef.current = router;
+  }, [router]);
   const pathname = usePathname();
   const insets = useSafeAreaInsets();
   const appState = useRef(AppState.currentState);
   const incomingCalls = useRef<CallRecord[]>([]);
   const navigatedCallIds = useRef(new Set<string>());
   const terminalCallIds = useRef(new Set<string>());
-  const [_callState, setCallState] = useState<CallState>(getCallState());
-
   const activeCall = useActiveCall();
 
   useEffect(() => subscribeToCallState((nextState) => {
     if (nextState.call && ['cancelled', 'declined', 'failed', 'ended'].includes(nextState.call.phase)) {
       terminalCallIds.current.add(nextState.call.id);
     }
-    setCallState(nextState);
   }), []);
 
   useEffect(() => {
@@ -140,15 +138,17 @@ export function CallProvider({ children }: PropsWithChildren) {
       });
       openIncomingCall();
     }, () => undefined);
+    const navigatedIds = navigatedCallIds.current;
+    const terminalIds = terminalCallIds.current;
 
     return () => {
       unsubscribe();
       appStateSubscription.remove();
       incomingCalls.current = [];
-      navigatedCallIds.current.clear();
-      terminalCallIds.current.clear();
+      navigatedIds.clear();
+      terminalIds.clear();
     };
-  }, [loading, profileError, profileMissing, user?.uid]);
+  }, [loading, profileError, profileMissing, user]);
 
   const isCallScreen =
     pathname.startsWith('/call/') || pathname.startsWith('/video-call/');

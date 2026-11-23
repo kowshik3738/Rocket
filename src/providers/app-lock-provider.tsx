@@ -110,17 +110,19 @@ export function AppLockProvider({ children }: PropsWithChildren) {
     setSettings(nextSettings);
   }, []);
 
+  const loadSettings = useCallback(async () => {
+    const storedSettings = await readAppLockSettings();
+    if (storedSettings.enabled) {
+      await enableNativeAppSwitcherProtection();
+    } else {
+      await disableNativeAppSwitcherProtection();
+    }
+    return storedSettings;
+  }, []);
+
   const retrySettings = useCallback(async () => {
-    setLoadingSettings(true);
-    setSettingsError(null);
-    setPrivacyProtectionReady(false);
     try {
-      const storedSettings = await readAppLockSettings();
-      if (storedSettings.enabled) {
-        await enableNativeAppSwitcherProtection();
-      } else {
-        await disableNativeAppSwitcherProtection();
-      }
+      const storedSettings = await loadSettings();
       commitSettings(storedSettings);
       setLocked(storedSettings.enabled);
       setAuthenticationError(null);
@@ -135,9 +137,39 @@ export function AppLockProvider({ children }: PropsWithChildren) {
     } finally {
       setLoadingSettings(false);
     }
-  }, [commitSettings]);
+  }, [commitSettings, loadSettings]);
 
   useEffect(() => {
+    let active = true;
+    void loadSettings()
+      .then((storedSettings) => {
+        if (!active) return;
+        commitSettings(storedSettings);
+        setLocked(storedSettings.enabled);
+        setAuthenticationError(null);
+        setPrivacyProtectionReady(true);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setSettingsError(
+          error instanceof Error
+            ? `App Lock privacy protection could not be verified. Rocket remains locked. ${error.message}`
+            : 'App Lock privacy protection could not be verified. Rocket remains locked.',
+        );
+        setLocked(true);
+      })
+      .finally(() => {
+        if (active) setLoadingSettings(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [commitSettings, loadSettings]);
+
+  const handleRetrySettings = useCallback(() => {
+    setLoadingSettings(true);
+    setSettingsError(null);
+    setPrivacyProtectionReady(false);
     void retrySettings();
   }, [retrySettings]);
 
@@ -150,6 +182,7 @@ export function AppLockProvider({ children }: PropsWithChildren) {
       return;
     }
     if (previousUid.current !== currentUid && settingsRef.current.enabled) {
+      // Locking on an identity change is the required response to the auth transition.
       setLocked(true);
       setAuthenticationError(null);
     }
@@ -354,7 +387,7 @@ export function AppLockProvider({ children }: PropsWithChildren) {
           busy={loadingSettings || authenticating}
           error={settingsError ?? authenticationError}
           locked={locked}
-          onRetry={() => void retrySettings()}
+          onRetry={handleRetrySettings}
           onUnlock={() => void unlock()}
           settingsError={settingsError !== null}
         />

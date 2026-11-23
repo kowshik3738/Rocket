@@ -359,7 +359,9 @@ export async function syncPushTokenPreferences(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    // If the document does not exist yet (e.g. notifications disabled), ignore
+    if ((error as { code?: string }).code !== 'not-found') {
+      console.warn('[Rocket notifications] could not update push-token preferences', error);
+    }
   }
 }
 

@@ -6,7 +6,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
     "FIREBASE_PROJECT_ID": "rocket-87c6a",
-    "DISABLE_UPLOADS": "true"
+    "DISABLE_UPLOADS": "false"
   },
   "r2_buckets": [
     {

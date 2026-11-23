@@ -10,11 +10,13 @@ import { VideoView, useVideoPlayer } from 'expo-video';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  ImageStyle,
   KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
   ScrollView,
+  StyleProp,
   StyleSheet,
   Text,
   TextInput,
@@ -39,7 +41,12 @@ import {
 } from '@/design-system';
 import { useAuth } from '@/providers/auth-provider';
 import { ACTIVE_CALL_BANNER_OFFSET, useActiveCall } from '@/providers/call-provider';
-import { uploadChatFile, uploadChatVideo, uploadPostImage, uploadVoiceMessage } from '@/services/cloudinary-service';
+import {
+  getAuthenticatedMediaUrl,
+  uploadChatMessageMedia,
+  uploadChatVoiceMessage,
+} from '@/services/media-api-client';
+import { usePostImageSource } from '@/design-system/components/RocketPostImage';
 import { RocketLocationCard } from '@/components/RocketLocationCard';
 import { RocketVoiceMessage } from '@/components/RocketVoiceMessage';
 import { RocketVoiceRecorder, VoiceMessageMimeType } from '@/components/RocketVoiceRecorder';
@@ -65,8 +72,50 @@ import {
 } from '@/services/messaging-service';
 import { getProfileColor, getProfileInitials, UserProfile } from '@/services/user-service';
 
+function ChatImage({
+  url,
+  style,
+  contentFit = 'cover',
+  onLoad,
+  onError,
+}: {
+  url?: string | null;
+  style?: StyleProp<ImageStyle>;
+  contentFit?: 'cover' | 'contain';
+  onLoad?: () => void;
+  onError?: () => void;
+}) {
+  const source = usePostImageSource(url);
+  if (!url || !source) return <View style={[style, { backgroundColor: '#141829' }]} />;
+  return (
+    <Image
+      contentFit={contentFit}
+      onError={onError}
+      onLoad={onLoad}
+      source={source}
+      style={style}
+    />
+  );
+}
+
 function Video({ url, onPress }: { url: string; onPress?: () => void }) {
-  const player = useVideoPlayer(url, (p) => {
+  const [playableUrl, setPlayableUrl] = useState<string>(url);
+
+  useEffect(() => {
+    let active = true;
+    void getAuthenticatedMediaUrl(url)
+      .then((resolved) => {
+        if (active) setPlayableUrl(resolved);
+      })
+      .catch(() => {
+        if (active) setPlayableUrl(url);
+      });
+    return () => {
+      active = false;
+    };
+  }, [url]);
+
+  const player = useVideoPlayer(playableUrl, (p) => {
     p.loop = false;
   });
   return (
@@ -83,7 +132,23 @@ function Video({ url, onPress }: { url: string; onPress?: () => void }) {
 }
 
 function VideoPlayerDialog({ url }: { url: string }) {
-  const player = useVideoPlayer(url, (p) => {
+  const [playableUrl, setPlayableUrl] = useState<string>(url);
+
+  useEffect(() => {
+    let active = true;
+    void getAuthenticatedMediaUrl(url)
+      .then((resolved) => {
+        if (active) setPlayableUrl(resolved);
+      })
+      .catch(() => {
+        if (active) setPlayableUrl(url);
+      });
+    return () => {
+      active = false;
+    };
+  }, [url]);
+
+  const player = useVideoPlayer(playableUrl, (p) => {
     p.loop = false;
   });
 
@@ -227,6 +292,8 @@ export default function GroupChatScreen() {
   const [photo, setPhoto] = useState<string | null>(null);
   const [video, setVideo] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadedGroupId, setLoadedGroupId] = useState<string | null>(null);
+  const [loadedMessagesGroupId, setLoadedMessagesGroupId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [progress, setProgress] = useState<string>('');
   const [error, setError] = useState('');
@@ -248,9 +315,8 @@ export default function GroupChatScreen() {
     if (sending) throw new Error('Another message is still being sent. Please retry in a moment.');
     setSending(true);
     setError('');
-    const outgoingText = quotedGroupReplyText(text);
     try {
-      const secureUrl = await uploadVoiceMessage(uri);
+      const secureUrl = await uploadChatVoiceMessage(uri, { groupId: group.id });
       await sendGroupMessage(
         group,
         user.uid,
@@ -309,7 +375,9 @@ export default function GroupChatScreen() {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [currentMatchIndex, setCurrentMatchIndex] = useState(0);
   const [isSearchingOlder, setIsSearchingOlder] = useState(false);
-  const [hasReachedBeginning, setHasReachedBeginning] = useState(false);
+  const [searchReachedBeginning, setSearchReachedBeginning] = useState(false);
+  const hasReachedBeginning =
+    searchReachedBeginning || (messages.length > 0 && messages.length < 200);
   const [olderMessages, setOlderMessages] = useState<GroupMessage[]>([]);
   const messageYPositions = useRef<Record<string, number>>({});
 
@@ -339,12 +407,6 @@ export default function GroupChatScreen() {
     return list;
   }, [olderMessages, messages]);
 
-  useEffect(() => {
-    if (messages.length > 0 && messages.length < 200) {
-      setHasReachedBeginning(true);
-    }
-  }, [messages.length]);
-
   const matchingMessages = useMemo(() => {
     const trimmed = debouncedQuery.trim().toLowerCase();
     if (!isSearchOpen || !trimmed) return [];
@@ -369,65 +431,23 @@ export default function GroupChatScreen() {
     }
   }, [activeHighlightMessageId]);
 
-  const lastActiveMatchIdRef = useRef<string | null>(null);
-  const prevDebouncedQueryRef = useRef<string>(debouncedQuery);
-
-  useEffect(() => {
-    const queryChanged = prevDebouncedQueryRef.current !== debouncedQuery;
-    prevDebouncedQueryRef.current = debouncedQuery;
-
-    if (matchingMessages.length === 0) {
-      setCurrentMatchIndex(0);
-      lastActiveMatchIdRef.current = null;
-      return;
-    }
-
-    if (queryChanged) {
-      const nextIndex = matchingMessages.length - 1;
-      setCurrentMatchIndex(nextIndex);
-      lastActiveMatchIdRef.current = matchingMessages[nextIndex]?.id ?? null;
-      return;
-    }
-
-    setCurrentMatchIndex((prevIndex) => {
-      const targetId = lastActiveMatchIdRef.current;
-      if (targetId) {
-        const foundIndex = matchingMessages.findIndex((m) => m.id === targetId);
-        if (foundIndex !== -1) {
-          return foundIndex;
-        }
-      }
-
-      const clampedIndex = Math.min(Math.max(0, prevIndex), matchingMessages.length - 1);
-      lastActiveMatchIdRef.current = matchingMessages[clampedIndex]?.id ?? null;
-      return clampedIndex;
-    });
-  }, [matchingMessages, debouncedQuery]);
-
   const handleNextMatch = useCallback(() => {
     if (matchingMessages.length <= 1) return;
-    setCurrentMatchIndex((prev) => {
-      const next = prev < matchingMessages.length - 1 ? prev + 1 : 0;
-      lastActiveMatchIdRef.current = matchingMessages[next]?.id ?? null;
-      return next;
-    });
-  }, [matchingMessages]);
+    setCurrentMatchIndex((currentMatchIndex + 1) % matchingMessages.length);
+  }, [currentMatchIndex, matchingMessages.length]);
 
   const handlePrevMatch = useCallback(() => {
     if (matchingMessages.length <= 1) return;
-    setCurrentMatchIndex((prev) => {
-      const prevIdx = prev > 0 ? prev - 1 : matchingMessages.length - 1;
-      lastActiveMatchIdRef.current = matchingMessages[prevIdx]?.id ?? null;
-      return prevIdx;
-    });
-  }, [matchingMessages]);
+    setCurrentMatchIndex(
+      currentMatchIndex > 0 ? currentMatchIndex - 1 : matchingMessages.length - 1
+    );
+  }, [currentMatchIndex, matchingMessages.length]);
 
   const handleOpenSearch = useCallback(() => {
     setIsSearchOpen(true);
     setSearchQuery('');
     setDebouncedQuery('');
     setCurrentMatchIndex(0);
-    lastActiveMatchIdRef.current = null;
   }, []);
 
   const handleCloseSearch = useCallback(() => {
@@ -435,21 +455,20 @@ export default function GroupChatScreen() {
     setSearchQuery('');
     setDebouncedQuery('');
     setCurrentMatchIndex(0);
-    lastActiveMatchIdRef.current = null;
   }, []);
 
   const handleSearchOlder = useCallback(async () => {
     if (isSearchingOlder || hasReachedBeginning || allMessages.length === 0) return;
     const oldest = allMessages[0];
     if (!oldest.createdAt) {
-      setHasReachedBeginning(true);
+      setSearchReachedBeginning(true);
       return;
     }
     setIsSearchingOlder(true);
     try {
       const older = await getOlderGroupMessages(groupId, oldest.createdAt, oldest.id, 50);
       if (older.length < 50) {
-        setHasReachedBeginning(true);
+        setSearchReachedBeginning(true);
       }
       if (older.length > 0) {
         setOlderMessages((prev) => [...older, ...prev]);
@@ -465,20 +484,21 @@ export default function GroupChatScreen() {
     if (!user || !groupId) return;
     let live = true;
     initialScrollPending.current = true;
-    setLoading(true);
-    setError('');
 
     void getGroup(groupId, user.uid)
       .then(async (next) => {
         if (!live) return;
-        setGroup(next);
         const groupProfiles = await getGroupProfiles(next.memberIds);
         if (!live) return;
+        setGroup(next);
         setProfiles(groupProfiles);
+        setLoadedGroupId(groupId);
         setLoading(false);
       })
       .catch((e) => {
         if (live) {
+          setGroup(null);
+          setLoadedGroupId(groupId);
           setError(e.message || 'Group unavailable.');
           setLoading(false);
         }
@@ -487,11 +507,16 @@ export default function GroupChatScreen() {
     const unsubscribe = subscribeToGroupMessages(
       groupId,
       (nextMessages) => {
+        if (!live) return;
         setMessages(nextMessages);
+        setLoadedMessagesGroupId(groupId);
         if (nextMessages.length === 0) initialScrollPending.current = false;
       },
       (e) => {
-        if (live) setError(e.message || 'Messages could not load.');
+        if (live) {
+          setLoadedMessagesGroupId(groupId);
+          setError(e.message || 'Messages could not load.');
+        }
       }
     );
 
@@ -675,8 +700,14 @@ export default function GroupChatScreen() {
     try {
       if (file) {
         setProgress('Uploading file…');
+        const fileUrl = await uploadChatMessageMedia({
+          fileUri: file.uri,
+          fileName: file.name,
+          mimeType: file.mimeType || 'application/octet-stream',
+          groupId: group.id,
+        });
         const chatFile: ChatFile = {
-          fileUrl: await uploadChatFile(file.uri, file.name),
+          fileUrl,
           fileName: file.name,
           fileSize: file.size ?? null,
           fileMimeType: inferAudioMimeType(file.name, file.mimeType) ?? file.mimeType ?? null,
@@ -689,11 +720,22 @@ export default function GroupChatScreen() {
           const item = media[i];
           const imageUrl =
             item.kind === 'image'
-              ? await uploadPostImage(item.asset.base64, item.asset.mimeType)
+              ? await uploadChatMessageMedia({
+                  fileUri: item.asset.uri,
+                  base64: item.asset.base64,
+                  mimeType: item.asset.mimeType || 'image/jpeg',
+                  fileName: item.asset.fileName || undefined,
+                  groupId: group.id,
+                })
               : null;
           const videoUrl =
             item.kind === 'video'
-              ? await uploadChatVideo(item.asset.uri, item.asset.mimeType, item.asset.fileName)
+              ? await uploadChatMessageMedia({
+                  fileUri: item.asset.uri,
+                  mimeType: item.asset.mimeType || 'video/mp4',
+                  fileName: item.asset.fileName || undefined,
+                  groupId: group.id,
+                })
               : null;
           await sendGroupMessage(group, user.uid, i === 0 ? caption : '', imageUrl, videoUrl);
         }
@@ -712,7 +754,7 @@ export default function GroupChatScreen() {
     }
   }
 
-  if (loading) {
+  if (loading || loadedGroupId !== groupId || loadedMessagesGroupId !== groupId) {
     return (
       <View style={[styles.stateContainer, { backgroundColor: colors.background }]}>
         <StatusBar style="light" />
@@ -980,10 +1022,10 @@ export default function GroupChatScreen() {
                         accessibilityLabel="Attached photo"
                         accessibilityRole="imagebutton"
                         onPress={() => setPhoto(message.imageUrl)}>
-                        <Image
+                        <ChatImage
                           contentFit="cover"
-                          source={message.imageUrl}
                           style={styles.messageImage}
+                          url={message.imageUrl}
                         />
                       </Pressable>
                     ) : null}
@@ -1406,10 +1448,10 @@ export default function GroupChatScreen() {
             variant="filled"
           />
           {photo ? (
-            <Image
+            <ChatImage
               contentFit="contain"
-              source={photo}
               style={viewerModalStyles.image}
+              url={photo}
             />
           ) : null}
         </View>

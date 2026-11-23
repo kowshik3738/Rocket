@@ -30,7 +30,6 @@ export default function GroupInfoScreen() {
 
   async function load() {
     if (!user || !groupId) return;
-    setLoading(true);
     try {
       const current = await getGroup(groupId, user.uid);
       setGroup(current);
@@ -41,6 +40,7 @@ export default function GroupInfoScreen() {
       ]);
       setProfiles(nextProfiles);
       setFriends(nextFriends);
+      setError('');
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Group unavailable.');
     } finally {
@@ -49,7 +49,32 @@ export default function GroupInfoScreen() {
   }
 
   useEffect(() => {
-    void load();
+    if (!user || !groupId) return;
+    let active = true;
+    void getGroup(groupId, user.uid)
+      .then(async (current) => {
+        const [nextProfiles, nextFriends] = await Promise.all([
+          getGroupProfiles(current.memberIds),
+          getEligibleFriends(user.uid, current.memberIds),
+        ]);
+        if (!active) return;
+        setGroup(current);
+        setName(current.name);
+        setProfiles(nextProfiles);
+        setFriends(nextFriends);
+        setError('');
+      })
+      .catch((loadError) => {
+        if (active) {
+          setError(loadError instanceof Error ? loadError.message : 'Group unavailable.');
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [groupId, user]);
 
   const admin = !!group && !!user && group.adminIds.includes(user.uid);

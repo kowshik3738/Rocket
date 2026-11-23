@@ -8,7 +8,7 @@ const {
 
 test('Signed-out users cannot read protected profiles', async () => {
   const testEnv = await initializeTestEnvironment({
-    projectId: 'rocket-87c6a',
+    projectId: 'rocket-signed-out-user',
     firestore: {
       host: '127.0.0.1',
       port: 8080,

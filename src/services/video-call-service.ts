@@ -678,7 +678,6 @@ export async function startOutgoingVideoCall(
   }
 
   // Check friendship and block restrictions
-  const conversationSnapshot = await doc(db, 'conversations', conversationId);
   const friendshipRef = doc(db, 'friendships', conversationId);
   const blockRef = doc(db, 'userBlocks', `${callerId}_${calleeId}`);
 

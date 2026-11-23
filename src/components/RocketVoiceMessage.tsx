@@ -4,6 +4,7 @@ import { AudioPlayer, createAudioPlayer, AudioStatus } from 'expo-audio';
 import { useRocketTheme } from '@/design-system';
 import { RocketIconButton } from '@/components/rocket-ui';
 import { getCallState } from '@/services/call-service';
+import { getAuthenticatedMediaUrl } from '@/services/media-api-client';
 
 interface Props {
   messageId: string;
@@ -35,8 +36,9 @@ export function RocketVoiceMessage({ messageId, audioUrl, durationMs = 0 }: Prop
 
   useEffect(() => {
     const p = getSharedPlayer();
-    
     if (currentMessageId === messageId) {
+      // The shared native player does not expose a synchronous subscription snapshot.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsPlaying(p.playing);
       setCurrentTime(p.currentTime);
     } else {
@@ -68,9 +70,16 @@ export function RocketVoiceMessage({ messageId, audioUrl, durationMs = 0 }: Prop
     const p = getSharedPlayer();
     if (currentMessageId !== messageId) {
       currentMessageId = messageId;
-      p.replace(audioUrl);
-      p.playbackRate = playbackRate;
-      p.play();
+      void (async () => {
+        try {
+          const playableUrl = await getAuthenticatedMediaUrl(audioUrl);
+          p.replace(playableUrl);
+          p.playbackRate = playbackRate;
+          p.play();
+        } catch (error) {
+          console.warn('[Rocket voice message] could not resolve playable audio URL', error);
+        }
+      })();
     } else {
       if (p.playing) {
         p.pause();

@@ -7,7 +7,7 @@ const {
 
 test('Authenticated unverified users can read user profiles under production rules', async () => {
   const testEnv = await initializeTestEnvironment({
-    projectId: 'rocket-87c6a',
+    projectId: 'rocket-email-verification',
     firestore: {
       host: '127.0.0.1',
       port: 8080,

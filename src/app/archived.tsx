@@ -79,7 +79,6 @@ export default function ArchivedScreen() {
 
   useEffect(() => {
     if (!user) return;
-    setLoading(true);
 
     let convDone = false;
     let grpDone = false;

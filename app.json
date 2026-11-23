@@ -8,6 +8,7 @@
     "scheme": "rocket",
     "userInterfaceStyle": "automatic",
     "ios": {
+      "bundleIdentifier": "com.kowshikreddy.rocket",
       "icon": "./assets/images/rocket-logo.png",
       "bitcode": false
     },
@@ -46,6 +47,7 @@
     },
     "plugins": [
       "expo-router",
+      "expo-asset",
       [
         "expo-image-picker",
         {

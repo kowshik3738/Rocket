@@ -42,18 +42,12 @@ export default function SearchScreen() {
   const [isFocused, setIsFocused] = useState(false);
 
   useEffect(() => {
-    if (!user || !term.trim()) {
-      setResults([]);
-      setLoading(false);
-      setError('');
-      return;
-    }
+    if (!user || !term.trim()) return;
 
     let active = true;
-    setLoading(true);
-    setError('');
 
     const timer = setTimeout(() => {
+      setLoading(true);
       void getSearchUsers(term, user.uid)
         .then((nextResults) => {
           if (active) setResults(nextResults);
@@ -261,7 +255,14 @@ export default function SearchScreen() {
             autoCapitalize="none"
             autoCorrect={false}
             onBlur={() => setIsFocused(false)}
-            onChangeText={setTerm}
+            onChangeText={(value) => {
+              setTerm(value);
+              if (!value.trim()) {
+                setResults([]);
+                setLoading(false);
+                setError('');
+              }
+            }}
             onFocus={() => setIsFocused(true)}
             placeholder="Search by username..."
             placeholderTextColor={colors.mutedText}
@@ -403,7 +404,7 @@ export default function SearchScreen() {
             color="secondary"
             style={styles.heroSubtitle}
             variant="bodySecondary">
-            We couldn't find anyone matching "@{term.trim()}". Make sure the username is spelled correctly.
+            We couldn&apos;t find anyone matching &quot;@{term.trim()}&quot;. Make sure the username is spelled correctly.
           </RocketText>
           <RocketButton
             label="Clear search"

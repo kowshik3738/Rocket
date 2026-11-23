@@ -8,7 +8,6 @@ import {
   KeyboardAvoidingView,
   Platform,
   StyleSheet,
-  Text,
   TextInput,
   View,
 } from 'react-native';
@@ -73,7 +72,6 @@ export default function CommentsScreen() {
 
   useEffect(() => {
     if (!postId) return;
-    setLoading(true);
     return subscribeToComments(
       postId,
       (nextComments) => {

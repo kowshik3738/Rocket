@@ -1,14 +1,15 @@
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Animated, Easing, Modal, Platform, SafeAreaView, ScrollView, StyleSheet, View } from 'react-native';
 import { useAuth } from '@/providers/auth-provider';
 import { deleteStory, fetchStoriesForAuthor, fetchOwnActiveStories, fetchStoryViewers, Story, StoryViewer, recordStoryView } from '@/services/stories-service';
 import { getProfileInitials, getProfileColor, getUserProfile, UserProfile } from '@/services/user-service';
-import { RocketAvatar, RocketButton, RocketEmptyState, RocketPressable, RocketText, useRocketTheme, RocketLoadingIndicator, RocketIconButton } from '@/design-system';
-import { Image } from 'expo-image';
+import { RocketAvatar, RocketButton, RocketEmptyState, RocketPressable, RocketText, useRocketTheme, RocketLoadingIndicator, RocketIconButton, RocketPostImage } from '@/design-system';
+import { getAuthenticatedMediaUrl } from '@/services/media-api-client';
 import { useVideoPlayer, VideoView } from 'expo-video';
-import { useEventListener } from 'expo';
+import { useEventListener , useEvent } from 'expo';
 import { SpacingScale } from '@/design-system/tokens/spacing';
+
 
 const STORY_DURATION = 5000;
 
@@ -25,6 +26,12 @@ function getRelativeTime(timestamp?: any): string {
 
 export default function StoryViewerScreen() {
   const { authorUid } = useLocalSearchParams();
+  const authorId =
+    typeof authorUid === 'string'
+      ? authorUid
+      : Array.isArray(authorUid)
+        ? authorUid[0]
+        : undefined;
   const router = useRouter();
   const { user } = useAuth();
   const { colors } = useRocketTheme();
@@ -32,13 +39,14 @@ export default function StoryViewerScreen() {
   const [stories, setStories] = useState<Story[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadedAuthorUid, setLoadedAuthorUid] = useState<string | null>(null);
   const [authorName, setAuthorName] = useState('Rocket User');
   const [authorPhotoUrl, setAuthorPhotoUrl] = useState<string | undefined>();
   const [videoDuration, setVideoDuration] = useState<number | null>(null);
   const [viewersVisible, setViewersVisible] = useState(false);
-  const [viewers, setViewers] = useState<Array<{ receipt: StoryViewer; profile: UserProfile | null }>>([]);
+  const [viewers, setViewers] = useState<{ receipt: StoryViewer; profile: UserProfile | null }[]>([]);
   const [viewerCount, setViewerCount] = useState<number | null>(null);
-  const [viewerCountLoading, setViewerCountLoading] = useState(false);
+  const [viewerCountStoryId, setViewerCountStoryId] = useState<string | null>(null);
   const [viewersLoading, setViewersLoading] = useState(false);
   const [viewersError, setViewersError] = useState('');
   const [deleteError, setDeleteError] = useState('');
@@ -46,27 +54,24 @@ export default function StoryViewerScreen() {
   
   const currentStory = stories[currentIndex];
 
-  useEffect(() => { setVideoDuration(null); }, [currentIndex]);
-
   useFocusEffect(useCallback(() => {
-    if (!user || !authorUid) return;
+    if (!user || !authorId) return;
     let active = true;
     const fetchIt = async () => {
       try {
-        setLoading(true);
         // Fetch Author Profile
-        const profile = await getUserProfile(authorUid as string);
+        const profile = await getUserProfile(authorId);
         if (active && profile) {
           setAuthorName(profile.displayName || 'Rocket User');
           setAuthorPhotoUrl(profile.photoUrl);
         }
 
         let fetchedStories = [];
-        if (authorUid === user.uid) {
+        if (authorId === user.uid) {
           fetchedStories = await fetchOwnActiveStories(user.uid);
           fetchedStories.sort((a, b) => (a.createdAt?.toMillis() || 0) - (b.createdAt?.toMillis() || 0));
         } else {
-          fetchedStories = await fetchStoriesForAuthor(user.uid, authorUid as string);
+          fetchedStories = await fetchStoriesForAuthor(user.uid, authorId);
         }
         
         if (fetchedStories.length === 0) {
@@ -82,41 +87,43 @@ export default function StoryViewerScreen() {
         console.error(e);
         if (active) router.back();
       } finally {
-        if (active) setLoading(false);
+        if (active) {
+          setLoadedAuthorUid(authorId);
+          setLoading(false);
+        }
       }
     };
     void fetchIt();
     return () => {
       active = false;
     };
-  }, [user, authorUid, router]));
+  }, [user, authorId, router]));
 
   // View recording
   useEffect(() => {
-    if (!user || !currentStory || authorUid === user.uid) return;
+    if (!user || !currentStory || authorId === user.uid) return;
     recordStoryView(currentStory.id, user.uid).catch(() => {
       // Best effort, ignore fail
     });
-  }, [currentStory, user, authorUid]);
+  }, [currentStory, user, authorId]);
 
   useEffect(() => {
     if (!user || !currentStory || currentStory.authorUid !== user.uid) return;
     let active = true;
-    setViewerCount(null);
-    setViewerCountLoading(true);
-    setViewersError('');
     void fetchStoryViewers(currentStory.id)
       .then((receipts) => {
-        if (active) setViewerCount(receipts.length);
+        if (active) {
+          setViewerCount(receipts.length);
+          setViewerCountStoryId(currentStory.id);
+          setViewersError('');
+        }
       })
       .catch((error) => {
         if (active) {
+          setViewerCountStoryId(currentStory.id);
           setViewersError(error instanceof Error ? error.message : 'Viewer count could not be loaded.');
         }
       })
-      .finally(() => {
-        if (active) setViewerCountLoading(false);
-      });
     return () => {
       active = false;
     };
@@ -124,6 +131,7 @@ export default function StoryViewerScreen() {
 
   const handleNext = () => {
     if (currentIndex < stories.length - 1) {
+      setVideoDuration(null);
       setCurrentIndex(curr => curr + 1);
     } else {
       router.back();
@@ -132,6 +140,7 @@ export default function StoryViewerScreen() {
 
   const handlePrev = () => {
     if (currentIndex > 0) {
+      setVideoDuration(null);
       setCurrentIndex(curr => curr - 1);
     } else {
       // Replay first or do nothing
@@ -149,6 +158,7 @@ export default function StoryViewerScreen() {
       const profiles = await Promise.all(receipts.map((receipt) => getUserProfile(receipt.viewerUid)));
       setViewers(receipts.map((receipt, index) => ({ receipt, profile: profiles[index] })));
       setViewerCount(receipts.length);
+      setViewerCountStoryId(currentStory.id);
     } catch (error) {
       setViewersError(error instanceof Error ? error.message : 'Viewers could not be loaded.');
     } finally {
@@ -190,7 +200,14 @@ export default function StoryViewerScreen() {
     }
   }
 
-  if (loading || stories.length === 0) {
+  const visibleViewerCount =
+    viewerCountStoryId === currentStory?.id ? viewerCount : null;
+  const viewerCountLoading =
+    !!currentStory &&
+    currentStory.authorUid === user?.uid &&
+    viewerCountStoryId !== currentStory.id;
+
+  if (loading || loadedAuthorUid !== authorId || stories.length === 0) {
     return (
       <View style={styles.loadingContainer}>
         <RocketLoadingIndicator />
@@ -221,14 +238,14 @@ export default function StoryViewerScreen() {
                 size={36} 
                 source={authorPhotoUrl}
                 initials={getProfileInitials(authorName)} 
-                color={getProfileColor(authorUid as string)} 
+                color={getProfileColor(authorId ?? '')}
                 hasOrbit={false}
               />
               <RocketText variant="bodyBold" style={styles.authorName}>{authorName}</RocketText>
               <RocketText variant="caption" style={styles.timeText}>{getRelativeTime(currentStory.createdAt)}</RocketText>
             </View>
             <View style={styles.headerActions}>
-              {user?.uid === authorUid ? (
+              {user?.uid === authorId ? (
                 <RocketButton
                   label="Add story"
                   onPress={() => router.push('/story-create' as any)}
@@ -257,14 +274,14 @@ export default function StoryViewerScreen() {
             </RocketText>
           ) : null}
           <RocketPressable
-            accessibilityLabel={`View story viewers, ${viewerCountLoading ? 'loading viewer count' : viewerCount ?? 'unavailable'} viewers`}
+            accessibilityLabel={`View story viewers, ${viewerCountLoading ? 'loading viewer count' : visibleViewerCount ?? 'unavailable'} viewers`}
             accessibilityRole="button"
             disabled={deleting}
             onPress={() => void openViewers()}
             style={[styles.viewerControl, { backgroundColor: 'rgba(8,10,17,0.78)' }]}>
             <RocketText style={styles.viewerGlyph}>◉</RocketText>
             <RocketText color="primary" variant="captionBold">
-              {viewerCountLoading && viewerCount === null ? '…' : viewerCount ?? '—'}
+              {viewerCountLoading && visibleViewerCount === null ? '…' : visibleViewerCount ?? '—'}
             </RocketText>
           </RocketPressable>
           <RocketIconButton
@@ -357,7 +374,7 @@ export default function StoryViewerScreen() {
 }
 
 const ProgressBar = ({ isActive, isPassed, duration }: { isActive: boolean, isPassed: boolean, duration: number | null }) => {
-  const widthAnim = useRef(new Animated.Value(isPassed ? 100 : 0)).current;
+  const widthAnim = useMemo(() => new Animated.Value(0), []);
 
   useEffect(() => {
     if (isActive && duration) {
@@ -373,7 +390,7 @@ const ProgressBar = ({ isActive, isPassed, duration }: { isActive: boolean, isPa
     } else {
       widthAnim.setValue(0);
     }
-  }, [isActive, isPassed, duration]);
+  }, [isActive, isPassed, duration, widthAnim]);
 
   const width = widthAnim.interpolate({
     inputRange: [0, 100],
@@ -414,7 +431,7 @@ const StoryContent = ({ story, onComplete, isActive, onDurationKnown }: { story:
   if (story.type === 'image') {
     return (
       <View style={styles.contentContainer}>
-        <Image source={story.mediaUrl} style={styles.media} contentFit="contain" />
+        <RocketPostImage sourceUrl={story.mediaUrl} style={styles.media} contentFit="contain" />
       </View>
     );
   }
@@ -426,10 +443,24 @@ const StoryContent = ({ story, onComplete, isActive, onDurationKnown }: { story:
   return <View style={styles.contentContainer} />;
 };
 
-import { useEvent } from 'expo';
-
 const VideoStory = ({ url, onComplete, isActive, onDurationKnown }: { url: string, onComplete: () => void, isActive: boolean, onDurationKnown: (d: number) => void }) => {
-  const player = useVideoPlayer(url, (p) => {
+  const [playableUrl, setPlayableUrl] = useState<string>(url);
+
+  useEffect(() => {
+    let active = true;
+    void getAuthenticatedMediaUrl(url)
+      .then((resolved) => {
+        if (active) setPlayableUrl(resolved);
+      })
+      .catch(() => {
+        if (active) setPlayableUrl(url);
+      });
+    return () => {
+      active = false;
+    };
+  }, [url]);
+
+  const player = useVideoPlayer(playableUrl, (p) => {
     p.loop = false;
   });
 
@@ -439,7 +470,7 @@ const VideoStory = ({ url, onComplete, isActive, onDurationKnown }: { url: strin
     if (status === 'readyToPlay' && player.duration) {
       onDurationKnown(player.duration * 1000);
     }
-  }, [status, player]);
+  }, [status, player, onDurationKnown]);
 
   useEventListener(player, 'playToEnd', () => {
     onComplete();

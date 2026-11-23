@@ -14,39 +14,23 @@ export interface RocketPostImageProps extends Omit<ImageProps, 'source'> {
  * If the image is stored in Cloudinary, it resolves synchronously without extra network requests.
  */
 export function usePostImageSource(sourceUrl?: string | null): ImageSource | null {
-  const [source, setSource] = useState<ImageSource | null>(() => {
-    if (!sourceUrl) return null;
-    if (!isR2MediaUrl(sourceUrl)) {
-      return { uri: sourceUrl };
-    }
-    return null;
-  });
+  const [authenticatedSource, setAuthenticatedSource] = useState<{
+    url: string;
+    source: ImageSource;
+  } | null>(null);
 
   useEffect(() => {
     let isMounted = true;
-    if (!sourceUrl) {
-      setSource(null);
-      return;
-    }
-
-    if (!isR2MediaUrl(sourceUrl)) {
-      setSource({ uri: sourceUrl });
-      return;
-    }
-
-    setSource(null);
+    if (!sourceUrl || !isR2MediaUrl(sourceUrl)) return;
 
     getAuthenticatedImageSource(sourceUrl)
       .then((authSource) => {
         if (isMounted) {
-          setSource(authSource);
+          setAuthenticatedSource({ url: sourceUrl, source: authSource });
         }
       })
       .catch((err) => {
         console.warn('[Rocket media] Failed to obtain image auth headers:', err);
-        if (isMounted) {
-          setSource(null);
-        }
       });
 
     return () => {
@@ -54,7 +38,9 @@ export function usePostImageSource(sourceUrl?: string | null): ImageSource | nul
     };
   }, [sourceUrl]);
 
-  return source;
+  if (!sourceUrl) return null;
+  if (!isR2MediaUrl(sourceUrl)) return { uri: sourceUrl };
+  return authenticatedSource?.url === sourceUrl ? authenticatedSource.source : null;
 }
 
 /**

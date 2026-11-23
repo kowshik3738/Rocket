@@ -4,7 +4,6 @@ import {
   getDoc,
   getDocs,
   setDoc,
-  deleteDoc,
   query,
   where,
   serverTimestamp,

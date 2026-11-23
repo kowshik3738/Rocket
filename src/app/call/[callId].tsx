@@ -42,11 +42,7 @@ export default function CallScreen() {
 
   useEffect(() => {
     if (!user || !callId) return;
-    try {
-      watchCall(callId, user.uid);
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'This call could not be opened.');
-    }
+    watchCall(callId, user.uid);
     const unsubscribe = subscribeToCallState(setCallState);
     return () => {
       unsubscribe();

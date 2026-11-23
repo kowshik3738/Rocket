@@ -48,24 +48,16 @@ export function RocketForwardPickerModal({
   const { colors } = useRocketTheme();
 
   const [destinations, setDestinations] = useState<ForwardDestination[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!visible || !currentUid) {
-      setSelectedIds(new Set());
-      setSearchQuery('');
-      setError('');
-      setIsSubmitting(false);
-      return;
-    }
+    if (!visible || !currentUid) return;
 
     let active = true;
-    setLoading(true);
-    setError('');
 
     void getForwardDestinations(currentUid)
       .then((items) => {
@@ -149,17 +141,25 @@ export function RocketForwardPickerModal({
     }
   };
 
+  const closePicker = () => {
+    setSelectedIds(new Set());
+    setSearchQuery('');
+    setError('');
+    setIsSubmitting(false);
+    onClose();
+  };
+
   return (
     <Modal
       animationType="fade"
-      onRequestClose={isSubmitting ? undefined : onClose}
+      onRequestClose={isSubmitting ? undefined : closePicker}
       transparent
       visible={visible}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         style={styles.modalBackdrop}>
         <Pressable
-          onPress={isSubmitting ? undefined : onClose}
+          onPress={isSubmitting ? undefined : closePicker}
           style={styles.modalBackdropInner}>
           <Pressable
             onPress={(e) => e.stopPropagation()}
@@ -187,7 +187,7 @@ export function RocketForwardPickerModal({
                 disabled={isSubmitting}
                 glyph="✕"
                 glyphStyle={styles.closeGlyph}
-                onPress={onClose}
+                onPress={closePicker}
                 size="sm"
                 variant="ghost"
               />

@@ -27,13 +27,17 @@ export function RocketSwipeToReply({ children, enabled = true, onReply }: Props)
         .activeOffsetX(12)
         .failOffsetY([-14, 14])
         .onUpdate((event) => {
+          // Reanimated gesture worklets own this shared value outside React rendering.
+          // eslint-disable-next-line react-hooks/immutability
           translationX.value = Math.min(Math.max(event.translationX, 0), 84);
         })
         .onEnd((event) => {
           if (event.translationX >= 72) runOnJS(onReply)();
+          // eslint-disable-next-line react-hooks/immutability
           translationX.value = withSpring(0, { damping: 18, stiffness: 220 });
         })
         .onFinalize(() => {
+          // eslint-disable-next-line react-hooks/immutability
           translationX.value = withSpring(0, { damping: 18, stiffness: 220 });
         }),
     [enabled, onReply, translationX],

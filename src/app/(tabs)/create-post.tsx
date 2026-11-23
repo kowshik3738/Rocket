@@ -15,11 +15,8 @@ import {
 } from 'react-native';
 
 import { useAuth } from '@/providers/auth-provider';
-import { uploadPostImage } from '@/services/cloudinary-service';
 import {
   deleteMediaFromR2,
-  isR2PostMediaEnabled,
-  isR2ServerOrNetworkError,
   uploadMediaToR2,
 } from '@/services/media-api-client';
 import { createPost } from '@/services/posts-service';
@@ -102,34 +99,16 @@ export default function CreatePostScreen() {
     try {
       let imageUrl: string | null = null;
       if (image) {
-        if (isR2PostMediaEnabled()) {
-          // Limited pilot: Upload to Cloudflare R2 with automatic fallback to Cloudinary on server/network failure
-          try {
-            const result = await uploadMediaToR2({
-              base64: image.base64,
-              fileUri: image.uri,
-              mimeType: image.mimeType || 'image/jpeg',
-              fileName: image.fileName || undefined,
-              kind: 'post',
-              visibility: 'private',
-            });
-            imageUrl = result.url;
-            uploadedR2Key = result.key;
-          } catch (r2Error: unknown) {
-            // Re-throw client-side validation errors (400, 413, 415) so user sees the validation message
-            if (!isR2ServerOrNetworkError(r2Error)) {
-              throw r2Error;
-            }
-            console.warn(
-              '[Rocket post upload] R2 upload unavailable, falling back to Cloudinary:',
-              r2Error instanceof Error ? r2Error.message : r2Error
-            );
-            imageUrl = await uploadPostImage(image.base64, image.mimeType);
-          }
-        } else {
-          // Existing production path: Upload to Cloudinary
-          imageUrl = await uploadPostImage(image.base64, image.mimeType);
-        }
+        const result = await uploadMediaToR2({
+          base64: image.base64,
+          fileUri: image.uri,
+          mimeType: image.mimeType || 'image/jpeg',
+          fileName: image.fileName || undefined,
+          kind: 'post',
+          visibility: 'private',
+        });
+        imageUrl = result.url;
+        uploadedR2Key = result.key;
       }
 
       try {

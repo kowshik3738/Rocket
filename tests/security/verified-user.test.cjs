@@ -8,7 +8,7 @@ const {
 
 test('Verified users can read permitted profiles', async () => {
   const testEnv = await initializeTestEnvironment({
-    projectId: 'rocket-87c6a',
+    projectId: 'rocket-verified-user',
     firestore: {
       host: '127.0.0.1',
       port: 8080,

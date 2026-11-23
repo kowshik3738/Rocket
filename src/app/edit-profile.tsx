@@ -1,6 +1,6 @@
 import { router } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
@@ -11,7 +11,7 @@ import {
 } from 'react-native';
 
 import { useAuth } from '@/providers/auth-provider';
-import { uploadPostImage } from '@/services/cloudinary-service';
+import { uploadProfilePhoto } from '@/services/media-api-client';
 import { getProfileColor, getProfileInitials } from '@/services/user-service';
 import {
   RocketAvatar,
@@ -26,28 +26,24 @@ import { SpacingScale } from '@/design-system/tokens/spacing';
 
 export default function EditProfileScreen() {
   const { profile, updateProfile, updateProfilePhoto } = useAuth();
-  const [displayName, setDisplayName] = useState(profile?.displayName ?? '');
-  const [username, setUsername] = useState(profile?.username ?? '');
-  const [bio, setBio] = useState(profile?.bio ?? '');
+  const [displayName, setDisplayName] = useState<string | null>(null);
+  const [username, setUsername] = useState<string | null>(null);
+  const [bio, setBio] = useState<string | null>(null);
+  const displayNameValue = displayName ?? profile?.displayName ?? '';
+  const usernameValue = username ?? profile?.username ?? '';
+  const bioValue = bio ?? profile?.bio ?? '';
   const [selectedPhoto, setSelectedPhoto] = useState<ImagePicker.ImagePickerAsset | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [photoStage, setPhotoStage] = useState<'uploading' | 'saving' | null>(null);
   const photoOperation = useRef(false);
 
-  useEffect(() => {
-    if (!profile) return;
-    setDisplayName(profile.displayName);
-    setUsername(profile.username);
-    setBio(profile.bio || '');
-  }, [profile]);
-
   async function handleSave() {
     if (photoOperation.current) return;
     setError('');
     setSaving(true);
     try {
-      await updateProfile(displayName, username, bio);
+      await updateProfile(displayNameValue, usernameValue, bioValue);
       router.back();
     } catch (saveError) {
       setError(
@@ -89,7 +85,11 @@ export default function EditProfileScreen() {
     setError('');
     setPhotoStage('uploading');
     try {
-      const photoUrl = await uploadPostImage(selectedPhoto.base64, selectedPhoto.mimeType);
+      const photoUrl = await uploadProfilePhoto({
+        fileUri: selectedPhoto.uri,
+        base64: selectedPhoto.base64,
+        mimeType: selectedPhoto.mimeType || 'image/jpeg',
+      });
       setPhotoStage('saving');
       await updateProfilePhoto(photoUrl);
       setSelectedPhoto(null);
@@ -249,7 +249,7 @@ export default function EditProfileScreen() {
               label="Display name"
               onChangeText={setDisplayName}
               placeholder="Your full name"
-              value={displayName}
+              value={displayNameValue}
             />
 
             <RocketInput
@@ -259,19 +259,19 @@ export default function EditProfileScreen() {
               label="Username"
               onChangeText={setUsername}
               placeholder="your.username"
-              value={username}
+              value={usernameValue}
             />
 
             <RocketInput
               autoCapitalize="sentences"
-              helper={`${bio.length}/150 characters`}
+              helper={`${bioValue.length}/150 characters`}
               label="Bio"
               maxLength={150}
               multiline
               numberOfLines={3}
               onChangeText={(val) => setBio(val.slice(0, 150))}
               placeholder="Tell people a little about you..."
-              value={bio}
+              value={bioValue}
             />
 
             {error ? (
@@ -283,7 +283,7 @@ export default function EditProfileScreen() {
             ) : null}
 
             <RocketButton
-              disabled={saving || photoStage !== null || !displayName.trim() || !username.trim()}
+              disabled={saving || photoStage !== null || !displayNameValue.trim() || !usernameValue.trim()}
               label={saving ? 'Saving changes...' : 'Save changes'}
               loading={saving}
               onPress={() => void handleSave()}

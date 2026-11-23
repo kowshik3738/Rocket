@@ -15,7 +15,8 @@ export default function VerifyEmailScreen() {
     verificationError,
     verificationUser,
   } = useAuth();
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState<string | null>(null);
+  const emailValue = email ?? verificationUser?.email ?? '';
   const [password, setPassword] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -23,17 +24,16 @@ export default function VerifyEmailScreen() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    setEmail(verificationUser?.email ?? '');
     void getVerificationResendCooldown().then(setCooldown).catch((cooldownError) => {
       console.warn('[Rocket auth] could not load verification resend cooldown', cooldownError);
     });
-  }, [getVerificationResendCooldown, verificationUser?.email]);
+  }, [getVerificationResendCooldown]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
     const timer = setInterval(() => setCooldown((remaining) => Math.max(0, remaining - 1)), 1000);
     return () => clearInterval(timer);
-  }, [cooldown > 0]);
+  }, [cooldown]);
 
   async function handleVerified() {
     setBusy(true);
@@ -75,9 +75,9 @@ export default function VerifyEmailScreen() {
     setError('');
     setMessage('');
     try {
-      await changeVerificationEmail(email, password);
+      await changeVerificationEmail(emailValue, password);
       setPassword('');
-      setMessage(`A confirmation link was sent to ${email.trim()}. Your account email will change after you verify it.`);
+      setMessage(`A confirmation link was sent to ${emailValue.trim()}. Your account email will change after you verify it.`);
     } catch (changeError) {
       setError(changeError instanceof Error ? changeError.message : 'We could not start the email change.');
     } finally {
@@ -108,7 +108,7 @@ export default function VerifyEmailScreen() {
           We&apos;ve sent a verification link to your email address. Open your inbox and click the link to verify your email.
         </Text>
         <Text style={page.hint}>If the link has expired or no longer works, request a fresh one below.</Text>
-        <Text style={page.email}>{verificationUser?.email ?? email}</Text>
+        <Text style={page.email}>{verificationUser?.email ?? emailValue}</Text>
         {displayedError ? <Text accessibilityRole="alert" style={page.error}>{displayedError}</Text> : null}
         {message ? <Text accessibilityRole="alert" style={page.success}>{message}</Text> : null}
         <View style={page.actions}>
@@ -125,7 +125,7 @@ export default function VerifyEmailScreen() {
             label="New email address"
             onChangeText={setEmail}
             placeholder="you@example.com"
-            value={email}
+            value={emailValue}
           />
           <Field
             autoCapitalize="none"

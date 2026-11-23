@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { StyleProp, StyleSheet, Text, View, ViewStyle } from 'react-native';
 import { Image, ImageSource } from 'expo-image';
 import { useRocketTheme } from '../hooks/useRocketTheme';
-import { Radius } from '../tokens/radius';
+import { usePostImageSource } from './RocketPostImage';
 
 export type RocketAvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl' | 'xxl';
 export type RocketAvatarStatus = 'online' | 'offline' | 'busy' | 'in-call';
@@ -50,11 +50,12 @@ export function RocketAvatar({
   accessibilityLabel,
 }: RocketAvatarProps) {
   const { colors } = useRocketTheme();
-  const [imageFailed, setImageFailed] = useState(false);
-
-  useEffect(() => {
-    setImageFailed(false);
-  }, [source]);
+  const rawUri = typeof source === 'string' ? source : (source as { uri?: string })?.uri;
+  const isObjectSourceWithHeaders = typeof source === 'object' && source !== null && 'headers' in source;
+  const resolvedImageSource = usePostImageSource(rawUri);
+  const finalSource = isObjectSourceWithHeaders ? source : (resolvedImageSource || source);
+  const [failedSource, setFailedSource] = useState<string | ImageSource | null>(null);
+  const imageFailed = !!source && failedSource === source;
 
   const numericSize =
     typeof size === 'number' ? size : AVATAR_SIZES[size] || AVATAR_SIZES.md;
@@ -108,11 +109,11 @@ export function RocketAvatar({
           backgroundColor: resolvedBgColor,
         },
       ]}>
-      {source && !imageFailed ? (
+      {finalSource && !imageFailed ? (
         <Image
           contentFit="cover"
-          onError={() => setImageFailed(true)}
-          source={source}
+          onError={() => setFailedSource(source ?? null)}
+          source={finalSource}
           style={[
             styles.image,
             {

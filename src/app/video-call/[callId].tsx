@@ -2,9 +2,6 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Dimensions,
-  PanResponder,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -28,7 +25,6 @@ import {
   acceptVideoCall,
   cancelVideoCall,
   declineVideoCall,
-  disposeVideoCallSession,
   endActiveVideoCall,
   getVideoCallState,
   joinVideoCallSession,
@@ -38,8 +34,6 @@ import {
   toggleVideoMute,
   VideoCallState,
 } from '@/services/video-call-service';
-
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 function formatDuration(seconds: number): string {
   const mins = Math.floor(seconds / 60);
@@ -51,22 +45,24 @@ export default function VideoCallScreen() {
   const { callId } = useLocalSearchParams<{ callId: string }>();
   const router = useRouter();
   const { user } = useAuth();
+  const userId = user?.uid;
   const insets = useSafeAreaInsets();
   const { colors } = useRocketTheme();
 
   const [callState, setCallState] = useState<VideoCallState>(getVideoCallState());
   const [otherUser, setOtherUser] = useState<UserProfile | null>(null);
   const [connectingDuration, setConnectingDuration] = useState(0);
-  const [pipPosition, setPipPosition] = useState({ x: SCREEN_WIDTH - 120 - 16, y: insets.top + 70 });
-
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const autoLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const otherUserIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!user || !callId) return;
+    if (!userId || !callId) return;
+    let active = true;
+    otherUserIdRef.current = null;
 
     // Join session if incoming or initialize
-    void joinVideoCallSession(callId, user.uid).catch((err) => {
+    void joinVideoCallSession(callId, userId).catch((err) => {
       console.warn('[Rocket video screen] join error', err);
     });
 
@@ -76,11 +72,18 @@ export default function VideoCallScreen() {
       // Fetch other user profile
       if (nextState.call) {
         const otherUid =
-          nextState.call.callerId === user.uid
+          nextState.call.callerId === userId
             ? nextState.call.calleeId
             : nextState.call.callerId;
-        if (!otherUser || otherUser.uid !== otherUid) {
-          void getUserProfile(otherUid).then(setOtherUser).catch(() => undefined);
+        if (otherUserIdRef.current !== otherUid) {
+          otherUserIdRef.current = otherUid;
+          void getUserProfile(otherUid)
+            .then((profile) => {
+              if (active) setOtherUser(profile);
+            })
+            .catch((error) => {
+              console.warn('[Rocket video screen] could not load call participant', error);
+            });
         }
       }
 
@@ -103,6 +106,7 @@ export default function VideoCallScreen() {
     });
 
     return () => {
+      active = false;
       unsubscribe();
       if (timerRef.current) {
         clearInterval(timerRef.current);
@@ -113,7 +117,7 @@ export default function VideoCallScreen() {
         autoLeaveTimerRef.current = null;
       }
     };
-  }, [callId, user]);
+  }, [callId, router, userId]);
 
   // Real connected call duration timer
   useEffect(() => {

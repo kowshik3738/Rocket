@@ -12,7 +12,7 @@ describe('Post Media Pilot — Feature Flag, URL Safety & Firestore Rules Compat
 
   before(async () => {
     testEnv = await initializeTestEnvironment({
-      projectId: 'rocket-87c6a',
+      projectId: 'rocket-post-media-pilot',
       firestore: {
         host: '127.0.0.1',
         port: 8080,
@@ -382,23 +382,23 @@ describe('Post Media Pilot — Feature Flag, URL Safety & Firestore Rules Compat
     assert.equal(uploadedR2Key, null, 'Client does not have the unacknowledged key to issue cleanup');
   });
 
-  test('11. Profile Isolation: eas.json keeps EXPO_PUBLIC_ENABLE_R2_POST_MEDIA false across all profiles until preview backend exists', () => {
+  test('11. Profile Configuration: eas.json configures EXPO_PUBLIC_ENABLE_R2_POST_MEDIA and EXPO_PUBLIC_MEDIA_API_BASE_URL across all profiles', () => {
     const easConfig = JSON.parse(readFileSync('eas.json', 'utf8'));
 
     assert.equal(
       easConfig.build.preview.env.EXPO_PUBLIC_ENABLE_R2_POST_MEDIA,
-      'false',
-      'Preview profile must keep R2 post media disabled until isolated preview backend is provisioned'
+      'true',
+      'Preview profile must have R2 media enabled'
     );
     assert.equal(
       easConfig.build.production.env.EXPO_PUBLIC_ENABLE_R2_POST_MEDIA,
-      'false',
-      'Production profile must have R2 post media disabled'
+      'true',
+      'Production profile must have R2 media enabled'
     );
     assert.equal(
       easConfig.build.development.env.EXPO_PUBLIC_ENABLE_R2_POST_MEDIA,
-      'false',
-      'Development profile must have R2 post media disabled'
+      'true',
+      'Development profile must have R2 media enabled'
     );
   });
 

@@ -446,7 +446,7 @@ export default function SettingsScreen() {
                   Enable notifications
                 </RocketText>
                 <RocketText color="secondary" style={styles.appLockDescription} variant="caption">
-                  Ask the operating system for permission and save this device's push token locally.
+                  Ask the operating system for permission and save this device&apos;s push token locally.
                 </RocketText>
               </View>
               <Switch

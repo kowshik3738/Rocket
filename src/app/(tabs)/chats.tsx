@@ -89,8 +89,11 @@ export default function ChatsScreen() {
   const { colors } = useRocketTheme();
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [conversationsOwnerUid, setConversationsOwnerUid] = useState<string | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
+  const [groupsOwnerUid, setGroupsOwnerUid] = useState<string | null>(null);
   const [preferences, setPreferences] = useState<ChatPreferencesMap>({});
+  const [preferencesOwnerUid, setPreferencesOwnerUid] = useState<string | null>(null);
   const [conversationsLoaded, setConversationsLoaded] = useState(false);
   const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [error, setError] = useState('');
@@ -117,21 +120,39 @@ export default function ChatsScreen() {
     };
   }, [user]);
 
-  const loading = !conversationsLoaded || !groupsLoaded;
+  const loading =
+    !user ||
+    !conversationsLoaded ||
+    conversationsOwnerUid !== user.uid ||
+    !groupsLoaded ||
+    groupsOwnerUid !== user.uid;
+  const currentConversations = useMemo(
+    () => conversationsOwnerUid === user?.uid ? conversations : [],
+    [conversationsOwnerUid, conversations, user?.uid],
+  );
+  const currentGroups = useMemo(
+    () => groupsOwnerUid === user?.uid ? groups : [],
+    [groupsOwnerUid, groups, user?.uid],
+  );
+  const currentPreferences = useMemo(
+    () => preferencesOwnerUid === user?.uid ? preferences : {},
+    [preferencesOwnerUid, preferences, user?.uid],
+  );
 
   useEffect(() => {
     if (!user) return;
-    setConversationsLoaded(false);
-    setGroupsLoaded(false);
-    setError('');
 
     const unsubscribeConversations = subscribeToConversations(
       user.uid,
       (nextConversations) => {
         setConversations(nextConversations);
+        setConversationsOwnerUid(user.uid);
         setConversationsLoaded(true);
+        setError('');
       },
       (conversationError) => {
+        setConversations([]);
+        setConversationsOwnerUid(user.uid);
         setError(conversationError.message || 'We could not load your conversations.');
         setConversationsLoaded(true);
       }
@@ -141,9 +162,13 @@ export default function ChatsScreen() {
       user.uid,
       (nextGroups) => {
         setGroups(nextGroups);
+        setGroupsOwnerUid(user.uid);
         setGroupsLoaded(true);
+        setError('');
       },
       (groupError) => {
+        setGroups([]);
+        setGroupsOwnerUid(user.uid);
         setError(groupError.message || 'We could not load your groups.');
         setGroupsLoaded(true);
       }
@@ -153,6 +178,7 @@ export default function ChatsScreen() {
       user.uid,
       (nextPreferences) => {
         setPreferences(nextPreferences);
+        setPreferencesOwnerUid(user.uid);
       }
     );
 
@@ -173,22 +199,22 @@ export default function ChatsScreen() {
 
   // Active (non-archived) vs archived counts
   const archivedDirectCount = useMemo(
-    () => conversations.filter((c) => preferences[c.id]?.archived && !preferences[c.id]?.deleted).length,
-    [conversations, preferences]
+    () => currentConversations.filter((c) => currentPreferences[c.id]?.archived && !currentPreferences[c.id]?.deleted).length,
+    [currentConversations, currentPreferences]
   );
 
   const archivedGroupCount = useMemo(
-    () => groups.filter((g) => preferences[g.id]?.archived && !preferences[g.id]?.deleted).length,
-    [groups, preferences]
+    () => currentGroups.filter((g) => currentPreferences[g.id]?.archived && !currentPreferences[g.id]?.deleted).length,
+    [currentGroups, currentPreferences]
   );
 
   const totalArchivedCount = archivedDirectCount + archivedGroupCount;
 
-  const visibleDirectCount = conversations.filter(
-    (c) => !preferences[c.id]?.deleted && !preferences[c.id]?.archived
+  const visibleDirectCount = currentConversations.filter(
+    (c) => !currentPreferences[c.id]?.deleted && !currentPreferences[c.id]?.archived
   ).length;
-  const visibleGroupCount = groups.filter(
-    (g) => !preferences[g.id]?.deleted && !preferences[g.id]?.archived
+  const visibleGroupCount = currentGroups.filter(
+    (g) => !currentPreferences[g.id]?.deleted && !currentPreferences[g.id]?.archived
   ).length;
   const totalVisibleCount = visibleDirectCount + visibleGroupCount;
 
@@ -198,14 +224,14 @@ export default function ChatsScreen() {
     const normalList: UnifiedChatItem[] = [];
 
     if (activeFilter === 'all' || activeFilter === 'groups') {
-      for (const group of groups) {
-        if (!preferences[group.id]?.archived && !preferences[group.id]?.deleted) {
+      for (const group of currentGroups) {
+        if (!currentPreferences[group.id]?.archived && !currentPreferences[group.id]?.deleted) {
           const item: UnifiedChatItem = {
             kind: 'group',
             group,
             sortTime: group.lastMessageAt?.toMillis() ?? 0,
           };
-          if (preferences[group.id]?.pinned) {
+          if (currentPreferences[group.id]?.pinned) {
             pinnedList.push(item);
           } else {
             normalList.push(item);
@@ -215,18 +241,18 @@ export default function ChatsScreen() {
     }
 
     if (activeFilter === 'all' || activeFilter === 'direct') {
-      for (const conversation of conversations) {
+      for (const conversation of currentConversations) {
         if (
           conversation.otherUser &&
-          !preferences[conversation.id]?.archived &&
-          !preferences[conversation.id]?.deleted
+          !currentPreferences[conversation.id]?.archived &&
+          !currentPreferences[conversation.id]?.deleted
         ) {
           const item: UnifiedChatItem = {
             kind: 'conversation',
             conversation,
             sortTime: conversation.lastMessageAt?.toMillis() ?? 0,
           };
-          if (preferences[conversation.id]?.pinned) {
+          if (currentPreferences[conversation.id]?.pinned) {
             pinnedList.push(item);
           } else {
             normalList.push(item);
@@ -239,7 +265,7 @@ export default function ChatsScreen() {
     normalList.sort((a, b) => b.sortTime - a.sortTime);
 
     return [...pinnedList, ...normalList];
-  }, [activeFilter, groups, conversations, preferences]);
+  }, [activeFilter, currentGroups, currentConversations, currentPreferences]);
 
   // Filter by local search query if typed
   const items: UnifiedChatItem[] = useMemo(() => {
@@ -262,12 +288,12 @@ export default function ChatsScreen() {
   const showFilters = visibleGroupCount > 0 && visibleDirectCount > 0;
 
   const handleTogglePin = async () => {
-    if (!user || !selectedItem) return;
+    if (!user || loading || !selectedItem) return;
     const chatId =
       selectedItem.kind === 'group' ? selectedItem.group.id : selectedItem.conversation.id;
     const chatType = selectedItem.kind === 'group' ? 'group' : 'direct';
-    const currentPinned = Boolean(preferences[chatId]?.pinned);
-    const pinnedCount = Object.values(preferences).filter((p) => p.pinned && !p.archived).length;
+    const currentPinned = Boolean(currentPreferences[chatId]?.pinned);
+    const pinnedCount = Object.values(currentPreferences).filter((p) => p.pinned && !p.archived).length;
     try {
       await setChatPinned(user.uid, chatId, chatType, !currentPinned, pinnedCount);
     } catch (pinError) {
@@ -276,11 +302,11 @@ export default function ChatsScreen() {
   };
 
   const handleToggleArchive = async () => {
-    if (!user || !selectedItem) return;
+    if (!user || loading || !selectedItem) return;
     const chatId =
       selectedItem.kind === 'group' ? selectedItem.group.id : selectedItem.conversation.id;
     const chatType = selectedItem.kind === 'group' ? 'group' : 'direct';
-    const currentArchived = Boolean(preferences[chatId]?.archived);
+    const currentArchived = Boolean(currentPreferences[chatId]?.archived);
     try {
       await setChatArchived(user.uid, chatId, chatType, !currentArchived);
     } catch (archiveError) {
@@ -291,11 +317,11 @@ export default function ChatsScreen() {
   };
 
   const handleToggleMute = async () => {
-    if (!user || !selectedItem) return;
+    if (!user || loading || !selectedItem) return;
     const chatId =
       selectedItem.kind === 'group' ? selectedItem.group.id : selectedItem.conversation.id;
     const chatType = selectedItem.kind === 'group' ? 'group' : 'direct';
-    const currentMuted = Boolean(preferences[chatId]?.muted);
+    const currentMuted = Boolean(currentPreferences[chatId]?.muted);
     try {
       await setChatMuted(user.uid, chatId, chatType, !currentMuted);
     } catch (muteError) {
@@ -304,7 +330,7 @@ export default function ChatsScreen() {
   };
 
   const handleDeleteChat = async () => {
-    if (!user || !selectedItem) return;
+    if (!user || loading || !selectedItem) return;
     const chatId = selectedItem.kind === 'group' ? selectedItem.group.id : selectedItem.conversation.id;
     const chatType = selectedItem.kind === 'group' ? 'group' : 'direct';
 
@@ -341,15 +367,15 @@ export default function ChatsScreen() {
     if (!selectedItem) return null;
     const chatId =
       selectedItem.kind === 'group' ? selectedItem.group.id : selectedItem.conversation.id;
-    return preferences[chatId];
-  }, [selectedItem, preferences]);
+    return currentPreferences[chatId];
+  }, [selectedItem, currentPreferences]);
 
   const renderItem: ListRenderItem<UnifiedChatItem> = ({ item, index }) => {
     const isLast = index === items.length - 1;
 
     if (item.kind === 'group') {
       const group = item.group;
-      const pref = preferences[group.id];
+      const pref = currentPreferences[group.id];
       return (
         <RocketChatRow
           avatarColor={colors.secondaryAccent}
@@ -375,7 +401,7 @@ export default function ChatsScreen() {
     const conversation = item.conversation;
     const otherUser = conversation.otherUser!;
     const isSelf = conversation.participantA === conversation.participantB;
-    const pref = preferences[conversation.id];
+    const pref = currentPreferences[conversation.id];
 
     return (
       <RocketChatRow
@@ -742,7 +768,7 @@ export default function ChatsScreen() {
         onToggleArchive={() => void handleToggleArchive()}
         onToggleMute={() => void handleToggleMute()}
         onTogglePin={() => void handleTogglePin()}
-        visible={!!selectedItem}
+        visible={!!selectedItem && !loading}
       />
 
       {user ? (

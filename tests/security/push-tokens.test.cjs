@@ -12,7 +12,7 @@ describe('Push Tokens Security Rules (users/{uid}/pushTokens/{deviceId})', () =>
 
   before(async () => {
     testEnv = await initializeTestEnvironment({
-      projectId: 'rocket-87c6a',
+      projectId: 'rocket-push-tokens',
       firestore: {
         host: '127.0.0.1',
         port: 8080,
@@ -103,6 +103,24 @@ describe('Push Tokens Security Rules (users/{uid}/pushTokens/{deviceId})', () =>
   });
 
   test('Owner can update their own push token preferences', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      await context.firestore()
+        .collection('users')
+        .doc('alice')
+        .collection('pushTokens')
+        .doc('inst_123')
+        .set({
+          token: 'fcm_token_alice_123',
+          platform: 'android',
+          updatedAt: new Date(),
+          preferences: {
+            messages: true,
+            calls: true,
+            social: true,
+          },
+        });
+    });
+
     const alice = testEnv.authenticatedContext('alice', {
       email: 'alice@example.com',
       email_verified: true,

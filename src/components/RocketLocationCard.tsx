@@ -3,7 +3,6 @@ import { StyleSheet, Text, View } from 'react-native';
 
 import {
   Radius,
-  RocketButton,
   RocketPressable,
   RocketText,
   SpacingScale,
@@ -41,7 +40,7 @@ export function RocketLocationCard({
   const { colors } = useRocketTheme();
   const [liveDoc, setLiveDoc] = useState<LiveLocation | null>(null);
   const [stopping, setStopping] = useState(false);
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(0);
 
   // Listen to live location updates if this is a live location card
   useEffect(() => {
@@ -52,14 +51,20 @@ export function RocketLocationCard({
       unsubscribe = subscribeToLiveLocationDoc(
         conversationId,
         liveLocationShareId,
-        (data) => setLiveDoc(data),
+        (data) => {
+          setLiveDoc(data);
+          setNow(Date.now());
+        },
         (err) => console.warn('[RocketLocationCard] liveLocation sub error:', err)
       );
     } else if (groupId) {
       unsubscribe = subscribeToGroupLiveLocationDoc(
         groupId,
         liveLocationShareId,
-        (data) => setLiveDoc(data),
+        (data) => {
+          setLiveDoc(data);
+          setNow(Date.now());
+        },
         (err) => console.warn('[RocketLocationCard] groupLiveLocation sub error:', err)
       );
     }

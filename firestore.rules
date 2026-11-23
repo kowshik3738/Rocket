@@ -87,11 +87,15 @@ service cloud.firestore {
         && request.resource.data.expiresAt <= request.time + duration.value(24, 'h') + duration.value(5, 'm')
         && (
           (request.resource.data.type == 'image'
-            && request.resource.data.mediaUrl is string && request.resource.data.mediaUrl.matches('^https://res\\.cloudinary\\.com/cmpoe94k/image/upload/.*$')
+            && request.resource.data.mediaUrl is string
+            && (request.resource.data.mediaUrl.matches('^https://res\\.cloudinary\\.com/cmpoe94k/image/upload/.*$')
+              || request.resource.data.mediaUrl.matches('^https://rocket-media-api\\.kkowshikreddy19\\.workers\\.dev/media/.*$'))
             && request.resource.data.text == null && request.resource.data.backgroundColor == null)
           ||
           (request.resource.data.type == 'video'
-            && request.resource.data.mediaUrl is string && request.resource.data.mediaUrl.matches('^https://res\\.cloudinary\\.com/cmpoe94k/video/upload/.*$')
+            && request.resource.data.mediaUrl is string
+            && (request.resource.data.mediaUrl.matches('^https://res\\.cloudinary\\.com/cmpoe94k/video/upload/.*$')
+              || request.resource.data.mediaUrl.matches('^https://rocket-media-api\\.kkowshikreddy19\\.workers\\.dev/media/.*$'))
             && request.resource.data.text == null && request.resource.data.backgroundColor == null)
           ||
           (request.resource.data.type == 'text'
@@ -161,7 +165,8 @@ service cloud.firestore {
         && request.resource.data.usernameLower == request.resource.data.username.lower()
         && (!request.resource.data.keys().hasAny(['photoUrl'])
           || (request.resource.data.photoUrl is string
-            && request.resource.data.photoUrl.matches('^https://res[.]cloudinary[.]com/cmpoe94k/image/upload/[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$')))
+            && (request.resource.data.photoUrl.matches('^https://res[.]cloudinary[.]com/cmpoe94k/image/upload/[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$')
+              || request.resource.data.photoUrl.matches('^https://rocket-media-api[.]kkowshikreddy19[.]workers[.]dev/media/profile/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$'))))
         && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.usernameLower)).data.uid == request.auth.uid;
       allow update: if request.auth != null
         && request.auth.uid == userId
@@ -180,7 +185,8 @@ service cloud.firestore {
         ])
         && (!request.resource.data.keys().hasAny(['photoUrl'])
           || (request.resource.data.photoUrl is string
-            && request.resource.data.photoUrl.matches('^https://res[.]cloudinary[.]com/cmpoe94k/image/upload/[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$')))
+            && (request.resource.data.photoUrl.matches('^https://res[.]cloudinary[.]com/cmpoe94k/image/upload/[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$')
+              || request.resource.data.photoUrl.matches('^https://rocket-media-api[.]kkowshikreddy19[.]workers[.]dev/media/profile/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$'))))
         && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.usernameLower)).data.uid == request.auth.uid
         && (request.resource.data.usernameLower == resource.data.usernameLower
           || !existsAfter(/databases/$(database)/documents/usernames/$(resource.data.usernameLower)));
@@ -749,7 +755,8 @@ service cloud.firestore {
               && request.resource.data.text.size() >= 0)
             || (request.resource.data.keys().hasAll(['audioUrl', 'audioDurationMs'])
               && request.resource.data.audioUrl is string
-              && request.resource.data.audioUrl.matches('^https://res\\.cloudinary\\.com/cmpoe94k/video/upload/.*$')
+              && (request.resource.data.audioUrl.matches('^https://res\\.cloudinary\\.com/cmpoe94k/video/upload/.*$')
+                || request.resource.data.audioUrl.matches('^https://rocket-media-api\\.kkowshikreddy19\\.workers\\.dev/media/chat/.*$'))
               && request.resource.data.audioDurationMs is number
               && request.resource.data.audioDurationMs > 0
               && request.resource.data.audioDurationMs <= 600000
@@ -1433,7 +1440,8 @@ service cloud.firestore {
               && getAfter(/databases/$(database)/documents/groups/$(groupId)/liveLocations/$(request.resource.data.liveLocationShareId)).data.ownerId == request.resource.data.senderId)
             || (request.resource.data.keys().hasAll(['audioUrl', 'audioDurationMs'])
               && request.resource.data.audioUrl is string
-              && request.resource.data.audioUrl.matches('^https://res\\.cloudinary\\.com/cmpoe94k/video/upload/.*$')
+              && (request.resource.data.audioUrl.matches('^https://res\\.cloudinary\\.com/cmpoe94k/video/upload/.*$')
+                || request.resource.data.audioUrl.matches('^https://rocket-media-api\\.kkowshikreddy19\\.workers\\.dev/media/chat/.*$'))
               && request.resource.data.audioDurationMs is number
               && request.resource.data.audioDurationMs > 0
               && request.resource.data.audioDurationMs <= 600000

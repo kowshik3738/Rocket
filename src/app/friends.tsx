@@ -72,14 +72,8 @@ export default function FriendsScreen() {
     }
   }
 
-  async function loadSocialData(isRefresh = false) {
+  async function loadSocialData() {
     if (!user) return;
-    if (isRefresh) {
-      setRefreshing(true);
-    } else {
-      setLoading(true);
-    }
-    setError('');
 
     try {
       const [nextFriends, nextRequests] = await Promise.all([
@@ -99,11 +93,39 @@ export default function FriendsScreen() {
   }
 
   useEffect(() => {
-    void loadSocialData(false);
+    if (!user) return;
+    let active = true;
+    void Promise.all([
+      getFriends(user.uid),
+      getIncomingFriendRequests(user.uid),
+    ])
+      .then(([nextFriends, nextRequests]) => {
+        if (!active) return;
+        setFriends(nextFriends);
+        setRequests(nextRequests);
+      })
+      .catch(() => {
+        if (active) {
+          setError(
+            'We could not load your friends right now. Check your connection and try again.'
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, [user]);
 
   const handleRefresh = () => {
-    void loadSocialData(true);
+    setRefreshing(true);
+    setError('');
+    void loadSocialData();
   };
 
   async function handleRequestAction(
@@ -120,7 +142,7 @@ export default function FriendsScreen() {
       } else {
         await declineFriendRequest(request, user.uid);
       }
-      await loadSocialData(false);
+      await loadSocialData();
     } catch (requestError) {
       setError(
         requestError instanceof Error

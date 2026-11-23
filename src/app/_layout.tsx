@@ -43,10 +43,6 @@ function AppNavigator() {
   useEffect(() => {
     if (loading || !user || profileMissing || profileError) return;
     let active = true;
-    // Flag is set to true before registration starts so any token refresh that
-    // arrives during or after registration is captured correctly.
-    let notificationsEnabled = false;
-
     const openNotificationTarget = (notification: Notifications.Notification) => {
       const id = notification.request.identifier;
       if (!active || handledNotificationIds.current.has(id)) return;

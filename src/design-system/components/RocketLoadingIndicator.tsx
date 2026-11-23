@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import {
   Animated,
   Easing,
@@ -77,8 +77,8 @@ export function RocketLoadingIndicator({
   const { colors } = useRocketTheme();
   const reducedMotion = useReducedMotion();
 
-  const rotationAnim = useRef(new Animated.Value(0)).current;
-  const pulseAnim = useRef(new Animated.Value(1)).current;
+  const rotationAnim = useMemo(() => new Animated.Value(0), []);
+  const pulseAnim = useMemo(() => new Animated.Value(1), []);
 
   const dims = SIZE_MAP[size] || SIZE_MAP.normal;
   const primaryColor = color || colors.primaryAccent;

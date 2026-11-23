@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import React, { PropsWithChildren, useEffect, useRef, useState } from 'react';
+import React, { PropsWithChildren, useEffect, useRef } from 'react';
 import { AppState, StyleSheet, View } from 'react-native';
 
 import { useAuth } from '@/providers/auth-provider';
@@ -9,21 +9,20 @@ import {
   subscribeToIncomingVideoCalls,
   subscribeToVideoCallState,
   VideoCallRecord,
-  VideoCallState,
 } from '@/services/video-call-service';
 
 export function VideoCallProvider({ children }: PropsWithChildren) {
   const { loading, profileError, profileMissing, user } = useAuth();
   const router = useRouter();
   const routerRef = useRef(router);
-  routerRef.current = router;
+  useEffect(() => {
+    routerRef.current = router;
+  }, [router]);
 
   const appState = useRef(AppState.currentState);
   const incomingCalls = useRef<VideoCallRecord[]>([]);
   const navigatedCallIds = useRef(new Set<string>());
   const terminalCallIds = useRef(new Set<string>());
-  const [callState, setCallState] = useState<VideoCallState>(getVideoCallState());
-
   useEffect(() => {
     return subscribeToVideoCallState((nextState) => {
       if (
@@ -32,7 +31,6 @@ export function VideoCallProvider({ children }: PropsWithChildren) {
       ) {
         terminalCallIds.current.add(nextState.call.id);
       }
-      setCallState(nextState);
     });
   }, []);
 
@@ -90,15 +88,17 @@ export function VideoCallProvider({ children }: PropsWithChildren) {
       },
       () => undefined,
     );
+    const navigatedIds = navigatedCallIds.current;
+    const terminalIds = terminalCallIds.current;
 
     return () => {
       unsubscribe();
       appStateSub.remove();
       incomingCalls.current = [];
-      navigatedCallIds.current.clear();
-      terminalCallIds.current.clear();
+      navigatedIds.clear();
+      terminalIds.clear();
     };
-  }, [loading, profileError, profileMissing, user?.uid]);
+  }, [loading, profileError, profileMissing, user]);
 
   return <View style={styles.root}>{children}</View>;
 }

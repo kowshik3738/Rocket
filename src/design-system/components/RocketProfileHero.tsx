@@ -1,6 +1,5 @@
 import React from 'react';
 import { StyleProp, StyleSheet, View, ViewStyle } from 'react-native';
-import { useRocketTheme } from '../hooks/useRocketTheme';
 import { Radius } from '../tokens/radius';
 import { SpacingScale } from '../tokens/spacing';
 import { RocketAvatar } from './RocketAvatar';
@@ -37,8 +36,6 @@ export function RocketProfileHero({
   actions,
   style,
 }: RocketProfileHeroProps) {
-  const { colors: _colors } = useRocketTheme();
-
   return (
     <View style={[styles.heroContainer, style]}>
       {/* Top Row: Avatar on Left + Horizontal Stats on Right */}

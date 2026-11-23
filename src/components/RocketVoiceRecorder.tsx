@@ -159,14 +159,17 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
   const [sendFailed, setSendFailed] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [previewDurationMs, setPreviewDurationMs] = useState(0);
+  const [previewUri, setPreviewUri] = useState<string | null>(null);
   const [previewPlaybackSeconds, setPreviewPlaybackSeconds] = useState(0);
   const [isPreviewPlaying, setIsPreviewPlaying] = useState(false);
 
   const pulse = useSharedValue(1);
 
-  onSendRef.current = onSend;
-  onActiveChangeRef.current = onActiveChange;
-  disabledRef.current = disabled;
+  useEffect(() => {
+    onSendRef.current = onSend;
+    onActiveChangeRef.current = onActiveChange;
+    disabledRef.current = disabled;
+  }, [onSend, onActiveChange, disabled]);
 
   const transitionTo = useCallback((next: VoiceRecorderState) => {
     const current = stateRef.current;
@@ -248,6 +251,7 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
     await cleanupAudioMode();
     await removeRecordingFile(uri);
     recordingUriRef.current = null;
+    setPreviewUri(null);
     durationMsRef.current = 0;
     recordingStartedAtRef.current = 0;
     cancelRequestedRef.current = false;
@@ -346,6 +350,7 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
       if (durationMs <= 0) throw new Error('The recording was too short. Hold the microphone a little longer.');
 
       recordingUriRef.current = uri;
+      setPreviewUri(uri);
       durationMsRef.current = durationMs;
       await cleanupAudioMode();
       setPreviewDurationMs(durationMs);
@@ -359,6 +364,7 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
       await cleanupAudioMode();
       await removeRecordingFile(recordingUriRef.current || recorder.uri);
       recordingUriRef.current = null;
+      setPreviewUri(null);
       releaseRecorderOwner();
       setErrorMessage(recordingErrorMessage(error));
       transitionTo('error');
@@ -520,6 +526,8 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
     }
   }, [beginRecording, processGestureOutcome]);
 
+  // Reanimated invokes this closure only from gesture callbacks on the JS/UI runtimes.
+  /* eslint-disable react-hooks/refs */
   const recordingGesture = useMemo(
     () => Gesture.Pan()
       .minDistance(0)
@@ -533,11 +541,14 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
       }),
     [beginRecording, finishGesture],
   );
+  /* eslint-enable react-hooks/refs */
 
-  recorderErrorHandlerRef.current = (error) => {
-    console.error('[Rocket voice recorder] native recording error', safeErrorDetails(error));
-    void failRecording(error);
-  };
+  useEffect(() => {
+    recorderErrorHandlerRef.current = (error) => {
+      console.error('[Rocket voice recorder] native recording error', safeErrorDetails(error));
+      void failRecording(error);
+    };
+  }, [failRecording]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -705,11 +716,11 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
           </GestureDetector>
         )}
       </View>
-      {hasPreview && recordingUriRef.current ? (
+      {hasPreview && previewUri ? (
         <VoicePreviewPlayer
           onPlayerChange={handlePreviewPlayerChange}
           onStatus={handlePreviewStatus}
-          source={recordingUriRef.current}
+          source={previewUri}
         />
       ) : null}
     </View>
