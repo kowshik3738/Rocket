@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { Home, MessageCircle, PlayCircle, Plus, User } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Home, MessageCircle, PlayCircle, Plus, Sparkles, User } from 'lucide-react';
 import { RocketProvider, useRocket } from './store';
+import { TogetherProvider, useTogether } from './together-client';
 import { TabId } from './types';
 import { HomeScreen } from './screens/HomeScreen';
 import { TogetherScreen } from './screens/TogetherScreen';
@@ -8,13 +9,25 @@ import { CreatePostScreen } from './screens/CreatePostScreen';
 import { ChatsScreen } from './screens/ChatsScreen';
 import { ProfileScreen } from './screens/ProfileScreen';
 import { FriendsScreen } from './screens/FriendsScreen';
+import { UserProfileScreen } from './screens/UserProfileScreen';
 import { AuthScreen } from './screens/AuthScreen';
 
 function RocketShell() {
-  const { signedIn, toastMessage, openOrCreateConversation } = useRocket();
+  const { currentUser, signedIn, toastMessage, openOrCreateConversation } = useRocket();
+  const { activeRoom, incomingInvite, joinRoom, dismissInvite } = useTogether();
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [showFriends, setShowFriends] = useState(false);
+  const [viewingUserUid, setViewingUserUid] = useState<string | null>(null);
   const [pendingChat, setPendingChat] = useState<{ id: string; isGroup: boolean } | null>(null);
+
+  // If a user joins a watch party via ?room=CODE deep link or chat invite, open the Together tab automatically
+  useEffect(() => {
+    if (activeRoom) {
+      setShowFriends(false);
+      setViewingUserUid(null);
+      setActiveTab('together');
+    }
+  }, [activeRoom]);
 
   if (!signedIn) {
     return <AuthScreen />;
@@ -23,8 +36,26 @@ function RocketShell() {
   const handleOpenDirectChat = (uid: string) => {
     const convId = openOrCreateConversation(uid);
     setShowFriends(false);
+    setViewingUserUid(null);
     setPendingChat({ id: convId, isGroup: false });
     setActiveTab('chats');
+  };
+
+  const handleViewUserProfile = (uid: string) => {
+    if (uid === currentUser.uid) {
+      setViewingUserUid(null);
+      setShowFriends(false);
+      setActiveTab('profile');
+      return;
+    }
+    setViewingUserUid(uid);
+  };
+
+  const handleJoinPartyFromChat = (roomId: string, code: string) => {
+    joinRoom({ roomId, code });
+    setShowFriends(false);
+    setViewingUserUid(null);
+    setActiveTab('together');
   };
 
   return (
@@ -37,10 +68,51 @@ function RocketShell() {
         className="w-full max-w-[540px] min-h-screen relative sm:border-x"
         style={{ borderColor: 'var(--rk-border-subtle)' }}
       >
-        {showFriends ? (
+        {/* Real-time Incoming Watch Party Invite Banner */}
+        {incomingInvite ? (
+          <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-[460px] rounded-2xl border p-3.5 shadow-2xl flex items-center justify-between gap-3 bg-[#111625] border-[#7052FF]/50">
+            <div className="min-w-0">
+              <div className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#38BDF8]">
+                <Sparkles size={11} /> Watch Party Invite
+              </div>
+              <div className="text-xs font-bold text-white truncate">
+                {incomingInvite.hostName} invited you to {incomingInvite.title}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  joinRoom({ roomId: incomingInvite.roomId, code: incomingInvite.code });
+                  setShowFriends(false);
+                  setActiveTab('together');
+                }}
+                className="px-3 py-1.5 rounded-full text-xs font-bold text-white bg-[#7052FF] cursor-pointer"
+              >
+                Join
+              </button>
+              <button
+                type="button"
+                onClick={dismissInvite}
+                className="w-7 h-7 rounded-full text-xs text-slate-400 hover:text-white cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {viewingUserUid ? (
+          <UserProfileScreen
+            uid={viewingUserUid}
+            onBack={() => setViewingUserUid(null)}
+            onStartChat={handleOpenDirectChat}
+          />
+        ) : showFriends ? (
           <FriendsScreen
             onBack={() => setShowFriends(false)}
             onStartChat={handleOpenDirectChat}
+            onViewProfile={handleViewUserProfile}
           />
         ) : activeTab === 'home' ? (
           <HomeScreen
@@ -59,6 +131,7 @@ function RocketShell() {
             onClearInitialChat={() => setPendingChat(null)}
             onOpenFriends={() => setShowFriends(true)}
             onOpenProfile={() => setActiveTab('profile')}
+            onJoinWatchParty={handleJoinPartyFromChat}
           />
         ) : (
           <ProfileScreen
@@ -93,7 +166,7 @@ function RocketShell() {
             ] as const
           ).map((item) => {
             const Icon = item.icon;
-            const focused = !showFriends && activeTab === item.id;
+            const focused = !showFriends && !viewingUserUid && activeTab === item.id;
 
             if ('isCenter' in item && item.isCenter) {
               return (
@@ -102,6 +175,7 @@ function RocketShell() {
                   type="button"
                   onClick={() => {
                     setShowFriends(false);
+                    setViewingUserUid(null);
                     setActiveTab('create');
                   }}
                   aria-label="Create Post"
@@ -122,6 +196,7 @@ function RocketShell() {
                 type="button"
                 onClick={() => {
                   setShowFriends(false);
+                  setViewingUserUid(null);
                   setActiveTab(item.id);
                 }}
                 aria-label={item.label}
@@ -160,7 +235,9 @@ function RocketShell() {
 export default function App() {
   return (
     <RocketProvider>
-      <RocketShell />
+      <TogetherProvider>
+        <RocketShell />
+      </TogetherProvider>
     </RocketProvider>
   );
 }

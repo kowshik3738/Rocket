@@ -1,23 +1,38 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, Check, MessageCircle, Search, UserMinus, UserPlus, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  Check,
+  Clock,
+  Globe,
+  Lock,
+  MessageCircle,
+  Search,
+  UserMinus,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import { useRocket } from '../store';
 import { RocketAvatar } from '../components/ui';
 
 export function FriendsScreen({
   onBack,
   onStartChat,
+  onViewProfile,
 }: {
   onBack: () => void;
   onStartChat: (uid: string) => void;
+  onViewProfile: (uid: string) => void;
 }) {
   const {
     currentUser,
     users,
     friendIds,
     incomingRequestIds,
+    outgoingRequestIds,
     acceptFriendRequest,
     declineFriendRequest,
     addFriend,
+    cancelFriendRequest,
     removeFriend,
   } = useRocket();
 
@@ -116,22 +131,31 @@ export function FriendsScreen({
                     borderColor: 'var(--rk-border-subtle)',
                   }}
                 >
-                  <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => onViewProfile(person.uid)}
+                    className="flex-1 flex items-center gap-3 min-w-0 text-left cursor-pointer group"
+                    aria-label={`View ${person.displayName}'s profile`}
+                  >
                     <RocketAvatar
                       uid={person.uid}
                       name={person.displayName}
+                      photoUrl={person.photoUrl}
                       size={42}
                       online={person.online}
                     />
                     <div className="min-w-0">
-                      <div className="font-bold text-sm truncate" style={{ color: 'var(--rk-text)' }}>
+                      <div
+                        className="font-bold text-sm truncate group-hover:underline"
+                        style={{ color: 'var(--rk-text)' }}
+                      >
                         {person.displayName}
                       </div>
                       <div className="text-xs truncate" style={{ color: 'var(--rk-text-secondary)' }}>
-                        @{person.username}
+                        @{person.username} · Tap to view profile
                       </div>
                     </div>
-                  </div>
+                  </button>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
@@ -179,22 +203,31 @@ export function FriendsScreen({
                     borderColor: 'var(--rk-border-subtle)',
                   }}
                 >
-                  <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => onViewProfile(friend.uid)}
+                    className="flex-1 flex items-center gap-3 min-w-0 text-left cursor-pointer group"
+                    aria-label={`View ${friend.displayName}'s profile`}
+                  >
                     <RocketAvatar
                       uid={friend.uid}
                       name={friend.displayName}
+                      photoUrl={friend.photoUrl}
                       size={42}
                       online={friend.online}
                     />
                     <div className="min-w-0">
-                      <div className="font-bold text-sm truncate" style={{ color: 'var(--rk-text)' }}>
+                      <div
+                        className="font-bold text-sm truncate group-hover:underline"
+                        style={{ color: 'var(--rk-text)' }}
+                      >
                         {friend.displayName}
                       </div>
                       <div className="text-xs truncate" style={{ color: 'var(--rk-text-secondary)' }}>
                         @{friend.username}
                       </div>
                     </div>
-                  </div>
+                  </button>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
@@ -233,41 +266,82 @@ export function FriendsScreen({
               Discover Orbit
             </h2>
             <div className="space-y-2">
-              {discover.map((person) => (
-                <div
-                  key={person.uid}
-                  className="flex items-center justify-between gap-3 p-3 rounded-2xl border"
-                  style={{
-                    backgroundColor: 'var(--rk-surface)',
-                    borderColor: 'var(--rk-border-subtle)',
-                  }}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <RocketAvatar
-                      uid={person.uid}
-                      name={person.displayName}
-                      size={42}
-                      online={person.online}
-                    />
-                    <div className="min-w-0">
-                      <div className="font-bold text-sm truncate" style={{ color: 'var(--rk-text)' }}>
-                        {person.displayName}
-                      </div>
-                      <div className="text-xs truncate" style={{ color: 'var(--rk-text-secondary)' }}>
-                        @{person.username} · {person.bio}
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => addFriend(person.uid)}
-                    className="px-3 py-1.5 rounded-full text-xs font-bold text-white inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                    style={{ backgroundColor: 'var(--rk-accent)' }}
+              {discover.map((person) => {
+                const isPrivate = person.accountPrivacy === 'private';
+                const isRequested = outgoingRequestIds.includes(person.uid);
+                return (
+                  <div
+                    key={person.uid}
+                    className="flex items-center justify-between gap-3 p-3 rounded-2xl border"
+                    style={{
+                      backgroundColor: 'var(--rk-surface)',
+                      borderColor: 'var(--rk-border-subtle)',
+                    }}
                   >
-                    <UserPlus size={13} /> Add
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      onClick={() => onViewProfile(person.uid)}
+                      className="flex-1 flex items-center gap-3 min-w-0 text-left cursor-pointer group"
+                      aria-label={`View ${person.displayName}'s profile`}
+                    >
+                      <RocketAvatar
+                        uid={person.uid}
+                        name={person.displayName}
+                        photoUrl={person.photoUrl}
+                        size={42}
+                        online={person.online}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className="font-bold text-sm truncate group-hover:underline"
+                            style={{ color: 'var(--rk-text)' }}
+                          >
+                            {person.displayName}
+                          </span>
+                          <span
+                            className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0"
+                            style={{
+                              backgroundColor: 'var(--rk-surface-secondary)',
+                              color: isPrivate ? 'var(--rk-text-muted)' : '#10B981',
+                            }}
+                          >
+                            {isPrivate ? <Lock size={9} /> : <Globe size={9} />}
+                            {isPrivate ? 'Private' : 'Public'}
+                          </span>
+                        </div>
+                        <div className="text-xs truncate" style={{ color: 'var(--rk-text-secondary)' }}>
+                          @{person.username} · {person.bio}
+                        </div>
+                      </div>
+                    </button>
+                    {isRequested ? (
+                      <button
+                        type="button"
+                        onClick={() => cancelFriendRequest(person.uid)}
+                        className="px-3 py-1.5 rounded-full text-xs font-bold border inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--rk-surface-secondary)',
+                          borderColor: 'var(--rk-border)',
+                          color: 'var(--rk-text-secondary)',
+                        }}
+                        title="Tap to cancel friend request"
+                      >
+                        <Clock size={12} /> Requested
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => addFriend(person.uid)}
+                        className="px-3 py-1.5 rounded-full text-xs font-bold text-white inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                        style={{ backgroundColor: 'var(--rk-accent)' }}
+                      >
+                        <UserPlus size={13} /> {isPrivate ? 'Request' : 'Add'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </section>
         ) : null}

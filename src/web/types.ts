@@ -2,16 +2,19 @@ export type TabId = 'home' | 'together' | 'create' | 'chats' | 'profile';
 
 export type WatchSourceType =
   | 'youtube'
+  | 'video_url'
+  | 'local_file'
+  | 'screen_share'
+  | 'drive'
   | 'netflix'
   | 'prime'
-  | 'hotstar'
-  | 'drive'
-  | 'local_file'
-  | 'video_url';
+  | 'hotstar';
 
 export type ControllerMode = 'host_only' | 'everyone';
 export type StoryTier = 'friends' | 'closeFriends';
 export type StoryTheme = 'classic' | 'modern' | 'neon' | 'mono';
+
+export type AccountPrivacy = 'public' | 'private';
 
 export interface UserProfile {
   uid: string;
@@ -21,6 +24,7 @@ export interface UserProfile {
   bio: string;
   photoUrl?: string | null;
   online?: boolean;
+  accountPrivacy?: AccountPrivacy;
 }
 
 export interface PostComment {
@@ -59,11 +63,35 @@ export interface ReplyPreview {
   text: string;
 }
 
+export interface WatchInviteMeta {
+  roomId: string;
+  code: string;
+  title: string;
+  sourceType: WatchSourceType;
+}
+
+export type ChatAttachmentKind = 'image' | 'video' | 'audio' | 'file';
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: ChatAttachmentKind;
+  url: string;
+  downloadUrl: string;
+  isVoiceNote?: boolean;
+  durationSec?: number;
+  waveform?: number[];
+}
+
 export interface ChatMessage {
   id: string;
   senderId: string;
   text: string;
   imageUrl?: string | null;
+  attachment?: ChatAttachment | null;
+  watchInvite?: WatchInviteMeta | null;
   createdAt: number;
   replyTo?: ReplyPreview | null;
   reactions?: Record<string, string>;
@@ -98,6 +126,34 @@ export interface ChatPref {
   deleted?: boolean;
 }
 
+export interface RoomParticipant {
+  socketId: string;
+  uid: string;
+  displayName: string;
+  username: string;
+  isHost: boolean;
+  isSharingScreen: boolean;
+  isMicOn: boolean;
+  joinedAt: number;
+}
+
+export interface WatchPlaybackState {
+  isPlaying: boolean;
+  currentTime: number;
+  playbackRate: number;
+  updatedAt: number;
+  updatedBy: string;
+}
+
+export interface WatchQueueItem {
+  id: string;
+  title: string;
+  sourceType: WatchSourceType;
+  mediaUrl: string;
+  addedByUid: string;
+  addedByName: string;
+}
+
 export interface WatchRoomMessage {
   id: string;
   senderUid: string;
@@ -106,6 +162,52 @@ export interface WatchRoomMessage {
   text?: string;
   reaction?: string;
   createdAt: number;
+}
+
+export interface ServerWatchRoomSummary {
+  id: string;
+  code: string;
+  title: string;
+  hostUid: string;
+  hostName: string;
+  sourceType: WatchSourceType;
+  mediaUrl: string;
+  mediaTitle: string;
+  controllerMode: ControllerMode;
+  isPlaying: boolean;
+  participantCount: number;
+  participants: RoomParticipant[];
+  invitedUids: string[];
+  queueCount: number;
+  createdAt: number;
+}
+
+export interface ServerWatchRoom {
+  id: string;
+  code: string;
+  title: string;
+  hostUid: string;
+  hostName: string;
+  sourceType: WatchSourceType;
+  mediaUrl: string;
+  mediaTitle: string;
+  controllerMode: ControllerMode;
+  playback: WatchPlaybackState;
+  queue: WatchQueueItem[];
+  participants: RoomParticipant[];
+  invitedUids: string[];
+  messages: WatchRoomMessage[];
+  createdAt: number;
+  isPersistentDemo?: boolean;
+}
+
+export interface IncomingWatchInvite {
+  id: string;
+  roomId: string;
+  code: string;
+  title: string;
+  hostName: string;
+  sourceType: WatchSourceType;
 }
 
 export interface WatchRoom {
@@ -136,49 +238,127 @@ export const WATCH_SOURCE_CONFIG: Record<WatchSourceType, WatchSourceConfig> = {
   youtube: {
     name: 'YouTube',
     badgeColor: '#FF0000',
-    description: 'Watch YouTube videos and music streams with synchronized playback.',
+    description: 'Synchronized play, pause, seek & speed for any YouTube video or livestream.',
     placeholder: 'https://youtube.com/watch?v=... or Video ID',
+  },
+  screen_share: {
+    name: 'Share Tab / Screen',
+    badgeColor: '#FF3E83',
+    description: 'Stream Netflix, Prime, Hotstar, or any browser tab live to friends via WebRTC.',
+    placeholder: 'Live browser tab or screen stream',
+  },
+  local_file: {
+    name: 'Local Video',
+    badgeColor: '#7052FF',
+    description: 'Upload a video from your device so every friend streams it in sync.',
+    placeholder: 'Select MP4 / WebM / MOV video (up to 80MB)',
+  },
+  video_url: {
+    name: 'Direct Video',
+    badgeColor: '#38BDF8',
+    description: 'Stream any direct MP4 or WebM link with full synced controls.',
+    placeholder: 'https://example.com/movie.mp4',
   },
   netflix: {
     name: 'Netflix',
     badgeColor: '#E50914',
-    description: 'Sync controls while each friend watches on their Netflix account.',
+    description: 'Watch via live tab share or synchronized companion timer.',
     placeholder: 'https://www.netflix.com/watch/...',
     portalUrl: 'https://www.netflix.com',
   },
   prime: {
     name: 'Prime Video',
     badgeColor: '#00A8E1',
-    description: 'Watch Amazon Prime movies and series synchronized.',
+    description: 'Watch Amazon Prime together with live tab share or sync clock.',
     placeholder: 'https://www.primevideo.com/detail/...',
     portalUrl: 'https://www.primevideo.com',
   },
   hotstar: {
     name: 'JioHotstar',
     badgeColor: '#1F80E0',
-    description: 'Stream live sports and shows together in sync.',
+    description: 'Stream live sports and shows together via tab share or sync.',
     placeholder: 'https://www.hotstar.com/...',
     portalUrl: 'https://www.hotstar.com',
   },
   drive: {
     name: 'Google Drive',
     badgeColor: '#34A853',
-    description: 'Play shared video files directly from Google Drive links.',
-    placeholder: 'https://drive.google.com/file/d/...',
-  },
-  local_file: {
-    name: 'Local Video',
-    badgeColor: '#7052FF',
-    description: 'Pick a video file from your device to play in the watch room.',
-    placeholder: 'Select local MP4 / WebM video',
-  },
-  video_url: {
-    name: 'Direct URL',
-    badgeColor: '#38BDF8',
-    description: 'Stream any direct MP4 or WebM video link with friends.',
-    placeholder: 'https://example.com/video.mp4',
+    description: 'Embed shared Google Drive videos directly in the watch room.',
+    placeholder: 'https://drive.google.com/file/d/.../view',
   },
 };
+
+export const TOGETHER_QUICK_PICKS: Array<{
+  title: string;
+  sourceType: WatchSourceType;
+  mediaUrl: string;
+  subtitle: string;
+}> = [
+  {
+    title: 'Lofi Hip Hop Radio',
+    sourceType: 'youtube',
+    mediaUrl: 'https://www.youtube.com/watch?v=jfKfPfyJRdk',
+    subtitle: 'YouTube Live · Chill Beats',
+  },
+  {
+    title: 'Big Buck Bunny (HD)',
+    sourceType: 'video_url',
+    mediaUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
+    subtitle: 'Direct MP4 · Full Synced Seek',
+  },
+  {
+    title: 'Sintel Open Movie',
+    sourceType: 'video_url',
+    mediaUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4',
+    subtitle: 'Direct MP4 · Fantasy Short',
+  },
+  {
+    title: 'Earth From Space 4K',
+    sourceType: 'youtube',
+    mediaUrl: 'https://www.youtube.com/watch?v=86YLFOog4GM',
+    subtitle: 'YouTube · ISS Live Views',
+  },
+];
+
+export function isValidSafeUrl(input: string): boolean {
+  const trimmed = input.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/api/together/media/')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function extractGoogleDriveEmbedUrl(input: string): string | null {
+  const trimmed = input.trim();
+  if (!isValidSafeUrl(trimmed)) return null;
+  const match = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (match) return `https://drive.google.com/file/d/${match[1]}/preview`;
+  try {
+    const url = new URL(trimmed);
+    const id = url.searchParams.get('id');
+    if (id && /^[a-zA-Z0-9_-]+$/.test(id)) {
+      return `https://drive.google.com/file/d/${id}/preview`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function formatPlaybackTime(seconds: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
 
 export function extractYouTubeId(input: string): string | null {
   const trimmed = input.trim();
@@ -236,6 +416,16 @@ export function formatRelativeTime(timestamp: number): string {
   const diffDays = Math.floor(diffHr / 24);
   if (diffDays < 7) return `${diffDays}d`;
   return new Date(timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(kb < 10 ? 1 : 0)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(mb < 10 ? 1 : 0)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
 }
 
 export function formatChatTime(timestamp: number): string {

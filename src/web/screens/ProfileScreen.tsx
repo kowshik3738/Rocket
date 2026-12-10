@@ -2,8 +2,11 @@ import React, { useMemo, useState } from 'react';
 import {
   Bookmark,
   Camera,
+  Download,
+  Globe,
   Grid3X3,
   List,
+  Lock,
   LogOut,
   MessageSquareText,
   Moon,
@@ -15,6 +18,7 @@ import {
 import { useRocket } from '../store';
 import { PostCard } from '../components/PostCard';
 import { ModalShell, RocketAvatar } from '../components/ui';
+import { InteractiveProfileAvatar } from '../components/ProfileMediaModals';
 
 type ViewMode = 'grid' | 'feed' | 'saved';
 
@@ -34,6 +38,9 @@ export function ProfileScreen({
     savedPostIds,
     theme,
     setTheme,
+    saveMediaToDevice,
+    setSaveMediaToDevice,
+    setAccountPrivacy,
     updateProfile,
     toggleCloseFriend,
     signOut,
@@ -88,9 +95,25 @@ export function ProfileScreen({
     <div className="pb-28">
       {/* Top Bar */}
       <header className="flex items-center justify-between px-4 pt-3 pb-2">
-        <h1 className="text-xl font-extrabold tracking-tight" style={{ color: 'var(--rk-text)' }}>
-          {currentUser.username}
-        </h1>
+        <div className="flex items-center gap-1.5 min-w-0">
+          {currentUser.accountPrivacy === 'private' ? (
+            <Lock size={15} style={{ color: 'var(--rk-text-secondary)' }} className="shrink-0" />
+          ) : (
+            <Globe size={15} style={{ color: 'var(--rk-accent)' }} className="shrink-0" />
+          )}
+          <h1 className="text-xl font-extrabold tracking-tight truncate" style={{ color: 'var(--rk-text)' }}>
+            {currentUser.username}
+          </h1>
+          <span
+            className="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0"
+            style={{
+              backgroundColor: 'var(--rk-surface-secondary)',
+              color: 'var(--rk-text-secondary)',
+            }}
+          >
+            {currentUser.accountPrivacy === 'private' ? 'Private' : 'Public'}
+          </span>
+        </div>
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
@@ -108,12 +131,10 @@ export function ProfileScreen({
       {/* Profile Hero */}
       <section className="px-4 py-4 space-y-4">
         <div className="flex items-center gap-6">
-          <RocketAvatar
-            uid={currentUser.uid}
-            name={currentUser.displayName}
-            photoUrl={currentUser.photoUrl}
+          <InteractiveProfileAvatar
+            user={currentUser}
             size={80}
-            orbitRing
+            emptyStoryHint="You haven't posted a story yet · Hold DP to view photo"
           />
 
           <div className="flex-1 flex items-center justify-around">
@@ -419,6 +440,131 @@ export function ProfileScreen({
                 <Sun size={14} /> Orbit Light
               </button>
             </div>
+          </div>
+
+          {/* Account Privacy — Public vs Private */}
+          <div className="space-y-2">
+            <div
+              className="text-xs font-bold uppercase tracking-wider flex items-center gap-1.5"
+              style={{ color: 'var(--rk-text-muted)' }}
+            >
+              {currentUser.accountPrivacy === 'private' ? (
+                <Lock size={12} style={{ color: 'var(--rk-accent)' }} />
+              ) : (
+                <Globe size={12} style={{ color: 'var(--rk-accent)' }} />
+              )}
+              Account Privacy
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={currentUser.accountPrivacy === 'private'}
+              onClick={() =>
+                setAccountPrivacy(currentUser.accountPrivacy === 'private' ? 'public' : 'private')
+              }
+              className="w-full flex items-center justify-between gap-3 p-3.5 rounded-2xl border text-left cursor-pointer transition-colors"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor:
+                  currentUser.accountPrivacy === 'private'
+                    ? 'var(--rk-accent)'
+                    : 'var(--rk-border-subtle)',
+              }}
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-sm font-bold flex items-center gap-2" style={{ color: 'var(--rk-text)' }}>
+                  Private account
+                  <span
+                    className="text-[10px] font-bold px-2 py-0.5 rounded-full"
+                    style={{
+                      backgroundColor:
+                        currentUser.accountPrivacy === 'private'
+                          ? 'rgba(112, 82, 255, 0.2)'
+                          : 'rgba(16, 185, 129, 0.18)',
+                      color:
+                        currentUser.accountPrivacy === 'private'
+                          ? 'var(--rk-accent)'
+                          : '#10B981',
+                    }}
+                  >
+                    {currentUser.accountPrivacy === 'private' ? 'Private' : 'Public'}
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+                  {currentUser.accountPrivacy === 'private'
+                    ? 'Private: People must send a friend request and wait for you to accept before connecting.'
+                    : 'Public: Anyone can become your friend directly without waiting for request approval.'}
+                </p>
+              </div>
+              <div
+                className="w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+                style={{
+                  backgroundColor:
+                    currentUser.accountPrivacy === 'private'
+                      ? 'var(--rk-accent)'
+                      : 'rgba(148, 163, 184, 0.3)',
+                }}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full bg-white shadow-sm transition-transform ${
+                    currentUser.accountPrivacy === 'private' ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </div>
+            </button>
+          </div>
+
+          {/* Media & Storage — Save Media to Device */}
+          <div className="space-y-2">
+            <div
+              className="text-xs font-bold uppercase tracking-wider flex items-center gap-1.5"
+              style={{ color: 'var(--rk-text-muted)' }}
+            >
+              <Download size={12} style={{ color: 'var(--rk-accent)' }} /> Media &amp; Storage
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={saveMediaToDevice}
+              onClick={() => setSaveMediaToDevice(!saveMediaToDevice)}
+              className="w-full flex items-center justify-between gap-3 p-3.5 rounded-2xl border text-left cursor-pointer transition-colors"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: saveMediaToDevice ? 'var(--rk-accent)' : 'var(--rk-border-subtle)',
+              }}
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-sm font-bold flex items-center gap-2" style={{ color: 'var(--rk-text)' }}>
+                  Save media to device
+                  <span
+                    className="text-[10px] font-bold px-2 py-0.5 rounded-full"
+                    style={{
+                      backgroundColor: saveMediaToDevice
+                        ? 'rgba(112, 82, 255, 0.2)'
+                        : 'rgba(148, 163, 184, 0.16)',
+                      color: saveMediaToDevice ? 'var(--rk-accent)' : 'var(--rk-text-muted)',
+                    }}
+                  >
+                    {saveMediaToDevice ? 'ON' : 'OFF'}
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+                  Auto-save chat photos, videos, and files to your device (excludes voice notes). When off, files only save when you tap Save file in chat.
+                </p>
+              </div>
+              <div
+                className="w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+                style={{
+                  backgroundColor: saveMediaToDevice ? 'var(--rk-accent)' : 'rgba(148, 163, 184, 0.3)',
+                }}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full bg-white shadow-sm transition-transform ${
+                    saveMediaToDevice ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </div>
+            </button>
           </div>
 
           {/* Story Privacy / Close Friends */}

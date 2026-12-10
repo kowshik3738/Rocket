@@ -1,9 +1,12 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import {
+  AccountPrivacy,
+  ChatAttachment,
   ChatMessage,
   ChatPref,
   ControllerMode,
   Conversation,
+  formatPlaybackTime,
   GroupChat,
   Post,
   ReplyPreview,
@@ -11,6 +14,7 @@ import {
   StoryTheme,
   StoryTier,
   UserProfile,
+  WatchInviteMeta,
   WatchRoom,
   WatchSourceType,
 } from './types';
@@ -20,10 +24,12 @@ const STORAGE_KEY = 'rocket_orbit_web_state_v1';
 interface RocketState {
   signedIn: boolean;
   theme: 'dark' | 'light';
+  saveMediaToDevice: boolean;
   currentUser: UserProfile;
   users: Record<string, UserProfile>;
   friendIds: string[];
   incomingRequestIds: string[];
+  outgoingRequestIds: string[];
   closeFriendIds: string[];
   savedPostIds: string[];
   posts: Post[];
@@ -46,6 +52,7 @@ function createInitialState(): RocketState {
     email: 'kowshik@rocket.app',
     bio: 'Building Rocket Orbit · Private circles, real-time chats & movie nights.',
     online: true,
+    accountPrivacy: 'private',
   };
 
   const users: Record<string, UserProfile> = {
@@ -57,6 +64,7 @@ function createInitialState(): RocketState {
       email: 'ananya@rocket.app',
       bio: 'Coffee, film photography & late night playlists.',
       online: true,
+      accountPrivacy: 'private',
     },
     'user-dev': {
       uid: 'user-dev',
@@ -65,6 +73,7 @@ function createInitialState(): RocketState {
       email: 'dev@rocket.app',
       bio: 'Weekend hiker & sci-fi enthusiast.',
       online: true,
+      accountPrivacy: 'public',
     },
     'user-maya': {
       uid: 'user-maya',
@@ -73,6 +82,7 @@ function createInitialState(): RocketState {
       email: 'maya@rocket.app',
       bio: 'Design systems, bouldering, and ramen spots.',
       online: false,
+      accountPrivacy: 'public',
     },
     'user-rohan': {
       uid: 'user-rohan',
@@ -81,6 +91,7 @@ function createInitialState(): RocketState {
       email: 'rohan@rocket.app',
       bio: 'Music producer & formula 1 watcher.',
       online: true,
+      accountPrivacy: 'public',
     },
     'user-zara': {
       uid: 'user-zara',
@@ -89,16 +100,28 @@ function createInitialState(): RocketState {
       email: 'zara@rocket.app',
       bio: 'Book club organizer & rooftop stargazer.',
       online: false,
+      accountPrivacy: 'private',
+    },
+    'user-kabir': {
+      uid: 'user-kabir',
+      displayName: 'Kabir Nair',
+      username: 'kabir.n',
+      email: 'kabir@rocket.app',
+      bio: 'Street photography, espresso shots & indie cinema.',
+      online: true,
+      accountPrivacy: 'public',
     },
   };
 
   return {
     signedIn: true,
     theme: 'dark',
+    saveMediaToDevice: false,
     currentUser: me,
     users,
     friendIds: ['user-ananya', 'user-dev', 'user-maya'],
     incomingRequestIds: ['user-rohan'],
+    outgoingRequestIds: [],
     closeFriendIds: ['user-ananya', 'user-dev'],
     savedPostIds: ['post-2'],
     posts: [
@@ -180,6 +203,17 @@ function createInitialState(): RocketState {
         theme: 'modern',
         createdAt: hrs(4),
         viewedByMe: true,
+      },
+      {
+        id: 'story-4',
+        authorUid: 'user-rohan',
+        type: 'text',
+        tier: 'friends',
+        text: 'Mixing a new synthwave beat before F1 qualifying tonight 🎧🏎️',
+        mediaUrl: null,
+        theme: 'neon',
+        createdAt: mins(55),
+        viewedByMe: false,
       },
     ],
     conversations: [
@@ -319,11 +353,36 @@ function loadState(): RocketState {
     if (!raw) return createInitialState();
     const parsed = JSON.parse(raw) as Partial<RocketState>;
     const fallback = createInitialState();
+    const existingStories = Array.isArray(parsed.stories) ? parsed.stories : fallback.stories;
+    const rohanSeed = fallback.stories.find((s) => s.id === 'story-4');
+    const mergedStories =
+      rohanSeed && !existingStories.some((s) => s.authorUid === 'user-rohan')
+        ? [...existingStories, rohanSeed]
+        : existingStories;
+    const mergedUsers: Record<string, UserProfile> = { ...fallback.users };
+    if (parsed.users) {
+      for (const [uid, u] of Object.entries(parsed.users)) {
+        mergedUsers[uid] = {
+          ...(fallback.users[uid] || {}),
+          ...u,
+          accountPrivacy: u.accountPrivacy || fallback.users[uid]?.accountPrivacy || 'public',
+        };
+      }
+    }
+    const mergedCurrentUser: UserProfile = {
+      ...fallback.currentUser,
+      ...(parsed.currentUser || {}),
+      accountPrivacy: parsed.currentUser?.accountPrivacy || fallback.currentUser.accountPrivacy || 'private',
+    };
+    mergedUsers[mergedCurrentUser.uid] = mergedCurrentUser;
+
     return {
       ...fallback,
       ...parsed,
-      currentUser: parsed.currentUser || fallback.currentUser,
-      users: { ...fallback.users, ...(parsed.users || {}) },
+      currentUser: mergedCurrentUser,
+      users: mergedUsers,
+      outgoingRequestIds: Array.isArray(parsed.outgoingRequestIds) ? parsed.outgoingRequestIds : [],
+      stories: mergedStories,
     };
   } catch {
     return createInitialState();
@@ -334,6 +393,9 @@ interface RocketContextValue extends RocketState {
   toastMessage: string | null;
   showToast: (msg: string) => void;
   setTheme: (theme: 'dark' | 'light') => void;
+  setSaveMediaToDevice: (enabled: boolean) => void;
+  saveMediaFileToDevice: (url: string, filename: string) => void;
+  setAccountPrivacy: (privacy: AccountPrivacy) => void;
   signIn: (emailOrUsername: string, displayName?: string) => void;
   signOut: () => void;
   updateProfile: (displayName: string, username: string, bio: string) => void;
@@ -344,16 +406,35 @@ interface RocketContextValue extends RocketState {
   toggleSavePost: (postId: string) => void;
   createStory: (text: string, theme: StoryTheme, tier: StoryTier, mediaUrl?: string | null) => void;
   markStoryViewed: (storyId: string) => void;
-  sendDirectMessage: (conversationId: string, text: string, options?: { imageUrl?: string | null; replyTo?: ReplyPreview | null }) => void;
+  sendDirectMessage: (
+    conversationId: string,
+    text: string,
+    options?: {
+      imageUrl?: string | null;
+      attachment?: ChatAttachment | null;
+      replyTo?: ReplyPreview | null;
+      watchInvite?: WatchInviteMeta | null;
+    },
+  ) => void;
   reactToMessage: (chatId: string, isGroup: boolean, messageId: string, emoji: string) => void;
   deleteMessage: (chatId: string, isGroup: boolean, messageId: string) => void;
   openOrCreateConversation: (otherUid: string) => string;
   createGroup: (name: string, description: string, memberIds: string[]) => string;
-  sendGroupMessage: (groupId: string, text: string, options?: { imageUrl?: string | null; replyTo?: ReplyPreview | null }) => void;
+  sendGroupMessage: (
+    groupId: string,
+    text: string,
+    options?: {
+      imageUrl?: string | null;
+      attachment?: ChatAttachment | null;
+      replyTo?: ReplyPreview | null;
+      watchInvite?: WatchInviteMeta | null;
+    },
+  ) => void;
   updateChatPref: (chatId: string, patch: Partial<ChatPref>) => void;
   acceptFriendRequest: (uid: string) => void;
   declineFriendRequest: (uid: string) => void;
   addFriend: (uid: string) => void;
+  cancelFriendRequest: (uid: string) => void;
   removeFriend: (uid: string) => void;
   toggleCloseFriend: (uid: string) => void;
   createWatchRoom: (input: {
@@ -403,12 +484,83 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     }, 3000);
   };
 
+  const triggerDeviceDownload = (url: string, filename: string) => {
+    if (typeof document === 'undefined' || !url) return;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename || 'rocket-file';
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const maybeAutoSaveChatMedia = (
+    att: ChatAttachment | null,
+    imageUrl?: string | null,
+  ) => {
+    if (!state.saveMediaToDevice) return;
+    // Exclude voice notes from automatic saving
+    if (att) {
+      if (att.isVoiceNote) return;
+      triggerDeviceDownload(att.downloadUrl || att.url, att.name);
+      showToast(`Saved "${att.name}" to device`);
+      return;
+    }
+    if (imageUrl) {
+      triggerDeviceDownload(imageUrl, `rocket-photo-${Date.now()}.png`);
+      showToast('Saved photo to device');
+    }
+  };
+
   const value = useMemo<RocketContextValue>(
     () => ({
       ...state,
       toastMessage,
       showToast,
       setTheme: (theme) => setState((s) => ({ ...s, theme })),
+      setSaveMediaToDevice: (enabled) => {
+        setState((s) => ({ ...s, saveMediaToDevice: enabled }));
+        showToast(
+          enabled
+            ? 'Auto-save media enabled (excludes voice notes)'
+            : 'Auto-save media off — tap Save file in chat to download',
+        );
+      },
+      saveMediaFileToDevice: (url, filename) => {
+        triggerDeviceDownload(url, filename);
+        showToast(`Saving "${filename}" to device`);
+      },
+      setAccountPrivacy: (privacy) => {
+        let autoApprovedCount = 0;
+        setState((s) => {
+          const updatedMe: UserProfile = {
+            ...s.currentUser,
+            accountPrivacy: privacy,
+          };
+          const pending = privacy === 'public' ? s.incomingRequestIds : [];
+          autoApprovedCount = pending.length;
+          return {
+            ...s,
+            currentUser: updatedMe,
+            users: { ...s.users, [updatedMe.uid]: updatedMe },
+            incomingRequestIds: privacy === 'public' ? [] : s.incomingRequestIds,
+            friendIds:
+              privacy === 'public'
+                ? Array.from(new Set([...s.friendIds, ...pending]))
+                : s.friendIds,
+          };
+        });
+        if (privacy === 'public') {
+          showToast(
+            autoApprovedCount > 0
+              ? `Account is now Public · ${autoApprovedCount} pending ${autoApprovedCount === 1 ? 'request' : 'requests'} added`
+              : 'Account is now Public — anyone can add you directly',
+          );
+        } else {
+          showToast('Account is now Private — new friends need your approval');
+        }
+      },
       signIn: (emailOrUsername, displayName) => {
         const clean = emailOrUsername.trim();
         const username = clean.includes('@') ? clean.split('@')[0] : clean || 'orbit_user';
@@ -540,15 +692,29 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       },
       sendDirectMessage: (conversationId, text, options) => {
         const clean = text.trim();
-        if (!clean && !options?.imageUrl) return;
+        if (!clean && !options?.imageUrl && !options?.attachment && !options?.watchInvite) return;
+        const att = options?.attachment ?? null;
         const msg: ChatMessage = {
-          id: `msg-${Date.now()}`,
+          id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           senderId: state.currentUser.uid,
           text: clean,
           imageUrl: options?.imageUrl ?? null,
+          attachment: att,
+          watchInvite: options?.watchInvite ?? null,
           replyTo: options?.replyTo ?? null,
           createdAt: Date.now(),
         };
+        const previewFallback = att
+          ? att.isVoiceNote
+            ? `🎤 Voice message (${formatPlaybackTime(att.durationSec || 0)})`
+            : att.kind === 'image'
+              ? `📷 ${att.name}`
+              : att.kind === 'video'
+                ? `🎥 ${att.name}`
+                : att.kind === 'audio'
+                  ? `🎵 ${att.name}`
+                  : `📎 ${att.name}`
+          : '📷 Photo';
         setState((s) => ({
           ...s,
           conversations: s.conversations.map((c) =>
@@ -556,13 +722,14 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               ? {
                   ...c,
                   messages: [...c.messages, msg],
-                  lastMessage: clean || '📷 Photo',
+                  lastMessage: clean || previewFallback,
                   lastMessageAt: msg.createdAt,
                   unreadCount: 0,
                 }
               : c,
           ),
         }));
+        maybeAutoSaveChatMedia(att, options?.imageUrl);
       },
       reactToMessage: (chatId, isGroup, messageId, emoji) => {
         const updater = (messages: ChatMessage[]) =>
@@ -593,7 +760,11 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       },
       deleteMessage: (chatId, isGroup, messageId) => {
         const updater = (messages: ChatMessage[]) =>
-          messages.map((m) => (m.id === messageId ? { ...m, deleted: true, text: 'This message was deleted', imageUrl: null } : m));
+          messages.map((m) =>
+            m.id === messageId
+              ? { ...m, deleted: true, text: 'This message was deleted', imageUrl: null, attachment: null }
+              : m,
+          );
 
         setState((s) =>
           isGroup
@@ -662,15 +833,29 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       },
       sendGroupMessage: (groupId, text, options) => {
         const clean = text.trim();
-        if (!clean && !options?.imageUrl) return;
+        if (!clean && !options?.imageUrl && !options?.attachment && !options?.watchInvite) return;
+        const att = options?.attachment ?? null;
         const msg: ChatMessage = {
-          id: `gm-${Date.now()}`,
+          id: `gm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           senderId: state.currentUser.uid,
           text: clean,
           imageUrl: options?.imageUrl ?? null,
+          attachment: att,
+          watchInvite: options?.watchInvite ?? null,
           replyTo: options?.replyTo ?? null,
           createdAt: Date.now(),
         };
+        const previewFallback = att
+          ? att.isVoiceNote
+            ? `🎤 Voice message (${formatPlaybackTime(att.durationSec || 0)})`
+            : att.kind === 'image'
+              ? `📷 ${att.name}`
+              : att.kind === 'video'
+                ? `🎥 ${att.name}`
+                : att.kind === 'audio'
+                  ? `🎵 ${att.name}`
+                  : `📎 ${att.name}`
+          : '📷 Photo';
         setState((s) => ({
           ...s,
           groups: s.groups.map((g) =>
@@ -678,12 +863,13 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               ? {
                   ...g,
                   messages: [...g.messages, msg],
-                  lastMessage: `${s.currentUser.displayName.split(' ')[0]}: ${clean || '📷 Photo'}`,
+                  lastMessage: `${s.currentUser.displayName.split(' ')[0]}: ${clean || previewFallback}`,
                   lastMessageAt: msg.createdAt,
                 }
               : g,
           ),
         }));
+        maybeAutoSaveChatMedia(att, options?.imageUrl);
       },
       updateChatPref: (chatId, patch) => {
         setState((s) => ({
@@ -698,6 +884,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         setState((s) => ({
           ...s,
           incomingRequestIds: s.incomingRequestIds.filter((id) => id !== uid),
+          outgoingRequestIds: s.outgoingRequestIds.filter((id) => id !== uid),
           friendIds: Array.from(new Set([...s.friendIds, uid])),
         }));
         showToast('Friend request accepted');
@@ -709,18 +896,44 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         }));
       },
       addFriend: (uid) => {
+        const target = state.users[uid];
+        const isTargetPrivate = target?.accountPrivacy === 'private';
+        const alreadyRequestedMe = state.incomingRequestIds.includes(uid);
+
+        if (isTargetPrivate && !alreadyRequestedMe) {
+          setState((s) => ({
+            ...s,
+            outgoingRequestIds: Array.from(new Set([...s.outgoingRequestIds, uid])),
+          }));
+          showToast(`Friend request sent to ${target?.displayName || 'user'}`);
+          return;
+        }
+
         setState((s) => ({
           ...s,
           friendIds: Array.from(new Set([...s.friendIds, uid])),
           incomingRequestIds: s.incomingRequestIds.filter((id) => id !== uid),
+          outgoingRequestIds: s.outgoingRequestIds.filter((id) => id !== uid),
         }));
-        showToast('Added to your orbit');
+        showToast(
+          target
+            ? `You and ${target.displayName} are now friends!`
+            : 'Added to your orbit',
+        );
+      },
+      cancelFriendRequest: (uid) => {
+        setState((s) => ({
+          ...s,
+          outgoingRequestIds: s.outgoingRequestIds.filter((id) => id !== uid),
+        }));
+        showToast('Friend request cancelled');
       },
       removeFriend: (uid) => {
         setState((s) => ({
           ...s,
           friendIds: s.friendIds.filter((id) => id !== uid),
           closeFriendIds: s.closeFriendIds.filter((id) => id !== uid),
+          outgoingRequestIds: s.outgoingRequestIds.filter((id) => id !== uid),
         }));
         showToast('Removed from friends');
       },

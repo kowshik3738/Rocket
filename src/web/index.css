@@ -65,3 +65,23 @@ body {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+@keyframes rocketFloatUp {
+  0% {
+    transform: translateY(0) scale(0.75);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+    transform: translateY(-18px) scale(1.15);
+  }
+  100% {
+    transform: translateY(-165px) scale(0.95);
+    opacity: 0;
+  }
+}
+
+.animate-rocket-float {
+  animation: rocketFloatUp 2.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+

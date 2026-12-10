@@ -1,14 +1,25 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
   BellOff,
   Check,
+  Download,
   Edit3,
-  ImagePlus,
+  File as FileIcon,
+  FileArchive,
+  FileCode,
+  FileSpreadsheet,
+  FileText,
+  Mic,
   MoreVertical,
+  Music,
+  Paperclip,
+  Pause,
   Phone,
   Pin,
+  Play,
+  PlayCircle,
   Reply,
   Search,
   Send,
@@ -18,8 +29,19 @@ import {
   X,
 } from 'lucide-react';
 import { useRocket } from '../store';
-import { ChatMessage, Conversation, formatChatTime, GroupChat, ReplyPreview } from '../types';
+import {
+  ChatAttachment,
+  ChatMessage,
+  Conversation,
+  formatChatTime,
+  formatFileSize,
+  formatPlaybackTime,
+  GroupChat,
+  ReplyPreview,
+  WATCH_SOURCE_CONFIG,
+} from '../types';
 import { ModalShell, RocketAvatar, RocketBrand } from '../components/ui';
+import { VoiceMessagePlayer } from '../components/VoiceMessagePlayer';
 
 type FilterType = 'all' | 'direct' | 'groups';
 
@@ -28,17 +50,77 @@ type UnifiedChatItem =
   | { kind: 'conversation'; conversation: Conversation; sortTime: number };
 
 const QUICK_REACTIONS = ['❤️', '😂', '🔥', '🚀', '👍'];
+const MAX_CHAT_FILE_BYTES = 50 * 1024 * 1024;
+
+function getFileExtension(name: string): string {
+  const parts = name.split('.');
+  return parts.length > 1 ? parts[parts.length - 1].toUpperCase().slice(0, 6) : 'FILE';
+}
+
+function getFileBadgeVisual(name: string, mimeType: string) {
+  const ext = getFileExtension(name).toLowerCase();
+  if (ext === 'pdf') return { icon: FileText, color: '#EF4444' };
+  if (['doc', 'docx', 'rtf', 'txt', 'md'].includes(ext)) return { icon: FileText, color: '#3B82F6' };
+  if (['xls', 'xlsx', 'csv', 'ods'].includes(ext)) return { icon: FileSpreadsheet, color: '#10B981' };
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return { icon: FileArchive, color: '#F59E0B' };
+  if (['js', 'ts', 'tsx', 'jsx', 'py', 'json', 'html', 'css', 'java', 'cpp', 'c', 'sh', 'yaml', 'yml'].includes(ext)) {
+    return { icon: FileCode, color: '#A855F7' };
+  }
+  if (mimeType.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a'].includes(ext)) {
+    return { icon: Music, color: '#EC4899' };
+  }
+  return { icon: FileIcon, color: '#38BDF8' };
+}
+
+function uploadChatFile(file: File, onProgress?: (pct: number) => void): Promise<ChatAttachment> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/chats/upload');
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'attachment'));
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(Math.round((e.loaded / e.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const parsed = JSON.parse(xhr.responseText) as ChatAttachment;
+          if (parsed && parsed.url) {
+            resolve(parsed);
+            return;
+          }
+        } catch {
+          // fall through
+        }
+      }
+      let errMsg = 'Could not upload file.';
+      try {
+        const parsed = JSON.parse(xhr.responseText) as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {
+        // ignore
+      }
+      reject(new Error(errMsg));
+    };
+    xhr.onerror = () => reject(new Error('Network error while uploading file.'));
+    xhr.send(file);
+  });
+}
 
 export function ChatsScreen({
   initialActiveChat,
   onClearInitialChat,
   onOpenFriends,
   onOpenProfile,
+  onJoinWatchParty,
 }: {
   initialActiveChat: { id: string; isGroup: boolean } | null;
   onClearInitialChat: () => void;
   onOpenFriends: () => void;
   onOpenProfile: () => void;
+  onJoinWatchParty?: (roomId: string, code: string) => void;
 }) {
   const {
     currentUser,
@@ -53,6 +135,7 @@ export function ChatsScreen({
     deleteMessage,
     createGroup,
     updateChatPref,
+    saveMediaFileToDevice,
     showToast,
   } = useRocket();
 
@@ -74,7 +157,69 @@ export function ChatsScreen({
   const [draft, setDraft] = useState('');
   const [replyTo, setReplyTo] = useState<ReplyPreview | null>(null);
   const [reactionTargetId, setReactionTargetId] = useState<string | null>(null);
-  const imageInputRef = useRef<HTMLInputElement>(null);
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Voice note recorder state
+  const [isRecording, setIsRecording] = useState(false);
+  const [isRecordingPaused, setIsRecordingPaused] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [liveBars, setLiveBars] = useState<number[]>(() => Array(20).fill(0.18));
+  const [sendingVoice, setSendingVoice] = useState(false);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const recorderChunksRef = useRef<Blob[]>([]);
+  const waveformSamplesRef = useRef<number[]>([]);
+  const recordingTimerRef = useRef<number | null>(null);
+  const levelIntervalRef = useRef<number | null>(null);
+  const recordingSecRef = useRef(0);
+  const isRecordingPausedRef = useRef(false);
+  const recorderActionRef = useRef<'send' | 'cancel'>('cancel');
+
+  const cleanupVoiceRecorder = () => {
+    if (recordingTimerRef.current !== null) {
+      window.clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (levelIntervalRef.current !== null) {
+      window.clearInterval(levelIntervalRef.current);
+      levelIntervalRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => undefined);
+      audioCtxRef.current = null;
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    setIsRecording(false);
+    setIsRecordingPaused(false);
+    isRecordingPausedRef.current = false;
+    setRecordingSec(0);
+    recordingSecRef.current = 0;
+  };
+
+  useEffect(() => {
+    return () => {
+      recorderActionRef.current = 'cancel';
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      cleanupVoiceRecorder();
+    };
+  }, []);
 
   React.useEffect(() => {
     if (initialActiveChat) {
@@ -180,37 +325,302 @@ export function ChatsScreen({
         ? 'Online now'
         : `@${otherUser?.username || 'member'}`;
 
-    const handleSend = (e: React.FormEvent) => {
-      e.preventDefault();
-      if (!draft.trim()) return;
-      if (activeChat.isGroup) {
-        sendGroupMessage(activeChat.id, draft, { replyTo });
-      } else {
-        sendDirectMessage(activeChat.id, draft, { replyTo });
+    const stageFiles = (incoming: FileList | File[]) => {
+      const arr = Array.from(incoming);
+      if (arr.length === 0) return;
+      const accepted: File[] = [];
+      for (const f of arr) {
+        if (f.size === 0) {
+          showToast(`Skipped empty file: ${f.name}`);
+          continue;
+        }
+        if (f.size > MAX_CHAT_FILE_BYTES) {
+          showToast(`${f.name} exceeds the 50 MB limit.`);
+          continue;
+        }
+        accepted.push(f);
       }
-      setDraft('');
-      setReplyTo(null);
+      if (accepted.length > 0) {
+        setPendingFiles((prev) => [...prev, ...accepted].slice(0, 10));
+      }
     };
 
-    const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          if (activeChat.isGroup) {
-            sendGroupMessage(activeChat.id, '', { imageUrl: reader.result, replyTo });
-          } else {
-            sendDirectMessage(activeChat.id, '', { imageUrl: reader.result, replyTo });
-          }
-          setReplyTo(null);
+    const handleSend = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (uploadingFiles) return;
+      const hasText = Boolean(draft.trim());
+      const hasFiles = pendingFiles.length > 0;
+      if (!hasText && !hasFiles) return;
+
+      const sendFn = activeChat.isGroup ? sendGroupMessage : sendDirectMessage;
+
+      if (!hasFiles) {
+        sendFn(activeChat.id, draft, { replyTo });
+        setDraft('');
+        setReplyTo(null);
+        return;
+      }
+
+      setUploadingFiles(true);
+      setUploadProgress(0);
+      const filesToSend = [...pendingFiles];
+      const caption = draft.trim();
+      const currentReply = replyTo;
+
+      try {
+        for (let i = 0; i < filesToSend.length; i += 1) {
+          const file = filesToSend[i];
+          const attachment = await uploadChatFile(file, (pct) => {
+            const overall = Math.round(((i + pct / 100) / filesToSend.length) * 100);
+            setUploadProgress(overall);
+          });
+          sendFn(activeChat.id, i === 0 ? caption : '', {
+            attachment,
+            replyTo: i === 0 ? currentReply : null,
+          });
         }
-      };
-      reader.readAsDataURL(file);
+        setDraft('');
+        setPendingFiles([]);
+        setReplyTo(null);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to send file.');
+      } finally {
+        setUploadingFiles(false);
+        setUploadProgress(0);
+      }
+    };
+
+    const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+      if (e.target.files && e.target.files.length > 0) {
+        stageFiles(e.target.files);
+      }
+      e.target.value = '';
+    };
+
+    const pickSupportedAudioMime = (): string => {
+      if (typeof MediaRecorder === 'undefined') return '';
+      const candidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      for (const mime of candidates) {
+        if (MediaRecorder.isTypeSupported(mime)) return mime;
+      }
+      return '';
+    };
+
+    const compressWaveform = (samples: number[], targetCount = 28): number[] => {
+      if (samples.length === 0) {
+        return Array.from({ length: targetCount }, (_, i) => 0.25 + ((i * 7) % 5) * 0.12);
+      }
+      const out: number[] = [];
+      for (let i = 0; i < targetCount; i += 1) {
+        const start = Math.floor((i * samples.length) / targetCount);
+        const end = Math.max(start + 1, Math.floor(((i + 1) * samples.length) / targetCount));
+        let sum = 0;
+        for (let j = start; j < end && j < samples.length; j += 1) {
+          sum += samples[j];
+        }
+        const avg = sum / Math.max(1, end - start);
+        out.push(Number(Math.max(0.18, Math.min(1, avg)).toFixed(2)));
+      }
+      return out;
+    };
+
+    const startVoiceRecording = async () => {
+      if (isRecording || sendingVoice || uploadingFiles) return;
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        showToast('Voice recording is not supported in this browser.');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        micStreamRef.current = stream;
+        const mimeType = pickSupportedAudioMime();
+        const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        mediaRecorderRef.current = recorder;
+        recorderChunksRef.current = [];
+        waveformSamplesRef.current = [];
+        recorderActionRef.current = 'cancel';
+        recordingSecRef.current = 0;
+        isRecordingPausedRef.current = false;
+
+        setRecordingSec(0);
+        setIsRecordingPaused(false);
+        setLiveBars(Array(20).fill(0.18));
+        setIsRecording(true);
+
+        const chatSnapshot = { id: activeChat.id, isGroup: activeChat.isGroup };
+        const replySnapshot = replyTo;
+
+        // Real-time amplitude analyser for live waveform
+        try {
+          const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+          if (AudioCtx) {
+            const ctx = new AudioCtx();
+            audioCtxRef.current = ctx;
+            const source = ctx.createMediaStreamSource(stream);
+            const analyser = ctx.createAnalyser();
+            analyser.fftSize = 128;
+            source.connect(analyser);
+            const dataArr = new Uint8Array(analyser.frequencyBinCount);
+
+            levelIntervalRef.current = window.setInterval(() => {
+              if (isRecordingPausedRef.current) return;
+              analyser.getByteTimeDomainData(dataArr);
+              let sumSq = 0;
+              for (let i = 0; i < dataArr.length; i += 1) {
+                const v = (dataArr[i] - 128) / 128;
+                sumSq += v * v;
+              }
+              const rms = Math.sqrt(sumSq / dataArr.length);
+              const normalized = Math.max(0.16, Math.min(1, rms * 4.5));
+              waveformSamplesRef.current.push(normalized);
+              setLiveBars((prev) => [...prev.slice(1), normalized]);
+            }, 100);
+          }
+        } catch {
+          // fallback gentle pulse if Web Audio API is unavailable
+        }
+
+        recordingTimerRef.current = window.setInterval(() => {
+          if (isRecordingPausedRef.current) return;
+          recordingSecRef.current += 1;
+          setRecordingSec(recordingSecRef.current);
+        }, 1000);
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            recorderChunksRef.current.push(ev.data);
+          }
+        };
+
+        recorder.onstop = async () => {
+          const action = recorderActionRef.current;
+          const durationSec = Math.max(1, recordingSecRef.current);
+          const samples = [...waveformSamplesRef.current];
+          const chunks = [...recorderChunksRef.current];
+          const finalMime = (recorder.mimeType || mimeType || 'audio/webm').split(';')[0].trim();
+          cleanupVoiceRecorder();
+
+          if (action !== 'send' || chunks.length === 0) {
+            return;
+          }
+
+          const blob = new Blob(chunks, { type: finalMime || 'audio/webm' });
+          if (blob.size === 0) return;
+          const ext = finalMime.includes('mp4') ? 'm4a' : finalMime.includes('ogg') ? 'ogg' : 'webm';
+          const file = new File([blob], `voice-note-${Date.now()}.${ext}`, {
+            type: finalMime || 'audio/webm',
+          });
+
+          setSendingVoice(true);
+          try {
+            const uploaded = await uploadChatFile(file);
+            const voiceAttachment: ChatAttachment = {
+              ...uploaded,
+              kind: 'audio',
+              isVoiceNote: true,
+              durationSec,
+              waveform: compressWaveform(samples, 28),
+            };
+            const sendFn = chatSnapshot.isGroup ? sendGroupMessage : sendDirectMessage;
+            sendFn(chatSnapshot.id, '', {
+              attachment: voiceAttachment,
+              replyTo: replySnapshot,
+            });
+            setReplyTo(null);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Could not send voice recording.');
+          } finally {
+            setSendingVoice(false);
+          }
+        };
+
+        recorder.start(250);
+      } catch {
+        cleanupVoiceRecorder();
+        showToast('Microphone permission denied. Allow microphone access to record voice notes.');
+      }
+    };
+
+    const togglePauseVoiceRecording = () => {
+      const rec = mediaRecorderRef.current;
+      if (!rec) return;
+      if (rec.state === 'recording') {
+        try {
+          rec.pause();
+          isRecordingPausedRef.current = true;
+          setIsRecordingPaused(true);
+        } catch {
+          // ignore if browser does not support pause
+        }
+      } else if (rec.state === 'paused') {
+        try {
+          rec.resume();
+          isRecordingPausedRef.current = false;
+          setIsRecordingPaused(false);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const cancelVoiceRecording = () => {
+      recorderActionRef.current = 'cancel';
+      const rec = mediaRecorderRef.current;
+      if (rec && rec.state !== 'inactive') {
+        try {
+          rec.stop();
+        } catch {
+          cleanupVoiceRecorder();
+        }
+      } else {
+        cleanupVoiceRecorder();
+      }
+    };
+
+    const sendVoiceRecording = () => {
+      recorderActionRef.current = 'send';
+      const rec = mediaRecorderRef.current;
+      if (rec && rec.state !== 'inactive') {
+        try {
+          rec.stop();
+        } catch {
+          cleanupVoiceRecorder();
+        }
+      } else {
+        cleanupVoiceRecorder();
+      }
     };
 
     return (
-      <div className="flex flex-col h-[calc(100vh-84px)]">
+      <div
+        className="flex flex-col h-[calc(100vh-84px)] relative"
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!isDraggingFile) setIsDraggingFile(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target) setIsDraggingFile(false);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDraggingFile(false);
+          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            stageFiles(e.dataTransfer.files);
+          }
+        }}
+      >
+        {isDraggingFile ? (
+          <div className="absolute inset-0 z-40 bg-[#080A11]/85 backdrop-blur-xs border-2 border-dashed border-[#7052FF] m-2 rounded-2xl flex flex-col items-center justify-center gap-2 pointer-events-none">
+            <Paperclip size={32} className="text-[#7052FF]" />
+            <div className="text-sm font-extrabold text-white">Drop any file to attach</div>
+            <div className="text-xs text-slate-300">PDF, documents, archives, audio, video, images — up to 50 MB</div>
+          </div>
+        ) : null}
         {/* Chat Header */}
         <header
           className="flex items-center justify-between px-3 py-3 border-b shrink-0"
@@ -223,8 +633,10 @@ export function ChatsScreen({
             <button
               type="button"
               onClick={() => {
+                cancelVoiceRecording();
                 setActiveChat(null);
                 setReplyTo(null);
+                setPendingFiles([]);
                 setReactionTargetId(null);
               }}
               className="w-9 h-9 rounded-full flex items-center justify-center cursor-pointer"
@@ -323,7 +735,7 @@ export function ChatsScreen({
                             setReplyTo({
                               messageId: msg.id,
                               senderName: 'You',
-                              text: msg.text || 'Photo',
+                              text: msg.text || msg.attachment?.name || 'Attachment',
                             })
                           }
                           className="p-1 rounded-full cursor-pointer"
@@ -382,18 +794,215 @@ export function ChatsScreen({
                         </div>
                       ) : null}
 
-                      {msg.imageUrl ? (
-                        <img
-                          src={msg.imageUrl}
-                          alt="Attachment"
-                          className="rounded-xl max-h-60 object-cover mb-1.5"
-                        />
+                      {msg.imageUrl && !msg.deleted ? (
+                        <div className="mb-1.5 space-y-1" onClick={(e) => e.stopPropagation()}>
+                          <img
+                            src={msg.imageUrl}
+                            alt="Attachment"
+                            onClick={() => setLightboxImageUrl(msg.imageUrl!)}
+                            className="rounded-xl max-h-60 object-cover cursor-pointer"
+                          />
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                saveMediaFileToDevice(msg.imageUrl!, `rocket-photo-${msg.id}.png`)
+                              }
+                              className="inline-flex items-center gap-1 text-[10px] font-bold underline opacity-85 hover:opacity-100 cursor-pointer"
+                            >
+                              <Download size={11} /> Save file
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {msg.attachment && !msg.deleted ? (
+                        <div className="mb-1.5" onClick={(e) => e.stopPropagation()}>
+                          {msg.attachment.kind === 'image' ? (
+                            <div className="space-y-1">
+                              <img
+                                src={msg.attachment.url}
+                                alt={msg.attachment.name}
+                                onClick={() => setLightboxImageUrl(msg.attachment!.url)}
+                                className="rounded-xl max-h-64 object-cover cursor-pointer"
+                              />
+                              <div className="flex items-center justify-between gap-2 text-[10px] opacity-85">
+                                <span className="truncate">{msg.attachment.name}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    saveMediaFileToDevice(
+                                      msg.attachment!.downloadUrl,
+                                      msg.attachment!.name,
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 font-bold underline shrink-0 cursor-pointer"
+                                >
+                                  <Download size={11} /> Save file
+                                </button>
+                              </div>
+                            </div>
+                          ) : msg.attachment.kind === 'video' ? (
+                            <div className="space-y-1.5">
+                              <video
+                                src={msg.attachment.url}
+                                controls
+                                playsInline
+                                className="rounded-xl max-h-64 w-full bg-black"
+                              />
+                              <div className="flex items-center justify-between gap-2 text-[10px] opacity-85">
+                                <span className="truncate">
+                                  {msg.attachment.name} · {formatFileSize(msg.attachment.size)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    saveMediaFileToDevice(
+                                      msg.attachment!.downloadUrl,
+                                      msg.attachment!.name,
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 font-bold underline shrink-0 cursor-pointer"
+                                >
+                                  <Download size={11} /> Save file
+                                </button>
+                              </div>
+                            </div>
+                          ) : msg.attachment.kind === 'audio' && msg.attachment.isVoiceNote ? (
+                            <VoiceMessagePlayer attachment={msg.attachment} isMe={isMe} />
+                          ) : msg.attachment.kind === 'audio' ? (
+                            <div
+                              className="rounded-xl p-2.5 border space-y-1.5 min-w-[220px]"
+                              style={{
+                                backgroundColor: isMe
+                                  ? 'rgba(0, 0, 0, 0.2)'
+                                  : 'rgba(112, 82, 255, 0.08)',
+                                borderColor: isMe ? 'rgba(255,255,255,0.2)' : 'var(--rk-border)',
+                              }}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <Music size={14} className="shrink-0" />
+                                  <span className="text-xs font-bold truncate">{msg.attachment.name}</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    saveMediaFileToDevice(
+                                      msg.attachment!.downloadUrl,
+                                      msg.attachment!.name,
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 text-[10px] font-bold underline shrink-0 cursor-pointer"
+                                >
+                                  <Download size={11} /> Save file
+                                </button>
+                              </div>
+                              <audio src={msg.attachment.url} controls className="w-full h-8" />
+                              <div className="text-[10px] opacity-75">
+                                {formatFileSize(msg.attachment.size)}
+                              </div>
+                            </div>
+                          ) : (
+                            (() => {
+                              const visual = getFileBadgeVisual(
+                                msg.attachment.name,
+                                msg.attachment.mimeType,
+                              );
+                              const Icon = visual.icon;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    saveMediaFileToDevice(
+                                      msg.attachment!.downloadUrl,
+                                      msg.attachment!.name,
+                                    )
+                                  }
+                                  className="w-full text-left flex items-center gap-3 rounded-xl p-2.5 border transition-opacity hover:opacity-90 min-w-[220px] cursor-pointer"
+                                  style={{
+                                    backgroundColor: isMe
+                                      ? 'rgba(0, 0, 0, 0.22)'
+                                      : 'var(--rk-surface)',
+                                    borderColor: isMe
+                                      ? 'rgba(255, 255, 255, 0.22)'
+                                      : 'var(--rk-border)',
+                                  }}
+                                >
+                                  <div
+                                    className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 text-white"
+                                    style={{ backgroundColor: visual.color }}
+                                  >
+                                    <Icon size={19} />
+                                  </div>
+                                  <div className="flex-1 min-w-0">
+                                    <div className="text-xs font-bold truncate">
+                                      {msg.attachment.name}
+                                    </div>
+                                    <div className="text-[10px] opacity-75 flex items-center gap-1.5 mt-0.5">
+                                      <span className="font-mono font-bold">
+                                        {getFileExtension(msg.attachment.name)}
+                                      </span>
+                                      <span>·</span>
+                                      <span>{formatFileSize(msg.attachment.size)}</span>
+                                    </div>
+                                  </div>
+                                  <div
+                                    className="px-2.5 py-1.5 rounded-full text-[10px] font-bold inline-flex items-center gap-1 shrink-0"
+                                    style={{
+                                      backgroundColor: isMe
+                                        ? 'rgba(255, 255, 255, 0.18)'
+                                        : 'var(--rk-surface-secondary)',
+                                    }}
+                                  >
+                                    <Download size={12} /> Save file
+                                  </div>
+                                </button>
+                              );
+                            })()
+                          )}
+                        </div>
                       ) : null}
 
                       {msg.text ? (
                         <p className={msg.deleted ? 'italic text-xs' : 'leading-relaxed'}>
                           {msg.text}
                         </p>
+                      ) : null}
+
+                      {msg.watchInvite && !msg.deleted ? (
+                        <div
+                          className="mt-2 rounded-xl p-2.5 border space-y-2"
+                          style={{
+                            backgroundColor: isMe
+                              ? 'rgba(0, 0, 0, 0.22)'
+                              : 'rgba(112, 82, 255, 0.12)',
+                            borderColor: isMe ? 'rgba(255,255,255,0.2)' : 'rgba(112, 82, 255, 0.35)',
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
+                            <span className="inline-flex items-center gap-1">
+                              <PlayCircle size={13} />
+                              {WATCH_SOURCE_CONFIG[msg.watchInvite.sourceType]?.name || 'Watch Party'}
+                            </span>
+                            <span className="font-mono opacity-80">{msg.watchInvite.code}</span>
+                          </div>
+                          <div className="text-xs font-extrabold">{msg.watchInvite.title}</div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onJoinWatchParty?.(msg.watchInvite!.roomId, msg.watchInvite!.code)
+                            }
+                            className="w-full py-1.5 rounded-full text-xs font-bold cursor-pointer"
+                            style={{
+                              backgroundColor: isMe ? '#FFFFFF' : 'var(--rk-accent)',
+                              color: isMe ? '#080A11' : '#FFFFFF',
+                            }}
+                          >
+                            Join Watch Party
+                          </button>
+                        </div>
                       ) : null}
 
                       <div
@@ -413,7 +1022,7 @@ export function ChatsScreen({
                           setReplyTo({
                             messageId: msg.id,
                             senderName: sender?.displayName || 'Friend',
-                            text: msg.text || 'Photo',
+                            text: msg.text || msg.attachment?.name || 'Attachment',
                           })
                         }
                         className="opacity-0 group-hover:opacity-100 p-1 rounded-full cursor-pointer transition-opacity"
@@ -496,57 +1105,245 @@ export function ChatsScreen({
           </div>
         ) : null}
 
-        {/* Composer */}
-        <form
-          onSubmit={handleSend}
-          className="flex items-center gap-2 px-3 py-3 border-t shrink-0"
-          style={{
-            backgroundColor: 'var(--rk-surface)',
-            borderColor: 'var(--rk-border-subtle)',
-          }}
-        >
-          <input
-            ref={imageInputRef}
-            type="file"
-            accept="image/*"
-            onChange={handleImageUpload}
-            className="hidden"
-          />
-          <button
-            type="button"
-            onClick={() => imageInputRef.current?.click()}
-            className="w-10 h-10 rounded-full flex items-center justify-center cursor-pointer"
+        {/* Pending File Attachments Bar */}
+        {pendingFiles.length > 0 ? (
+          <div
+            className="px-3 py-2 border-t space-y-1.5"
             style={{
-              backgroundColor: 'var(--rk-surface-secondary)',
-              color: 'var(--rk-text-secondary)',
+              backgroundColor: 'var(--rk-surface)',
+              borderColor: 'var(--rk-border-subtle)',
             }}
-            title="Send photo"
           >
-            <ImagePlus size={18} />
-          </button>
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+              {pendingFiles.map((file, idx) => {
+                const visual = getFileBadgeVisual(file.name, file.type);
+                const Icon = visual.icon;
+                return (
+                  <div
+                    key={`${file.name}-${file.size}-${idx}`}
+                    className="flex items-center gap-2 pl-2 pr-1.5 py-1.5 rounded-xl border shrink-0 max-w-[220px]"
+                    style={{
+                      backgroundColor: 'var(--rk-surface-secondary)',
+                      borderColor: 'var(--rk-border)',
+                    }}
+                  >
+                    <div
+                      className="w-7 h-7 rounded-lg flex items-center justify-center text-white shrink-0"
+                      style={{ backgroundColor: visual.color }}
+                    >
+                      <Icon size={14} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold truncate" style={{ color: 'var(--rk-text)' }}>
+                        {file.name}
+                      </div>
+                      <div className="text-[10px]" style={{ color: 'var(--rk-text-muted)' }}>
+                        {formatFileSize(file.size)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={uploadingFiles}
+                      onClick={() => setPendingFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      className="w-6 h-6 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-40"
+                      style={{ color: 'var(--rk-text-muted)' }}
+                      aria-label={`Remove ${file.name}`}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            {uploadingFiles ? (
+              <div className="flex items-center gap-2 text-[11px] font-semibold" style={{ color: 'var(--rk-accent)' }}>
+                <div className="flex-1 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full transition-all"
+                    style={{ width: `${uploadProgress}%`, backgroundColor: 'var(--rk-accent)' }}
+                  />
+                </div>
+                <span>{uploadProgress}%</span>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
-          <input
-            type="text"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            placeholder="Message..."
-            className="flex-1 rounded-full px-4 py-2.5 text-sm border outline-none"
+        {/* Composer / Live Voice Recorder */}
+        {isRecording ? (
+          <div
+            className="flex items-center gap-2.5 px-3 py-3 border-t shrink-0"
             style={{
-              backgroundColor: 'var(--rk-surface-secondary)',
-              borderColor: 'var(--rk-border)',
-              color: 'var(--rk-text)',
+              backgroundColor: 'var(--rk-surface)',
+              borderColor: 'var(--rk-border-subtle)',
             }}
-          />
-
-          <button
-            type="submit"
-            disabled={!draft.trim()}
-            className="w-10 h-10 rounded-full flex items-center justify-center text-white cursor-pointer disabled:opacity-40"
-            style={{ backgroundColor: 'var(--rk-accent)' }}
           >
-            <Send size={16} />
-          </button>
-        </form>
+            <button
+              type="button"
+              onClick={cancelVoiceRecording}
+              className="w-10 h-10 rounded-full flex items-center justify-center text-red-400 bg-red-500/15 cursor-pointer shrink-0"
+              title="Discard voice recording"
+              aria-label="Discard voice recording"
+            >
+              <Trash2 size={17} />
+            </button>
+
+            <div
+              className="flex-1 flex items-center gap-2.5 rounded-full px-3.5 py-2 border min-w-0"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: isRecordingPaused ? 'var(--rk-border)' : 'rgba(239, 68, 68, 0.5)',
+              }}
+            >
+              <span
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                  isRecordingPaused ? 'bg-amber-400' : 'bg-red-500 animate-pulse'
+                }`}
+              />
+              <span
+                className="text-xs font-mono font-bold tabular-nums shrink-0"
+                style={{ color: 'var(--rk-text)' }}
+              >
+                {formatPlaybackTime(recordingSec)}
+              </span>
+
+              {/* Live amplitude waveform */}
+              <div className="flex-1 flex items-center gap-[3px] h-6 overflow-hidden">
+                {liveBars.map((level, i) => (
+                  <span
+                    key={i}
+                    className="flex-1 rounded-full transition-all duration-75"
+                    style={{
+                      height: `${Math.max(18, Math.round(level * 100))}%`,
+                      backgroundColor: isRecordingPaused ? 'var(--rk-text-muted)' : 'var(--rk-accent)',
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={togglePauseVoiceRecording}
+              className="w-10 h-10 rounded-full flex items-center justify-center cursor-pointer shrink-0"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                color: 'var(--rk-text)',
+              }}
+              title={isRecordingPaused ? 'Resume recording' : 'Pause recording'}
+              aria-label={isRecordingPaused ? 'Resume recording' : 'Pause recording'}
+            >
+              {isRecordingPaused ? <Play size={16} /> : <Pause size={16} />}
+            </button>
+
+            <button
+              type="button"
+              onClick={sendVoiceRecording}
+              className="w-10 h-10 rounded-full flex items-center justify-center text-white cursor-pointer shrink-0"
+              style={{ backgroundColor: 'var(--rk-accent)' }}
+              title="Send voice recording"
+              aria-label="Send voice recording"
+            >
+              <Send size={16} />
+            </button>
+          </div>
+        ) : (
+          <form
+            onSubmit={(e) => void handleSend(e)}
+            className="flex items-center gap-2 px-3 py-3 border-t shrink-0"
+            style={{
+              backgroundColor: 'var(--rk-surface)',
+              borderColor: 'var(--rk-border-subtle)',
+            }}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              onChange={handleFileSelect}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={uploadingFiles || sendingVoice}
+              onClick={() => fileInputRef.current?.click()}
+              className="w-10 h-10 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-40"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                color: 'var(--rk-text-secondary)',
+              }}
+              title="Attach any file (PDF, docs, zip, audio, video, photo...)"
+              aria-label="Attach any file"
+            >
+              <Paperclip size={18} />
+            </button>
+
+            <input
+              type="text"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              disabled={sendingVoice}
+              placeholder={
+                sendingVoice
+                  ? 'Sending voice message...'
+                  : pendingFiles.length > 0
+                    ? 'Add a caption (optional)...'
+                    : 'Message, attach file, or tap mic...'
+              }
+              className="flex-1 rounded-full px-4 py-2.5 text-sm border outline-none"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border)',
+                color: 'var(--rk-text)',
+              }}
+            />
+
+            {draft.trim() || pendingFiles.length > 0 ? (
+              <button
+                type="submit"
+                disabled={uploadingFiles || sendingVoice}
+                className="w-10 h-10 rounded-full flex items-center justify-center text-white cursor-pointer disabled:opacity-40"
+                style={{ backgroundColor: 'var(--rk-accent)' }}
+                aria-label="Send"
+              >
+                <Send size={16} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={uploadingFiles || sendingVoice}
+                onClick={() => void startVoiceRecording()}
+                className="w-10 h-10 rounded-full flex items-center justify-center text-white cursor-pointer disabled:opacity-40 transition-transform active:scale-95"
+                style={{ backgroundColor: 'var(--rk-accent)' }}
+                title="Record voice message"
+                aria-label="Record voice message"
+              >
+                <Mic size={18} />
+              </button>
+            )}
+          </form>
+        )}
+
+        {/* Fullscreen Image Lightbox */}
+        {lightboxImageUrl ? (
+          <div
+            className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4"
+            onClick={() => setLightboxImageUrl(null)}
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImageUrl(null)}
+              className="absolute top-5 right-5 w-10 h-10 rounded-full bg-white/15 text-white font-bold cursor-pointer"
+            >
+              ✕
+            </button>
+            <img
+              src={lightboxImageUrl}
+              alt="Full view"
+              className="max-w-full max-h-[85vh] object-contain rounded-xl"
+            />
+          </div>
+        ) : null}
       </div>
     );
   }
