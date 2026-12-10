@@ -4,7 +4,8 @@ import { AudioPlayer, createAudioPlayer, AudioStatus } from 'expo-audio';
 import { useRocketTheme } from '@/design-system';
 import { RocketIconButton } from '@/components/rocket-ui';
 import { getCallState } from '@/services/call-service';
-import { getAuthenticatedMediaUrl } from '@/services/media-api-client';
+import { getVideoCallState } from '@/services/video-call-service';
+import { getAuthenticatedMediaUrl, isR2MediaUrl } from '@/services/media-api-client';
 
 interface Props {
   messageId: string;
@@ -49,7 +50,7 @@ export function RocketVoiceMessage({ messageId, audioUrl, durationMs = 0 }: Prop
     const listener = p.addListener('playbackStatusUpdate', (status: AudioStatus) => {
       if (currentMessageId === messageId) {
         setIsPlaying(status.playing);
-        setCurrentTime(status.currentTime);
+        setCurrentTime(status.didJustFinish ? 0 : status.currentTime);
         if (status.duration > 0) setLoadedDurationMs(status.duration * 1000);
       } else {
         setIsPlaying(false);
@@ -63,16 +64,18 @@ export function RocketVoiceMessage({ messageId, audioUrl, durationMs = 0 }: Prop
   }, [messageId]);
 
   const handlePlayPause = useCallback(() => {
-    if (getCallState().call !== null) {
+    if (getCallState().call !== null || getVideoCallState().call !== null) {
       return;
     }
-    
+
     const p = getSharedPlayer();
     if (currentMessageId !== messageId) {
       currentMessageId = messageId;
       void (async () => {
         try {
-          const playableUrl = await getAuthenticatedMediaUrl(audioUrl);
+          const playableUrl = isR2MediaUrl(audioUrl)
+            ? await getAuthenticatedMediaUrl(audioUrl)
+            : audioUrl;
           p.replace(playableUrl);
           p.playbackRate = playbackRate;
           p.play();
@@ -84,6 +87,9 @@ export function RocketVoiceMessage({ messageId, audioUrl, durationMs = 0 }: Prop
       if (p.playing) {
         p.pause();
       } else {
+        if (p.currentStatus?.didJustFinish || (p.duration > 0 && p.currentTime >= p.duration - 0.15)) {
+          void p.seekTo(0);
+        }
         p.playbackRate = playbackRate;
         p.play();
       }

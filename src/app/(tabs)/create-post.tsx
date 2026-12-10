@@ -54,10 +54,9 @@ export default function CreatePostScreen() {
       return;
     }
     const result = await ImagePicker.launchImageLibraryAsync({
-      base64: true,
       mediaTypes: ['images'],
       allowsEditing: true,
-      quality: 0.85,
+      quality: 0.65,
     });
     if (!result.canceled && result.assets && result.assets.length > 0) {
       setImage(result.assets[0]);
@@ -72,10 +71,9 @@ export default function CreatePostScreen() {
       return;
     }
     const result = await ImagePicker.launchCameraAsync({
-      base64: true,
       mediaTypes: ['images'],
       allowsEditing: true,
-      quality: 0.85,
+      quality: 0.65,
     });
     if (!result.canceled && result.assets && result.assets.length > 0) {
       setImage(result.assets[0]);
@@ -100,7 +98,6 @@ export default function CreatePostScreen() {
       let imageUrl: string | null = null;
       if (image) {
         const result = await uploadMediaToR2({
-          base64: image.base64,
           fileUri: image.uri,
           mimeType: image.mimeType || 'image/jpeg',
           fileName: image.fileName || undefined,

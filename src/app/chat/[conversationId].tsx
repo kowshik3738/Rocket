@@ -862,11 +862,10 @@ export default function ChatScreen() {
       return;
     }
     const result = await ImagePicker.launchImageLibraryAsync({
-      base64: true,
       mediaTypes: ['images', 'videos'],
       allowsMultipleSelection: true,
       selectionLimit: 0,
-      quality: 0.85,
+      quality: 0.65,
     });
     if (!result.canceled) {
       if (result.assets.some((asset) => asset.type !== 'image' && asset.type !== 'video')) {
@@ -891,9 +890,8 @@ export default function ChatScreen() {
         return;
       }
       const result = await ImagePicker.launchCameraAsync({
-        base64: true,
         mediaTypes: ['images'],
-        quality: 0.85,
+        quality: 0.65,
       });
       if (result.canceled) return;
       const asset = result.assets[0];
@@ -1326,7 +1324,6 @@ export default function ChatScreen() {
               media.kind === 'image'
                 ? await uploadChatMessageMedia({
                     fileUri: media.asset.uri,
-                    base64: media.asset.base64,
                     mimeType: media.asset.mimeType || 'image/jpeg',
                     fileName: media.asset.fileName || undefined,
                     conversationId,

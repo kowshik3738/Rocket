@@ -105,7 +105,7 @@ function AppNavigator() {
     }
 
     const firstSegment = segments[0] as string | undefined;
-    const publicRoutes = ['welcome', 'sign-in', 'forgot-password'];
+    const publicRoutes = ['welcome', 'sign-in', 'create-account', 'forgot-password'];
     const isVerificationRoute = firstSegment === 'verify-email';
     const isAccountSetupRoute = firstSegment === 'complete-account';
 

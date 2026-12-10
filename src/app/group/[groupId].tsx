@@ -533,11 +533,10 @@ export default function GroupChatScreen() {
       return;
     }
     const result = await ImagePicker.launchImageLibraryAsync({
-      base64: true,
       mediaTypes: ['images', 'videos'],
       allowsMultipleSelection: true,
       selectionLimit: 0,
-      quality: 0.85,
+      quality: 0.65,
     });
     if (!result.canceled && result.assets.every((a) => a.type === 'image' || a.type === 'video')) {
       setMedia(result.assets.map((asset) => ({ kind: asset.type as PendingMedia['kind'], asset })));
@@ -554,9 +553,8 @@ export default function GroupChatScreen() {
         return;
       }
       const result = await ImagePicker.launchCameraAsync({
-        base64: true,
         mediaTypes: ['images'],
-        quality: 0.85,
+        quality: 0.65,
       });
       if (result.canceled) return;
       const asset = result.assets[0];
@@ -722,7 +720,6 @@ export default function GroupChatScreen() {
             item.kind === 'image'
               ? await uploadChatMessageMedia({
                   fileUri: item.asset.uri,
-                  base64: item.asset.base64,
                   mimeType: item.asset.mimeType || 'image/jpeg',
                   fileName: item.asset.fileName || undefined,
                   groupId: group.id,

@@ -10,6 +10,9 @@
  * - Never logs, exposes, or persists raw ID tokens.
  */
 
+import { Platform } from 'react-native';
+import * as FileSystemLegacy from 'expo-file-system/legacy';
+
 import { auth } from '../lib/firebase';
 import {
   PRODUCTION_MEDIA_API_BASE_URL,
@@ -332,7 +335,7 @@ function guessExtensionAndMime(
     if (match) ext = match[1].toLowerCase();
   }
 
-  if (!mime) {
+  if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
     if (ext === 'jpg' || ext === 'jpeg') mime = 'image/jpeg';
     else if (ext === 'png') mime = 'image/png';
     else if (ext === 'webp') mime = 'image/webp';
@@ -346,6 +349,15 @@ function guessExtensionAndMime(
     else if (ext === 'wav') mime = 'audio/wav';
     else if (ext === 'pdf') mime = 'application/pdf';
     else if (ext === 'txt') mime = 'text/plain';
+    else if (ext === 'zip') mime = 'application/zip';
+    else if (ext === 'doc') mime = 'application/msword';
+    else if (ext === 'docx') mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    else if (ext === 'xls') mime = 'application/vnd.ms-excel';
+    else if (ext === 'xlsx') mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    else if (ext === 'ppt') mime = 'application/vnd.ms-powerpoint';
+    else if (ext === 'pptx') mime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    else if (ext === 'csv') mime = 'text/csv';
+    else if (ext === 'json') mime = 'application/json';
     else mime = 'application/octet-stream';
   }
 
@@ -403,9 +415,137 @@ export async function uploadMediaToR2(options: R2UploadOptions): Promise<R2Uploa
   const idToken = await getFreshIdToken();
   const uploadUrl = `${baseUrl}/media/upload`;
 
-  let response: Response;
+  if (options.fileUri) {
+    const { ext, mime } = guessExtensionAndMime(
+      options.mimeType,
+      options.fileUri,
+      options.fileName
+    );
+    const defaultFileName = `upload_${Date.now()}.${ext}`;
+
+    // On native platforms (iOS / Android), prefer native multipart upload directly to bypass
+    // expo/fetch's WinterCG "Unsupported FormDataPart implementation" limitation and avoid
+    // large base64 JSON payloads in JS memory.
+    if (Platform.OS !== 'web') {
+      const parameters: Record<string, string> = {
+        mimeType: mime,
+        fileName: options.fileName || defaultFileName,
+      };
+      if (options.kind) parameters.kind = options.kind;
+      if (options.visibility) parameters.visibility = options.visibility;
+      if (options.conversationId) parameters.conversationId = options.conversationId;
+      if (options.groupId) parameters.groupId = options.groupId;
+      if (options.recipientUid) parameters.recipientUid = options.recipientUid;
+      if (options.postId) parameters.postId = options.postId;
+
+      let uploadResult: FileSystemLegacy.FileSystemUploadResult | null = null;
+      try {
+        uploadResult = await FileSystemLegacy.uploadAsync(uploadUrl, options.fileUri, {
+          httpMethod: 'POST',
+          uploadType: FileSystemLegacy.FileSystemUploadType.MULTIPART,
+          fieldName: 'file',
+          mimeType: mime,
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+          },
+          parameters,
+        });
+      } catch {
+        // Native upload threw (e.g. content URI resolution). Fallback: use supplied base64 or read file as base64.
+        try {
+          const base64Content =
+            options.base64 ||
+            (await FileSystemLegacy.readAsStringAsync(options.fileUri, {
+              encoding: FileSystemLegacy.EncodingType.Base64,
+            }));
+          return await uploadMediaToR2({
+            ...options,
+            base64: base64Content,
+            fileUri: undefined,
+            mimeType: mime,
+          });
+        } catch (readErr) {
+          throw new MediaApiError(
+            `Could not read media file for upload: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
+            400,
+            'media/file-read-error'
+          );
+        }
+      }
+
+      let payload: { status?: string; data?: R2UploadResult; message?: string; code?: string } | null = null;
+      try {
+        payload = JSON.parse(uploadResult.body || '{}');
+      } catch {
+        payload = null;
+      }
+
+      if (uploadResult.status < 200 || uploadResult.status >= 300 || payload?.status !== 'ok' || !payload.data) {
+        throw new MediaApiError(
+          payload?.message || `Media upload failed (HTTP ${uploadResult.status}).`,
+          uploadResult.status,
+          payload?.code
+        );
+      }
+
+      return payload.data;
+    }
+
+    // On Web: Convert fileUri to standard Web Blob and use FormData
+    let fileBlob: Blob | null = null;
+    try {
+      const fileRes = await fetch(options.fileUri);
+      fileBlob = await fileRes.blob();
+    } catch {
+      // If fetching blob fails, construct FormData directly
+    }
+
+    const formData = new FormData();
+    if (fileBlob) {
+      formData.append('file', fileBlob, options.fileName || defaultFileName);
+    } else {
+      formData.append('file', {
+        uri: options.fileUri,
+        name: options.fileName || defaultFileName,
+        type: mime,
+      } as any);
+    }
+
+    if (options.kind) formData.append('kind', options.kind);
+    if (options.visibility) formData.append('visibility', options.visibility);
+    if (options.conversationId) formData.append('conversationId', options.conversationId);
+    if (options.groupId) formData.append('groupId', options.groupId);
+    if (options.recipientUid) formData.append('recipientUid', options.recipientUid);
+    if (options.postId) formData.append('postId', options.postId);
+
+    const response = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: formData,
+    });
+
+    const payload = (await response.json().catch(() => null)) as {
+      status?: string;
+      data?: R2UploadResult;
+      message?: string;
+      code?: string;
+    } | null;
+
+    if (!response.ok || payload?.status !== 'ok' || !payload.data) {
+      throw new MediaApiError(
+        payload?.message || `Media upload failed (HTTP ${response.status}).`,
+        response.status,
+        payload?.code
+      );
+    }
+
+    return payload.data;
+  }
+
   if (options.base64) {
-    response = await fetch(uploadUrl, {
+    const response = await fetch(uploadUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${idToken}`,
@@ -422,54 +562,26 @@ export async function uploadMediaToR2(options: R2UploadOptions): Promise<R2Uploa
         postId: options.postId || undefined,
       }),
     });
-  } else if (options.fileUri) {
-    const { ext, mime } = guessExtensionAndMime(
-      options.mimeType,
-      options.fileUri,
-      options.fileName
-    );
-    const defaultFileName = `upload_${Date.now()}.${ext}`;
-    const formData = new FormData();
-    formData.append('file', {
-      uri: options.fileUri,
-      name: options.fileName || defaultFileName,
-      type: mime,
-    } as any);
 
-    if (options.kind) formData.append('kind', options.kind);
-    if (options.visibility) formData.append('visibility', options.visibility);
-    if (options.conversationId) formData.append('conversationId', options.conversationId);
-    if (options.groupId) formData.append('groupId', options.groupId);
-    if (options.recipientUid) formData.append('recipientUid', options.recipientUid);
-    if (options.postId) formData.append('postId', options.postId);
+    const payload = (await response.json().catch(() => null)) as {
+      status?: string;
+      data?: R2UploadResult;
+      message?: string;
+      code?: string;
+    } | null;
 
-    response = await fetch(uploadUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: formData,
-    });
-  } else {
-    throw new Error('No media data provided for upload.');
+    if (!response.ok || payload?.status !== 'ok' || !payload.data) {
+      throw new MediaApiError(
+        payload?.message || `Media upload failed (HTTP ${response.status}).`,
+        response.status,
+        payload?.code
+      );
+    }
+
+    return payload.data;
   }
 
-  const payload = (await response.json().catch(() => null)) as {
-    status?: string;
-    data?: R2UploadResult;
-    message?: string;
-    code?: string;
-  } | null;
-
-  if (!response.ok || payload?.status !== 'ok' || !payload.data) {
-    throw new MediaApiError(
-      payload?.message || `Media upload failed (HTTP ${response.status}).`,
-      response.status,
-      payload?.code
-    );
-  }
-
-  return payload.data;
+  throw new Error('No media data provided for upload.');
 }
 
 /**

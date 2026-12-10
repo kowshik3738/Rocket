@@ -1,4 +1,4 @@
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   FlatList,
@@ -12,8 +12,9 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAuth } from '@/providers/auth-provider';
-import { getPostCount, Post, subscribeToFeed } from '@/services/posts-service';
+import { getPostCount, getPostsByIds, Post, subscribeToFeed } from '@/services/posts-service';
 import { getFriends } from '@/services/social-service';
 import { getProfileColor, getProfileInitials } from '@/services/user-service';
 import {
@@ -30,7 +31,7 @@ import {
   useRocketTheme,
 } from '@/design-system';
 
-type ViewMode = 'grid' | 'feed';
+type ViewMode = 'grid' | 'feed' | 'saved';
 
 export default function ProfileScreen() {
   const { profile, user } = useAuth();
@@ -40,9 +41,11 @@ export default function ProfileScreen() {
   const [friendCount, setFriendCount] = useState(0);
   const [postCount, setPostCount] = useState(0);
   const [posts, setPosts] = useState<Post[]>([]);
+  const [savedPosts, setSavedPosts] = useState<Post[]>([]);
   const [postsOwnerUid, setPostsOwnerUid] = useState<string | null>(null);
   const [statsOwnerUid, setStatsOwnerUid] = useState<string | null>(null);
   const [postsLoading, setPostsLoading] = useState(true);
+  const [savedLoading, setSavedLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [photoViewerUrl, setPhotoViewerUrl] = useState<string | null>(null);
@@ -50,6 +53,25 @@ export default function ProfileScreen() {
   const feedSubscription = useRef<(() => void) | null>(null);
 
   const gridItemSize = Math.floor((width - 4) / 3);
+
+  const loadSavedPosts = useCallback(async () => {
+    if (!user) return;
+    setSavedLoading(true);
+    try {
+      const stored = await AsyncStorage.getItem(`@rocket_saved_posts_${user.uid}`);
+      const ids: string[] = stored ? JSON.parse(stored) : [];
+      if (ids.length === 0) {
+        setSavedPosts([]);
+      } else {
+        const fetched = await getPostsByIds(ids);
+        setSavedPosts(fetched);
+      }
+    } catch {
+      setSavedPosts([]);
+    } finally {
+      setSavedLoading(false);
+    }
+  }, [user]);
 
   const startFeed = useCallback(() => {
     if (!user) return;
@@ -95,7 +117,8 @@ export default function ProfileScreen() {
     if (isRefresh) setRefreshing(true);
     else setPostsLoading(true);
     startFeed();
-  }, [startFeed]);
+    void loadSavedPosts();
+  }, [loadSavedPosts, startFeed]);
 
   useEffect(() => {
     startFeed();
@@ -105,6 +128,12 @@ export default function ProfileScreen() {
       feedSubscription.current = null;
     };
   }, [startFeed]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadSavedPosts();
+    }, [loadSavedPosts])
+  );
 
   const handleRefresh = () => {
     loadData(true);
@@ -259,6 +288,29 @@ export default function ProfileScreen() {
             size={24}
           />
         </Pressable>
+
+        <Pressable
+          accessibilityHint="Switch to saved posts view"
+          accessibilityLabel="Saved posts view"
+          accessibilityRole="tab"
+          accessibilityState={{ selected: viewMode === 'saved' }}
+          onPress={() => {
+            setViewMode('saved');
+            void loadSavedPosts();
+          }}
+          style={[
+            styles.viewTab,
+            viewMode === 'saved' && {
+              borderBottomColor: colors.primaryText,
+              borderBottomWidth: 2,
+            },
+          ]}>
+          <Ionicons
+            color={viewMode === 'saved' ? colors.primaryText : colors.mutedText}
+            name={viewMode === 'saved' ? 'bookmark' : 'bookmark-outline'}
+            size={22}
+          />
+        </Pressable>
       </View>
     </View>
   );
@@ -319,16 +371,35 @@ export default function ProfileScreen() {
       edges={['top']}
       scroll={false}>
       <FlatList
-        key={viewMode === 'grid' ? 'my-profile-grid-3' : 'my-profile-feed-1'}
+        key={viewMode === 'grid' ? 'my-profile-grid-3' : viewMode === 'saved' ? 'my-profile-saved-1' : 'my-profile-feed-1'}
         contentContainerStyle={styles.listContent}
-        data={visiblePosts}
+        data={viewMode === 'saved' ? savedPosts : visiblePosts}
         keyExtractor={(item) => item.postId}
         ListEmptyComponent={
-          isPostsLoading ? (
+          (viewMode === 'saved' ? savedLoading : isPostsLoading) ? (
             <View style={styles.stateContainer}>
               <RocketLoadingIndicator size="normal" />
               <RocketText color="secondary" style={styles.stateText} variant="caption">
-                Loading posts...
+                {viewMode === 'saved' ? 'Loading saved posts...' : 'Loading posts...'}
+              </RocketText>
+            </View>
+          ) : viewMode === 'saved' ? (
+            <View style={styles.emptyContainer}>
+              <View
+                style={[
+                  styles.emptyIconCircle,
+                  { backgroundColor: colors.surfaceSecondary },
+                ]}>
+                <Ionicons color={colors.primaryText} name="bookmark-outline" size={34} />
+              </View>
+              <RocketText style={styles.emptyTitle} variant="sectionTitle">
+                No Saved Posts Yet
+              </RocketText>
+              <RocketText
+                color="secondary"
+                style={styles.emptySubtitle}
+                variant="bodySecondary">
+                Save posts to your personal collection by tapping the bookmark icon below any post in your feed.
               </RocketText>
             </View>
           ) : (
@@ -372,7 +443,18 @@ export default function ProfileScreen() {
         renderItem={
           viewMode === 'grid'
             ? renderGridItem
-            : ({ item }) => <RocketPostCard post={item} />
+            : ({ item }) => (
+                <RocketPostCard
+                  onSaveChange={(postId, saved) => {
+                    if (!saved) {
+                      setSavedPosts((prev) => prev.filter((p) => p.postId !== postId));
+                    } else {
+                      void loadSavedPosts();
+                    }
+                  }}
+                  post={item}
+                />
+              )
         }
         showsVerticalScrollIndicator={false}
       />

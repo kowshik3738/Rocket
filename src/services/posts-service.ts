@@ -285,3 +285,40 @@ export async function getPostCount(authorUid: string): Promise<number> {
   const snapshot = await getCountFromServer(query(collection(db, 'posts'), where('authorUid', '==', authorUid)));
   return snapshot.data().count;
 }
+
+export async function getPostsByIds(postIds: string[]): Promise<Post[]> {
+  if (!postIds || postIds.length === 0) return [];
+  const authorProfiles = new Map<string, UserProfile>();
+  const fetched = await Promise.all(
+    postIds.map(async (postId) => {
+      try {
+        const postSnap = await getDoc(doc(db, 'posts', postId));
+        if (!postSnap.exists()) return null;
+        const data = postSnap.data();
+        const authorUid = data.authorUid as string;
+        let author = authorProfiles.get(authorUid);
+        if (!author) {
+          author = (await getUserProfile(authorUid)) ?? undefined;
+          if (author) authorProfiles.set(authorUid, author);
+        }
+        if (!author) return null;
+        return {
+          postId: postSnap.id,
+          authorUid,
+          text: (data.text as string | undefined) ?? '',
+          imageUrl: (data.imageUrl as string | undefined) ?? null,
+          createdAt: (data.createdAt as Timestamp | undefined) ?? null,
+          author,
+          likeCount: 0,
+          commentCount: 0,
+          likedByViewer: false,
+        } as Post;
+      } catch {
+        return null;
+      }
+    })
+  );
+  return fetched
+    .filter((p): p is Post => p !== null)
+    .sort((a, b) => (b.createdAt?.toMillis() ?? 0) - (a.createdAt?.toMillis() ?? 0));
+}

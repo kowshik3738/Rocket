@@ -32,8 +32,8 @@ const STUN_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 const TERMINAL_PHASES = new Set<CallPhase>(['cancelled', 'declined', 'failed', 'ended']);
-const TERMINAL_HISTORY_READ_ATTEMPTS = 3;
-const TERMINAL_HISTORY_RETRY_DELAY_MS = 200;
+const TERMINAL_HISTORY_READ_ATTEMPTS = 8;
+const TERMINAL_HISTORY_RETRY_DELAY_MS = 350;
 const CONNECTION_TIMEOUT_MS = 25_000;
 
 function firestoreErrorDetails(error: Error) {
@@ -953,6 +953,12 @@ export async function acceptIncomingCall() {
       answerSdp: answer.sdp,
       answeredAt: serverTimestamp(),
     });
+    session.call = {
+      ...session.call,
+      phase: 'accepted',
+      answerType: 'answer',
+      answerSdp: answer.sdp ?? '',
+    };
     await startInCallAudio(session);
     if (activeSession !== session || TERMINAL_PHASES.has(session.call?.phase ?? 'ended')) return;
     session.status = session.hasConnected ? 'connected' : 'connecting';

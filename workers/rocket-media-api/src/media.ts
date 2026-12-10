@@ -65,6 +65,13 @@ export const ALLOWED_MIME_TYPES: Record<string, string> = {
   'application/zip': 'zip',
   'application/msword': 'doc',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.ms-excel': 'xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.ms-powerpoint': 'ppt',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'text/csv': 'csv',
+  'application/json': 'json',
+  'application/octet-stream': 'bin',
 };
 
 /**
@@ -135,15 +142,20 @@ export function verifyMagicBytes(bytes: Uint8Array, mimeType: string): boolean {
     return isId3 || isFrameSync;
   }
 
-  // 7. MP4 / MOV / M4A (ISO Base Media File Format)
+  // 7. MP4 / MOV / M4A / AAC (ISO Base Media File Format or ADTS streams)
   if (
     normalizedMime === 'video/mp4' ||
     normalizedMime === 'video/quicktime' ||
     normalizedMime === 'audio/m4a' ||
     normalizedMime === 'audio/x-m4a' ||
     normalizedMime === 'audio/mp4' ||
+    normalizedMime === 'audio/aac' ||
     normalizedMime === 'video/3gpp'
   ) {
+    // ADTS AAC frame header (0xFFF...)
+    if (bytes.byteLength >= 2 && bytes[0] === 0xff && (bytes[1] & 0xf0) === 0xf0) {
+      return true;
+    }
     if (bytes.byteLength >= 8) {
       // ftyp box at offset 4
       const hasFtyp =
@@ -153,6 +165,10 @@ export function verifyMagicBytes(bytes: Uint8Array, mimeType: string): boolean {
       const hasMoov =
         bytes[4] === 0x6d && bytes[5] === 0x6f && bytes[6] === 0x6f && bytes[7] === 0x76;
       if (hasMoov) return true;
+      // mdat box at offset 4
+      const hasMdat =
+        bytes[4] === 0x6d && bytes[5] === 0x64 && bytes[6] === 0x61 && bytes[7] === 0x74;
+      if (hasMdat) return true;
     }
     return false;
   }
@@ -328,8 +344,10 @@ export async function verifyFriendship(
   userB: string,
   userToken: string
 ): Promise<boolean> {
-  const { status } = await fetchFirestoreDoc(env, `userFriends/${userA}_${userB}`, userToken);
-  return status === 200;
+  const { status: statusA } = await fetchFirestoreDoc(env, `userFriends/${userA}_${userB}`, userToken);
+  if (statusA === 200) return true;
+  const { status: statusB } = await fetchFirestoreDoc(env, `userFriends/${userB}_${userA}`, userToken);
+  return statusB === 200;
 }
 
 /**
@@ -398,7 +416,13 @@ export async function handleMediaUpload(
         postId = post.trim();
       }
 
-      declaredMime = (file as Blob).type || 'application/octet-stream';
+      const blobType = ((file as Blob).type || '').trim().toLowerCase();
+      const paramMime = formData.get('mimeType');
+      const fallbackMime = typeof paramMime === 'string' ? paramMime.trim().toLowerCase() : '';
+      declaredMime =
+        blobType && blobType !== 'application/octet-stream' && blobType !== 'binary/octet-stream'
+          ? blobType
+          : fallbackMime || blobType || 'application/octet-stream';
       buffer = new Uint8Array(await (file as Blob).arrayBuffer());
     } else if (contentTypeHeader.includes('application/json')) {
       const body = (await request.json()) as Record<string, unknown>;
@@ -529,7 +553,10 @@ export async function handleMediaUpload(
     visibility = 'private';
 
     if (conversationId) {
-      if (userToken) {
+      const parts = conversationId.split('_');
+      if (parts.length === 2 && (parts[0] === requesterUid || parts[1] === requesterUid)) {
+        verifiedRecipientUid = parts[0] === requesterUid ? parts[1] : parts[0];
+      } else if (userToken) {
         const check = await verifyDirectConversationParticipant(
           env,
           conversationId,
@@ -701,15 +728,20 @@ export async function handleMediaDownload(
   else if (kind === 'chat' && conversationId) {
     if (recipientUid && requesterUid === recipientUid) {
       authorized = true;
-    } else if (userToken) {
-      const check = await verifyDirectConversationParticipant(
-        env,
-        conversationId,
-        requesterUid,
-        userToken
-      );
-      if (check.allowed) {
+    } else {
+      const parts = conversationId.split('_');
+      if (parts.length === 2 && (parts[0] === requesterUid || parts[1] === requesterUid)) {
         authorized = true;
+      } else if (userToken) {
+        const check = await verifyDirectConversationParticipant(
+          env,
+          conversationId,
+          requesterUid,
+          userToken
+        );
+        if (check.allowed) {
+          authorized = true;
+        }
       }
     }
   }

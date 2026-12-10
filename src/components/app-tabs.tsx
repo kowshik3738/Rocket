@@ -31,6 +31,11 @@ const TAB_CONFIG: Record<string, TabConfig> = {
     inactiveIcon: 'home-outline',
     label: 'Home',
   },
+  together: {
+    activeIcon: 'play-circle',
+    inactiveIcon: 'play-circle-outline',
+    label: 'Together',
+  },
   search: {
     activeIcon: 'people',
     inactiveIcon: 'people-outline',
@@ -231,9 +236,9 @@ export default function AppTabs() {
         }}
       />
       <Tabs.Screen
-        name="search"
+        name="together"
         options={{
-          title: 'Find Friends',
+          title: 'Together',
         }}
       />
       <Tabs.Screen
@@ -252,6 +257,13 @@ export default function AppTabs() {
         name="profile"
         options={{
           title: 'Profile',
+        }}
+      />
+      <Tabs.Screen
+        name="search"
+        options={{
+          title: 'Find Friends',
+          href: null,
         }}
       />
     </Tabs>

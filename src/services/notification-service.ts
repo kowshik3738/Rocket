@@ -409,10 +409,12 @@ export function getNotificationRoute(data: Record<string, unknown>): string | nu
     case 'video_call':
       return validDocumentId(data.callId) ? `/video-call/${data.callId}` : null;
     case 'social':
+      if (validDocumentId(data.roomId)) return `/together/${data.roomId}`;
       if (validDocumentId(data.postId)) return `/post/${data.postId}/comments`;
       const targetUserId = data.userId ?? data.uid;
       return validDocumentId(targetUserId) ? `/user/${targetUserId}` : null;
     default:
+      if (validDocumentId(data.roomId)) return `/together/${data.roomId}`;
       return null;
   }
 }

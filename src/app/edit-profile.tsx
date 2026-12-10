@@ -64,8 +64,7 @@ export default function EditProfileScreen() {
         mediaTypes: ['images'],
         allowsEditing: true,
         aspect: [1, 1],
-        base64: true,
-        quality: 0.9,
+        quality: 0.75,
       });
       if (!result.canceled) {
         setSelectedPhoto(result.assets[0]);
@@ -87,7 +86,6 @@ export default function EditProfileScreen() {
     try {
       const photoUrl = await uploadProfilePhoto({
         fileUri: selectedPhoto.uri,
-        base64: selectedPhoto.base64,
         mimeType: selectedPhoto.mimeType || 'image/jpeg',
       });
       setPhotoStage('saving');

@@ -11,14 +11,17 @@ import {
 import { validateUsername } from '@/services/user-service';
 
 export default function CompleteAccountScreen() {
-  const { completeGoogleAccount, signOut, user } = useAuth();
+  const { completeAccount, completeGoogleAccount, signOut, user } = useAuth();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [googleAccount, setGoogleAccount] = useState(true);
   const [step, setStep] = useState<'form' | 'notifications'>('form');
+
+  const isGoogleUser = user?.providerData?.some(
+    (provider) => provider.providerId === 'google.com'
+  ) ?? false;
 
   async function handleCreateAccount() {
     setError('');
@@ -27,22 +30,22 @@ export default function CompleteAccountScreen() {
       setError(usernameError);
       return;
     }
-    if (!password || !confirmPassword) {
-      setError('Enter and confirm a password.');
-      return;
-    }
-    if (password.length < 8) {
-      setError('Choose a password with at least 8 characters.');
-      return;
-    }
-    if (password !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
+
+    if (isGoogleUser && password) {
+      if (password.length < 8) {
+        setError('Choose a password with at least 8 characters.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
     }
 
     setSubmitting(true);
     try {
-      await completeGoogleAccount(username, password);
+      const completeFn = completeAccount || completeGoogleAccount;
+      await completeFn(username, isGoogleUser && password ? password : undefined);
       setPassword('');
       setConfirmPassword('');
       // Transition to notification permission onboarding before entering the app
@@ -52,9 +55,6 @@ export default function CompleteAccountScreen() {
         setupError instanceof Error
           ? setupError.message
           : 'Unable to complete your account. Please try again.';
-      if (/must be completed with the Google account/i.test(message)) {
-        setGoogleAccount(false);
-      }
       setError(message);
     } finally {
       setSubmitting(false);
@@ -173,22 +173,52 @@ export default function CompleteAccountScreen() {
       <View style={page.container}>
         <Brand />
         <Text style={page.title}>Complete Your Account</Text>
-        <Text style={page.subtitle}>Choose a username and password to finish setting up Rocket.</Text>
-        {!googleAccount ? (
-          <View style={page.form}>
-            <Text accessibilityRole="alert" style={page.error}>{error}</Text>
-          </View>
-        ) : (
-          <View style={page.form}>
-            <Text style={page.label}>Google email</Text>
-            <Text accessibilityLabel="Google email, read only" style={page.email}>{user?.email ?? ''}</Text>
-            <Field autoCapitalize="none" label="Choose Username" onChangeText={(value) => setUsername(value.toLowerCase())} placeholder="your.username" value={username} />
-            <Field autoCapitalize="none" label="Create Password" onChangeText={setPassword} placeholder="At least 8 characters" secureTextEntry showPasswordToggle value={password} />
-            <Field autoCapitalize="none" label="Confirm Password" onChangeText={setConfirmPassword} placeholder="Re-enter your password" secureTextEntry showPasswordToggle value={confirmPassword} />
-            {error ? <Text accessibilityRole="alert" style={page.error}>{error}</Text> : null}
-            <PrimaryButton disabled={submitting} label={submitting ? 'Creating your account...' : 'Create My Account'} onPress={() => void handleCreateAccount()} />
-          </View>
-        )}
+        <Text style={page.subtitle}>
+          {isGoogleUser
+            ? 'Choose a username and optional password to finish setting up Rocket.'
+            : 'Choose a unique username to finish setting up Rocket.'}
+        </Text>
+        <View style={page.form}>
+          <Text style={page.label}>{isGoogleUser ? 'Google email' : 'Account email'}</Text>
+          <Text accessibilityLabel="Account email, read only" style={page.email}>{user?.email ?? ''}</Text>
+          <Field
+            autoCapitalize="none"
+            label="Choose Username"
+            onChangeText={(value) => setUsername(value.toLowerCase().trim())}
+            placeholder="your.username"
+            value={username}
+          />
+          {isGoogleUser ? (
+            <>
+              <Field
+                autoCapitalize="none"
+                label="Create Password (Optional)"
+                onChangeText={setPassword}
+                placeholder="At least 8 characters"
+                secureTextEntry
+                showPasswordToggle
+                value={password}
+              />
+              {password ? (
+                <Field
+                  autoCapitalize="none"
+                  label="Confirm Password"
+                  onChangeText={setConfirmPassword}
+                  placeholder="Re-enter your password"
+                  secureTextEntry
+                  showPasswordToggle
+                  value={confirmPassword}
+                />
+              ) : null}
+            </>
+          ) : null}
+          {error ? <Text accessibilityRole="alert" style={page.error}>{error}</Text> : null}
+          <PrimaryButton
+            disabled={submitting}
+            label={submitting ? 'Creating your account...' : 'Create My Account'}
+            onPress={() => void handleCreateAccount()}
+          />
+        </View>
         <Pressable disabled={submitting} onPress={() => void handleSignOut()} style={page.signOut}>
           <Text style={page.signOutText}>Sign out</Text>
         </Pressable>

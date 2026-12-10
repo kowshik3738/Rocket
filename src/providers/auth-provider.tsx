@@ -1,4 +1,5 @@
 import {
+    createUserWithEmailAndPassword,
     EmailAuthProvider,
     GoogleAuthProvider,
     linkWithCredential,
@@ -54,8 +55,10 @@ type AuthContextValue = {
   profileError: string | null;
   loading: boolean;
   signIn: (identifier: string, password: string) => Promise<void>;
+  signUp: (email: string, password: string) => Promise<void>;
   signInWithGoogle: () => Promise<'cancelled' | 'profile-missing' | 'complete'>;
-  completeGoogleAccount: (username: string, password: string) => Promise<void>;
+  completeAccount: (username: string, password?: string) => Promise<void>;
+  completeGoogleAccount: (username: string, password?: string) => Promise<void>;
   refreshVerificationStatus: () => Promise<boolean>;
   getVerificationResendCooldown: () => Promise<number>;
   resendVerificationEmail: (email?: string, password?: string) => Promise<void>;
@@ -357,69 +360,110 @@ export function AuthProvider({ children }: PropsWithChildren) {
           throw new Error(getAuthErrorMessage(error));
         }
       },
-      completeGoogleAccount: async (username, password) => {
+      signUp: async (email, password) => {
+        const normalizedEmail = email.trim();
+        if (!EMAIL_PATTERN.test(normalizedEmail)) {
+          throw new Error('Enter a valid email address.');
+        }
+        if (password.length < 8) {
+          throw new Error('Choose a password with at least 8 characters.');
+        }
+        try {
+          const credential = await createUserWithEmailAndPassword(auth, normalizedEmail, password);
+          try {
+            await sendEmailVerification(credential.user);
+          } catch (verifyError) {
+            console.warn('[Rocket auth] could not send initial verification email', verifyError);
+          }
+          setVerificationUser(credential.user);
+          setVerificationError(null);
+        } catch (error) {
+          throw new Error(getAuthErrorMessage(error));
+        }
+      },
+      completeAccount: async (username, password) => {
         const currentUser = auth.currentUser;
         if (!currentUser || !user || currentUser.uid !== user.uid || !currentUser.email) {
-          throw new Error('Your Google session has expired. Sign in again to continue.');
+          throw new Error('Your session has expired. Sign in again to continue.');
         }
         if (!currentUser.emailVerified) {
           throw new Error('Verify your email before completing your account.');
-        }
-        if (!currentUser.providerData.some((provider) => provider.providerId === GoogleAuthProvider.PROVIDER_ID)) {
-          throw new Error('Account setup must be completed with the Google account used to sign in.');
         }
         const usernameError = validateUsername(username);
         if (usernameError) {
           throw new Error(usernameError);
         }
-        if (password.length < 8) {
-          throw new Error('Choose a password with at least 8 characters.');
+        if (!(await isUsernameAvailable(username))) {
+          throw new Error('That username is already taken. Try another one.');
+        }
+
+        const isGoogleUser = currentUser.providerData.some(
+          (provider) => provider.providerId === GoogleAuthProvider.PROVIDER_ID,
+        );
+        const passwordProviderAlreadyLinked = currentUser.providerData.some(
+          (provider) => provider.providerId === EmailAuthProvider.PROVIDER_ID,
+        );
+
+        // If this is a Google user and they supplied a password to enable email/password sign-in:
+        if (isGoogleUser && password && password.length >= 8 && !passwordProviderAlreadyLinked) {
+          const passwordCredential = EmailAuthProvider.credential(currentUser.email, password);
+          try {
+            await linkWithCredential(currentUser, passwordCredential);
+          } catch (linkError) {
+            if (!(linkError instanceof FirebaseError) || linkError.code !== 'auth/provider-already-linked') {
+              console.warn('[Rocket auth] could not link password credential during setup', linkError);
+            }
+          }
+        }
+
+        try {
+          const createdProfile = await createUserProfile(
+            currentUser,
+            currentUser.displayName || normalizeUsername(username),
+            username,
+          );
+          setProfile(createdProfile);
+          setProfileMissing(false);
+          setProfileError(null);
+        } catch (error) {
+          throw new Error(getAuthErrorMessage(error));
+        }
+      },
+      completeGoogleAccount: async (username, password) => {
+        const currentUser = auth.currentUser;
+        if (!currentUser || !user || currentUser.uid !== user.uid || !currentUser.email) {
+          throw new Error('Your session has expired. Sign in again to continue.');
+        }
+        if (!currentUser.emailVerified) {
+          throw new Error('Verify your email before completing your account.');
+        }
+        const usernameError = validateUsername(username);
+        if (usernameError) {
+          throw new Error(usernameError);
         }
         if (!(await isUsernameAvailable(username))) {
           throw new Error('That username is already taken. Try another one.');
         }
 
-        const passwordCredential = EmailAuthProvider.credential(currentUser.email, password);
+        const isGoogleUser = currentUser.providerData.some(
+          (provider) => provider.providerId === GoogleAuthProvider.PROVIDER_ID,
+        );
         const passwordProviderAlreadyLinked = currentUser.providerData.some(
           (provider) => provider.providerId === EmailAuthProvider.PROVIDER_ID,
         );
 
-        try {
-          if (passwordProviderAlreadyLinked) {
-            await reauthenticateWithCredential(currentUser, passwordCredential);
-          } else {
-            try {
-              await linkWithCredential(currentUser, passwordCredential);
-            } catch (linkError) {
-              if (!(linkError instanceof FirebaseError) || linkError.code !== 'auth/requires-recent-login') {
-                if (linkError instanceof FirebaseError && linkError.code === 'auth/provider-already-linked') {
-                  await reauthenticateWithCredential(currentUser, passwordCredential);
-                } else {
-                  throw linkError;
-                }
-              } else {
-                if (!GOOGLE_WEB_CLIENT_ID) {
-                  throw new Error('Google reauthentication is not configured for this preview environment.');
-                }
-                if (!(await GoogleSignin.hasPlayServices({ showPlayServicesUpdateDialog: true }))) {
-                  throw new Error('Google Play services are unavailable. Update them and try again.');
-                }
-                const googleResponse = await GoogleSignin.signIn();
-                if (googleResponse.type === 'cancelled') {
-                  throw new Error('Google reauthentication was cancelled.');
-                }
-                if (!googleResponse.data.idToken) {
-                  throw new Error('Google did not return an ID token. Try again.');
-                }
-                await reauthenticateWithCredential(
-                  currentUser,
-                  GoogleAuthProvider.credential(googleResponse.data.idToken),
-                );
-                await linkWithCredential(currentUser, passwordCredential);
-              }
+        if (isGoogleUser && password && password.length >= 8 && !passwordProviderAlreadyLinked) {
+          const passwordCredential = EmailAuthProvider.credential(currentUser.email, password);
+          try {
+            await linkWithCredential(currentUser, passwordCredential);
+          } catch (linkError) {
+            if (!(linkError instanceof FirebaseError) || linkError.code !== 'auth/provider-already-linked') {
+              console.warn('[Rocket auth] could not link password credential during setup', linkError);
             }
           }
+        }
 
+        try {
           const createdProfile = await createUserProfile(
             currentUser,
             currentUser.displayName || normalizeUsername(username),

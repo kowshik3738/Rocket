@@ -22,6 +22,7 @@ import {
   useAudioRecorder,
 } from 'expo-audio';
 import { File } from 'expo-file-system';
+import * as FileSystemLegacy from 'expo-file-system/legacy';
 import { getCallState, subscribeToCallState } from '@/services/call-service';
 import { getVideoCallState, subscribeToVideoCallState } from '@/services/video-call-service';
 import { useRocketTheme } from '@/design-system';
@@ -221,7 +222,15 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
     if (!uri) return;
     try {
       const file = new File(uri);
-      if (file.exists) file.delete();
+      if (file.exists) {
+        file.delete();
+        return;
+      }
+    } catch {
+      // Fallback to legacy deleteAsync if File API throws on platform URI
+    }
+    try {
+      await FileSystemLegacy.deleteAsync(uri, { idempotent: true });
     } catch (error) {
       console.error('[Rocket voice recorder] temporary file cleanup failed', safeErrorDetails(error));
     }
@@ -417,6 +426,11 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
       transitionTo('locked');
     } else {
       const elapsedMs = Date.now() - recordingStartedAtRef.current;
+      if (elapsedMs < 350) {
+        // Quick tap: seamlessly switch to locked hands-free recording
+        transitionTo('locked');
+        return;
+      }
       if (elapsedMs < MIN_RECORDING_MS) {
         await new Promise((resolve) => setTimeout(resolve, MIN_RECORDING_MS - elapsedMs));
       }
@@ -653,14 +667,32 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
 
       <View style={styles.micTouchTarget}>
         {isLocked ? (
-          <RocketIconButton
-            accessibilityLabel="Stop recording and preview"
-            disabled={disabled}
-            glyph="■"
-            onPress={() => void stopAndPreview(false)}
-            size="md"
-            variant="accent"
-          />
+          <View style={styles.previewActions}>
+            <RocketIconButton
+              accessibilityLabel="Cancel voice message"
+              disabled={disabled}
+              glyph="×"
+              onPress={() => void cancelRecording()}
+              size="md"
+              variant="ghost"
+            />
+            <RocketIconButton
+              accessibilityLabel="Stop recording and preview"
+              disabled={disabled}
+              glyph="■"
+              onPress={() => void stopAndPreview(false)}
+              size="md"
+              variant="filled"
+            />
+            <RocketIconButton
+              accessibilityLabel="Send voice message"
+              disabled={disabled}
+              glyph="↑"
+              onPress={() => void stopAndPreview(true)}
+              size="md"
+              variant="accent"
+            />
+          </View>
         ) : hasPreview ? (
           <View style={styles.previewActions}>
             <RocketIconButton
@@ -670,8 +702,14 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
               onPress={() => {
                   const player = previewPlayerRef.current;
                   if (!player) return;
-                  if (player.playing) player.pause();
-                  else player.play();
+                  if (player.playing) {
+                    player.pause();
+                  } else {
+                    if (player.currentStatus?.didJustFinish || (player.duration > 0 && player.currentTime >= player.duration - 0.15)) {
+                      void player.seekTo(0);
+                    }
+                    player.play();
+                  }
               }}
               size="md"
               variant="filled"
@@ -688,7 +726,13 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
               accessibilityLabel={isSending ? 'Sending voice message' : 'Send voice message'}
               disabled={isSending || disabled}
               glyph={isSending ? '…' : '↑'}
-              onPress={() => void sendPreview()}
+              onPress={() => {
+                if (stateRef.current === 'locked' || stateRef.current === 'recording') {
+                  void stopAndPreview(true);
+                } else {
+                  void sendPreview();
+                }
+              }}
               size="md"
               variant="accent"
             />
@@ -696,22 +740,24 @@ export function RocketVoiceRecorder({ onSend, onActiveChange, disabled = false }
         ) : (
           <GestureDetector gesture={recordingGesture}>
             <View style={styles.gestureTarget}>
-              <RocketIconButton
-                accessibilityHint="Press and hold to record. Release to send. Slide left to cancel or up to lock."
-                accessibilityLabel={
-                  isPreparing
-                    ? 'Preparing microphone'
-                    : recorderState === 'error'
-                      ? 'Retry voice recording'
-                      : isRecording
-                        ? 'Recording voice message'
-                        : 'Record voice message'
-                }
-                disabled={disabled || isPreparing || recorderState === 'stopping'}
-                glyph={isPreparing ? '…' : isRecording ? '●' : recorderState === 'error' ? '↻' : '🎙'}
-                size="md"
-                variant={isRecording || recorderState === 'error' ? 'accent' : 'filled'}
-              />
+              <View pointerEvents="none">
+                <RocketIconButton
+                  accessibilityHint="Press and hold to record. Release to send. Slide left to cancel or up to lock. Tap to record hands-free."
+                  accessibilityLabel={
+                    isPreparing
+                      ? 'Preparing microphone'
+                      : recorderState === 'error'
+                        ? 'Retry voice recording'
+                        : isRecording
+                          ? 'Recording voice message'
+                          : 'Record voice message'
+                  }
+                  disabled={disabled || isPreparing || recorderState === 'stopping'}
+                  glyph={isPreparing ? '…' : isRecording ? '●' : recorderState === 'error' ? '↻' : '🎙'}
+                  size="md"
+                  variant={isRecording || recorderState === 'error' ? 'accent' : 'filled'}
+                />
+              </View>
             </View>
           </GestureDetector>
         )}

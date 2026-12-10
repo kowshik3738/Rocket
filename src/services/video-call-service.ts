@@ -39,8 +39,8 @@ const STUN_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 const TERMINAL_PHASES = new Set<VideoCallPhase>(['cancelled', 'declined', 'failed', 'ended']);
-const TERMINAL_HISTORY_READ_ATTEMPTS = 3;
-const TERMINAL_HISTORY_RETRY_DELAY_MS = 200;
+const TERMINAL_HISTORY_READ_ATTEMPTS = 8;
+const TERMINAL_HISTORY_RETRY_DELAY_MS = 350;
 const CONNECTION_TIMEOUT_MS = 25_000;
 
 export type VideoCallPhase = 'ringing' | 'accepted' | 'cancelled' | 'declined' | 'failed' | 'ended';
@@ -965,6 +965,12 @@ export async function acceptVideoCall(callId: string, calleeId: string): Promise
       answerSdp: answer.sdp ?? '',
       answeredAt: serverTimestamp(),
     });
+    session.call = {
+      ...session.call,
+      phase: 'accepted',
+      answerType: 'answer',
+      answerSdp: answer.sdp ?? '',
+    };
 
     await flushLocalCandidates(session);
     publish(session);
@@ -1026,7 +1032,7 @@ export async function endActiveVideoCall(): Promise<void> {
     return declineVideoCall(session.callId, session.userId);
   }
 
-  if (!session.hasConnected) {
+  if (!session.hasConnected && session.call.phase !== 'accepted') {
     await failConnection(session);
     disposeSession();
     return;

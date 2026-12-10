@@ -35,6 +35,7 @@ import { RocketText } from './RocketText';
 export interface RocketPostCardProps {
   post: Post;
   style?: StyleProp<ViewStyle>;
+  onSaveChange?: (postId: string, saved: boolean) => void;
 }
 
 function formatPostTime(timestamp: Timestamp | null): string {
@@ -54,7 +55,7 @@ function formatPostTime(timestamp: Timestamp | null): string {
   });
 }
 
-export function RocketPostCard({ post, style }: RocketPostCardProps) {
+export function RocketPostCard({ post, style, onSaveChange }: RocketPostCardProps) {
   const { user } = useAuth();
   const { colors } = useRocketTheme();
   const reducedMotion = useReducedMotion();
@@ -142,6 +143,7 @@ export function RocketPostCard({ post, style }: RocketPostCardProps) {
         `@rocket_saved_posts_${user.uid}`,
         JSON.stringify(ids)
       );
+      onSaveChange?.(post.postId, nextSaved);
     } catch (saveErr) {
       console.warn('Failed to save bookmark state', saveErr);
     }

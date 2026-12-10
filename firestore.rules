@@ -1497,5 +1497,188 @@ service cloud.firestore {
         allow delete: if false;
       }
     }
+
+    match /watchRooms/{roomId} {
+      function isValidPlaybackState(ps) {
+        return ps is map
+          && ps.keys().hasOnly(['isPlaying', 'currentTime', 'playbackRate', 'updatedAt', 'updatedBy'])
+          && ps.keys().hasAll(['isPlaying', 'currentTime', 'playbackRate', 'updatedAt', 'updatedBy'])
+          && ps.isPlaying is bool
+          && ps.currentTime is number
+          && ps.playbackRate is number
+          && ps.updatedAt is timestamp
+          && ps.updatedBy is string
+          && ps.updatedBy.size() <= 128;
+      }
+
+      function isValidWatchRoom(data) {
+        return data.keys().hasAll([
+            'id', 'title', 'hostUid', 'hostName', 'sourceType',
+            'mediaUrl', 'playbackState', 'controllerMode',
+            'participantUids', 'invitedUids', 'createdAt', 'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'id', 'title', 'hostUid', 'hostName', 'hostPhotoUrl',
+            'sourceType', 'mediaUrl', 'mediaTitle', 'playbackState',
+            'controllerMode', 'participantUids', 'invitedUids',
+            'createdAt', 'updatedAt', 'isCallActive'
+          ])
+          && data.id is string
+          && data.title is string
+          && data.title.size() <= 100
+          && data.hostUid is string
+          && data.hostName is string
+          && data.hostName.size() <= 100
+          && (!data.keys().hasAny(['hostPhotoUrl'])
+            || data.hostPhotoUrl == null
+            || (data.hostPhotoUrl is string && data.hostPhotoUrl.size() <= 2000))
+          && data.sourceType in ['youtube', 'drive', 'local_file', 'video_url', 'netflix', 'prime', 'hotstar']
+          && data.mediaUrl is string
+          && data.mediaUrl.size() <= 2000
+          && (!data.keys().hasAny(['mediaTitle'])
+            || data.mediaTitle == null
+            || (data.mediaTitle is string && data.mediaTitle.size() <= 200))
+          && isValidPlaybackState(data.playbackState)
+          && data.controllerMode in ['host_only', 'everyone']
+          && data.participantUids is list
+          && data.participantUids.size() <= 50
+          && data.invitedUids is list
+          && data.invitedUids.size() <= 100
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp
+          && (!data.keys().hasAny(['isCallActive']) || data.isCallActive is bool);
+      }
+
+      allow read: if request.auth != null;
+
+      allow create: if request.auth != null
+        && request.resource.data.id == roomId
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.participantUids.hasAll([request.auth.uid])
+        && request.resource.data.createdAt is timestamp
+        && isValidWatchRoom(request.resource.data);
+
+      allow update: if request.auth != null
+        && (
+          resource.data.hostUid == request.auth.uid
+          || (resource.data.participantUids.hasAny([request.auth.uid]) || request.resource.data.participantUids.hasAny([request.auth.uid]))
+        )
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.hostUid == resource.data.hostUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && isValidWatchRoom(request.resource.data);
+
+      allow delete: if request.auth != null && resource.data.hostUid == request.auth.uid;
+
+      match /messages/{messageId} {
+        function isValidWatchRoomMessage(data) {
+          return data.keys().hasAll(['senderUid', 'senderName', 'type', 'createdAt'])
+            && data.keys().hasOnly(['senderUid', 'senderName', 'senderPhotoUrl', 'text', 'reaction', 'type', 'createdAt'])
+            && data.senderUid is string
+            && data.senderUid.size() > 0
+            && data.senderUid.size() <= 128
+            && data.senderName is string
+            && data.senderName.size() <= 100
+            && (!data.keys().hasAny(['senderPhotoUrl'])
+              || data.senderPhotoUrl == null
+              || (data.senderPhotoUrl is string && data.senderPhotoUrl.size() <= 2000))
+            && (!data.keys().hasAny(['text'])
+              || data.text == null
+              || (data.text is string && data.text.size() <= 1000))
+            && (!data.keys().hasAny(['reaction'])
+              || data.reaction == null
+              || (data.reaction is string && data.reaction.size() <= 100))
+            && data.type in ['text', 'reaction', 'system']
+            && data.createdAt is timestamp;
+        }
+
+        allow read: if request.auth != null;
+
+        allow create: if request.auth != null
+          && (request.resource.data.senderUid == request.auth.uid || request.resource.data.type == 'system')
+          && request.resource.data.createdAt is timestamp
+          && isValidWatchRoomMessage(request.resource.data);
+
+        allow update: if false;
+
+        allow delete: if request.auth != null
+          && (resource.data.senderUid == request.auth.uid
+            || (exists(/databases/$(database)/documents/watchRooms/$(roomId))
+              && get(/databases/$(database)/documents/watchRooms/$(roomId)).data.hostUid == request.auth.uid));
+      }
+
+      match /voicePeers/{peerUid} {
+        function isValidVoicePeer(data) {
+          return data.keys().hasAll([
+              'uid', 'displayName', 'audioEnabled', 'videoEnabled', 'joinedAt', 'updatedAt'
+            ])
+            && data.keys().hasOnly([
+              'uid', 'displayName', 'photoUrl', 'audioEnabled', 'videoEnabled', 'joinedAt', 'updatedAt'
+            ])
+            && data.uid is string
+            && data.uid == request.auth.uid
+            && data.displayName is string
+            && data.displayName.size() > 0
+            && data.displayName.size() <= 100
+            && (!data.keys().hasAny(['photoUrl'])
+              || data.photoUrl == null
+              || (data.photoUrl is string && data.photoUrl.size() <= 2000))
+            && data.audioEnabled is bool
+            && data.videoEnabled is bool
+            && data.joinedAt is timestamp
+            && data.updatedAt is timestamp;
+        }
+
+        allow read: if request.auth != null;
+
+        allow create: if request.auth != null
+          && request.auth.uid == peerUid
+          && exists(/databases/$(database)/documents/watchRooms/$(roomId))
+          && isValidVoicePeer(request.resource.data);
+
+        allow update: if request.auth != null
+          && request.auth.uid == peerUid
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.joinedAt == resource.data.joinedAt
+          && isValidVoicePeer(request.resource.data);
+
+        allow delete: if request.auth != null
+          && (request.auth.uid == peerUid
+            || (exists(/databases/$(database)/documents/watchRooms/$(roomId))
+              && get(/databases/$(database)/documents/watchRooms/$(roomId)).data.hostUid == request.auth.uid));
+      }
+
+      match /signals/{signalId} {
+        function isValidWatchSignal(data) {
+          return data.keys().hasAll(['fromUid', 'toUid', 'type', 'payload', 'createdAt'])
+            && data.keys().hasOnly(['fromUid', 'toUid', 'type', 'payload', 'createdAt'])
+            && data.fromUid is string
+            && data.fromUid == request.auth.uid
+            && data.toUid is string
+            && data.toUid.size() > 0
+            && data.toUid.size() <= 128
+            && data.toUid != data.fromUid
+            && data.type in ['offer', 'answer', 'candidate']
+            && data.payload is map
+            && data.payload.keys().size() <= 10
+            && data.createdAt is timestamp;
+        }
+
+        allow read: if request.auth != null
+          && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+
+        allow create: if request.auth != null
+          && exists(/databases/$(database)/documents/watchRooms/$(roomId))
+          && isValidWatchSignal(request.resource.data);
+
+        allow update: if false;
+
+        allow delete: if request.auth != null
+          && (resource.data.toUid == request.auth.uid
+            || resource.data.fromUid == request.auth.uid
+            || (exists(/databases/$(database)/documents/watchRooms/$(roomId))
+              && get(/databases/$(database)/documents/watchRooms/$(roomId)).data.hostUid == request.auth.uid));
+      }
+    }
   }
 }

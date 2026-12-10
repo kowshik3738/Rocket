@@ -98,8 +98,7 @@ export default function StoryCreateScreen() {
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images', 'videos'],
         allowsEditing: false,
-        base64: true,
-        quality: 0.85,
+        quality: 0.7,
         selectionLimit: 1,
       });
 

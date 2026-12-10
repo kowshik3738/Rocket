@@ -13,5 +13,20 @@
       "binding": "MEDIA_BUCKET",
       "bucket_name": "rocket-media"
     }
-  ]
+  ],
+  "env": {
+    "preview": {
+      "name": "rocket-media-api-preview",
+      "vars": {
+        "FIREBASE_PROJECT_ID": "rocket-preview",
+        "DISABLE_UPLOADS": "false"
+      },
+      "r2_buckets": [
+        {
+          "binding": "MEDIA_BUCKET",
+          "bucket_name": "rocket-media-preview"
+        }
+      ]
+    }
+  }
 }
