@@ -1,0 +1,67 @@
+@import "tailwindcss";
+
+:root {
+  --rk-bg: #080A11;
+  --rk-surface: #111625;
+  --rk-surface-secondary: #182033;
+  --rk-surface-tertiary: #232E47;
+  --rk-surface-selected: #1C2337;
+  --rk-border: #1E283D;
+  --rk-border-subtle: #151D2D;
+  --rk-accent: #7052FF;
+  --rk-accent-pressed: #5F40F5;
+  --rk-accent-subtle: rgba(112, 82, 255, 0.16);
+  --rk-secondary: #38BDF8;
+  --rk-secondary-subtle: rgba(56, 189, 248, 0.16);
+  --rk-highlight: #FF3E83;
+  --rk-highlight-subtle: rgba(255, 62, 131, 0.16);
+  --rk-text: #F8FAFC;
+  --rk-text-secondary: #94A3B8;
+  --rk-text-muted: #64748B;
+  --rk-success: #10B981;
+  --rk-warning: #F59E0B;
+  --rk-error: #EF4444;
+  --rk-dock-bg: rgba(17, 22, 37, 0.94);
+  --rk-dock-border: rgba(112, 82, 255, 0.25);
+}
+
+html.light {
+  --rk-bg: #F8FAFC;
+  --rk-surface: #FFFFFF;
+  --rk-surface-secondary: #F1F5F9;
+  --rk-surface-tertiary: #E2E8F0;
+  --rk-surface-selected: #EDE9FE;
+  --rk-border: #E2E8F0;
+  --rk-border-subtle: #E2E8F0;
+  --rk-accent: #6344EE;
+  --rk-accent-pressed: #5132DC;
+  --rk-accent-subtle: rgba(99, 68, 238, 0.12);
+  --rk-secondary: #0284C7;
+  --rk-secondary-subtle: rgba(2, 132, 199, 0.12);
+  --rk-highlight: #E11D48;
+  --rk-highlight-subtle: rgba(225, 29, 72, 0.12);
+  --rk-text: #0F172A;
+  --rk-text-secondary: #475569;
+  --rk-text-muted: #64748B;
+  --rk-success: #059669;
+  --rk-warning: #D97706;
+  --rk-error: #DC2626;
+  --rk-dock-bg: rgba(255, 255, 255, 0.94);
+  --rk-dock-border: rgba(99, 68, 238, 0.22);
+}
+
+body {
+  background-color: var(--rk-bg);
+  color: var(--rk-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  overflow-x: hidden;
+}
+
+/* Hide scrollbars on horizontal rails */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

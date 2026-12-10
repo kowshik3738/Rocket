@@ -1,0 +1,456 @@
+import React, { useMemo, useRef, useState } from 'react';
+import { Heart, Plus, Send, Sparkles, Star } from 'lucide-react';
+import { useRocket } from '../store';
+import { formatRelativeTime, Story, StoryTheme, StoryTier } from '../types';
+import { PostCard } from '../components/PostCard';
+import { ModalShell, RocketAvatar, RocketBrand } from '../components/ui';
+
+const STORY_THEMES: Record<StoryTheme, { label: string; gradient: string }> = {
+  classic: {
+    label: 'Cosmic',
+    gradient: 'linear-gradient(135deg, #1E1B4B 0%, #7052FF 100%)',
+  },
+  neon: {
+    label: 'Neon Spark',
+    gradient: 'linear-gradient(135deg, #7052FF 0%, #FF3E83 100%)',
+  },
+  modern: {
+    label: 'Orbit Blue',
+    gradient: 'linear-gradient(135deg, #0F172A 0%, #38BDF8 100%)',
+  },
+  mono: {
+    label: 'Obsidian',
+    gradient: 'linear-gradient(135deg, #111625 0%, #232E47 100%)',
+  },
+};
+
+export function HomeScreen({
+  onOpenChats,
+  onOpenFriends,
+  onOpenCreatePost,
+  onOpenDirectChat,
+}: {
+  onOpenChats: () => void;
+  onOpenFriends: () => void;
+  onOpenCreatePost: () => void;
+  onOpenDirectChat: (uid: string) => void;
+}) {
+  const {
+    currentUser,
+    users,
+    friendIds,
+    incomingRequestIds,
+    posts,
+    stories,
+    createStory,
+    markStoryViewed,
+    sendDirectMessage,
+    openOrCreateConversation,
+    showToast,
+  } = useRocket();
+
+  const topRef = useRef<HTMLDivElement>(null);
+  const [activeStory, setActiveStory] = useState<Story | null>(null);
+  const [storyReply, setStoryReply] = useState('');
+  const [createStoryOpen, setCreateStoryOpen] = useState(false);
+  const [storyText, setStoryText] = useState('');
+  const [storyTheme, setStoryTheme] = useState<StoryTheme>('neon');
+  const [storyTier, setStoryTier] = useState<StoryTier>('friends');
+
+  const visibleAuthorUids = useMemo(
+    () => new Set([currentUser.uid, ...friendIds]),
+    [currentUser.uid, friendIds],
+  );
+
+  const feedPosts = useMemo(
+    () =>
+      posts
+        .filter((p) => visibleAuthorUids.has(p.authorUid))
+        .sort((a, b) => b.createdAt - a.createdAt),
+    [posts, visibleAuthorUids],
+  );
+
+  const storyGroups = useMemo(() => {
+    const byAuthor = new Map<string, Story[]>();
+    for (const s of stories) {
+      if (!visibleAuthorUids.has(s.authorUid)) continue;
+      const list = byAuthor.get(s.authorUid) || [];
+      list.push(s);
+      byAuthor.set(s.authorUid, list);
+    }
+    return Array.from(byAuthor.entries()).map(([uid, items]) => ({
+      uid,
+      user: users[uid],
+      latest: items[0],
+      hasUnviewed: items.some((i) => !i.viewedByMe),
+    }));
+  }, [stories, users, visibleAuthorUids]);
+
+  const handleOpenStory = (story: Story) => {
+    markStoryViewed(story.id);
+    setActiveStory(story);
+    setStoryReply('');
+  };
+
+  const handleCreateStory = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!storyText.trim()) return;
+    createStory(storyText, storyTheme, storyTier);
+    setStoryText('');
+    setCreateStoryOpen(false);
+  };
+
+  const handleSendStoryReply = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeStory || !storyReply.trim()) return;
+    if (activeStory.authorUid === currentUser.uid) {
+      setStoryReply('');
+      return;
+    }
+    const convId = openOrCreateConversation(activeStory.authorUid);
+    sendDirectMessage(convId, `Replied to your story: "${storyReply.trim()}"`);
+    showToast('Reply sent');
+    setStoryReply('');
+    setActiveStory(null);
+  };
+
+  return (
+    <div ref={topRef} className="pb-28">
+      {/* Top Bar */}
+      <header
+        className="sticky top-0 z-20 flex items-center justify-between px-4 py-3 backdrop-blur-md border-b"
+        style={{
+          backgroundColor: 'color-mix(in srgb, var(--rk-bg) 88%, transparent)',
+          borderColor: 'var(--rk-border-subtle)',
+        }}
+      >
+        <RocketBrand
+          compact
+          showSpark
+          onClick={() => topRef.current?.scrollIntoView({ behavior: 'smooth' })}
+        />
+
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onOpenFriends}
+            aria-label="Activity and friend requests"
+            className="relative w-9 h-9 rounded-full border flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+            style={{
+              backgroundColor: 'var(--rk-surface-secondary)',
+              borderColor: 'var(--rk-border-subtle)',
+              color: 'var(--rk-text)',
+            }}
+          >
+            <Heart size={18} />
+            {incomingRequestIds.length > 0 ? (
+              <span
+                className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full text-[10px] font-bold text-white flex items-center justify-center"
+                style={{ backgroundColor: 'var(--rk-highlight)' }}
+              >
+                {incomingRequestIds.length}
+              </span>
+            ) : null}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenChats}
+            aria-label="Direct messages"
+            className="w-9 h-9 rounded-full border flex items-center justify-center cursor-pointer transition-transform active:scale-95"
+            style={{
+              backgroundColor: 'var(--rk-surface-secondary)',
+              borderColor: 'var(--rk-border-subtle)',
+              color: 'var(--rk-text)',
+            }}
+          >
+            <Send size={17} />
+          </button>
+        </div>
+      </header>
+
+      {/* Stories Rail */}
+      <section
+        className="px-4 py-3.5 border-b overflow-x-auto no-scrollbar"
+        style={{ borderColor: 'var(--rk-border-subtle)' }}
+      >
+        <div className="flex items-center gap-4 min-w-max">
+          {/* Add Story */}
+          <button
+            type="button"
+            onClick={() => setCreateStoryOpen(true)}
+            className="flex flex-col items-center gap-1.5 w-16 cursor-pointer group"
+          >
+            <div className="relative">
+              <RocketAvatar
+                uid={currentUser.uid}
+                name={currentUser.displayName}
+                photoUrl={currentUser.photoUrl}
+                size={58}
+              />
+              <span
+                className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full border-2 flex items-center justify-center text-white"
+                style={{
+                  backgroundColor: 'var(--rk-accent)',
+                  borderColor: 'var(--rk-bg)',
+                }}
+              >
+                <Plus size={14} strokeWidth={3} />
+              </span>
+            </div>
+            <span
+              className="text-[11px] font-medium truncate w-full text-center"
+              style={{ color: 'var(--rk-text-secondary)' }}
+            >
+              Your story
+            </span>
+          </button>
+
+          {storyGroups.map(({ uid, user, latest, hasUnviewed }) => (
+            <button
+              key={uid}
+              type="button"
+              onClick={() => handleOpenStory(latest)}
+              className="flex flex-col items-center gap-1.5 w-16 cursor-pointer group"
+            >
+              <RocketAvatar
+                uid={uid}
+                name={user?.displayName || 'Friend'}
+                photoUrl={user?.photoUrl}
+                size={58}
+                orbitRing={hasUnviewed && latest.tier !== 'closeFriends'}
+                closeFriendRing={latest.tier === 'closeFriends'}
+              />
+              <span
+                className="text-[11px] font-medium truncate w-full text-center"
+                style={{ color: hasUnviewed ? 'var(--rk-text)' : 'var(--rk-text-muted)' }}
+              >
+                {uid === currentUser.uid ? 'You' : user?.displayName.split(' ')[0] || 'Friend'}
+              </span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Feed List */}
+      {feedPosts.length === 0 ? (
+        <div className="px-6 py-16 text-center space-y-4">
+          <div className="text-lg font-bold" style={{ color: 'var(--rk-text)' }}>
+            Your orbit is quiet
+          </div>
+          <p className="text-sm max-w-xs mx-auto" style={{ color: 'var(--rk-text-secondary)' }}>
+            Share a photo or thought, or connect with friends to see their updates here.
+          </p>
+          <div className="flex items-center justify-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={onOpenCreatePost}
+              className="px-5 py-2.5 rounded-full text-sm font-bold text-white cursor-pointer"
+              style={{ backgroundColor: 'var(--rk-accent)' }}
+            >
+              Share a post
+            </button>
+            <button
+              type="button"
+              onClick={onOpenFriends}
+              className="px-5 py-2.5 rounded-full text-sm font-semibold border cursor-pointer"
+              style={{
+                borderColor: 'var(--rk-border)',
+                color: 'var(--rk-text)',
+              }}
+            >
+              Find friends
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div>
+          {feedPosts.map((post) => (
+            <PostCard
+              key={post.postId}
+              post={post}
+              onSelectUser={(uid) => {
+                if (uid !== currentUser.uid) onOpenDirectChat(uid);
+              }}
+            />
+          ))}
+
+          <div className="flex items-center justify-center gap-2 py-8">
+            <Sparkles size={15} style={{ color: 'var(--rk-accent)' }} />
+            <span className="text-xs font-medium" style={{ color: 'var(--rk-text-muted)' }}>
+              You&apos;re all caught up in orbit
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Story Viewer Modal */}
+      {activeStory ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4"
+          onClick={() => setActiveStory(null)}
+        >
+          <div
+            className="w-full max-w-sm h-[640px] max-h-[86vh] rounded-3xl overflow-hidden flex flex-col justify-between p-5 relative shadow-2xl"
+            style={{ background: STORY_THEMES[activeStory.theme].gradient }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Progress & Header */}
+            <div className="space-y-3">
+              <div className="h-1 w-full rounded-full bg-white/30 overflow-hidden">
+                <div className="h-full w-full bg-white rounded-full" />
+              </div>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <RocketAvatar
+                    uid={activeStory.authorUid}
+                    name={users[activeStory.authorUid]?.displayName || 'Friend'}
+                    size={36}
+                  />
+                  <div>
+                    <div className="text-sm font-bold text-white flex items-center gap-1.5">
+                      {users[activeStory.authorUid]?.displayName || 'Friend'}
+                      {activeStory.tier === 'closeFriends' ? (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] px-2 py-0.5 rounded-full bg-[#10B981] text-white font-bold">
+                          <Star size={9} fill="currentColor" /> Close
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="text-[11px] text-white/75">
+                      {formatRelativeTime(activeStory.createdAt)}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveStory(null)}
+                  className="w-8 h-8 rounded-full bg-black/30 text-white text-sm font-bold cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 flex items-center justify-center px-4 text-center">
+              <p className="text-2xl font-extrabold text-white leading-snug drop-shadow">
+                {activeStory.text}
+              </p>
+            </div>
+
+            {/* Reply Input */}
+            {activeStory.authorUid !== currentUser.uid ? (
+              <form onSubmit={handleSendStoryReply} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={storyReply}
+                  onChange={(e) => setStoryReply(e.target.value)}
+                  placeholder={`Reply to ${users[activeStory.authorUid]?.displayName.split(' ')[0]}...`}
+                  className="flex-1 rounded-full bg-black/35 border border-white/25 px-4 py-2.5 text-sm text-white placeholder:text-white/70 outline-none"
+                />
+                <button
+                  type="submit"
+                  className="w-10 h-10 rounded-full bg-white text-[#080A11] flex items-center justify-center cursor-pointer"
+                >
+                  <Send size={16} />
+                </button>
+              </form>
+            ) : (
+              <div className="text-center text-xs text-white/75">
+                Shared with {activeStory.tier === 'closeFriends' ? 'Close Friends' : 'Your Orbit'}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Create Story Modal */}
+      <ModalShell
+        open={createStoryOpen}
+        onClose={() => setCreateStoryOpen(false)}
+        title="Add to your story"
+      >
+        <form onSubmit={handleCreateStory} className="p-5 space-y-4">
+          <div
+            className="rounded-2xl p-6 min-h-[200px] flex items-center justify-center"
+            style={{ background: STORY_THEMES[storyTheme].gradient }}
+          >
+            <textarea
+              value={storyText}
+              onChange={(e) => setStoryText(e.target.value.slice(0, 220))}
+              placeholder="Share a quick moment with your orbit..."
+              rows={3}
+              className="w-full bg-transparent text-center text-xl font-bold text-white placeholder:text-white/65 outline-none resize-none"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rk-text-muted)' }}>
+              Theme
+            </div>
+            <div className="grid grid-cols-4 gap-2">
+              {(Object.keys(STORY_THEMES) as StoryTheme[]).map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setStoryTheme(key)}
+                  className={`py-2 rounded-xl text-xs font-bold text-white cursor-pointer border-2 ${
+                    storyTheme === key ? 'border-white scale-[1.02]' : 'border-transparent opacity-80'
+                  }`}
+                  style={{ background: STORY_THEMES[key].gradient }}
+                >
+                  {STORY_THEMES[key].label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rk-text-muted)' }}>
+              Audience
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setStoryTier('friends')}
+                className="py-2.5 rounded-xl text-xs font-bold border cursor-pointer"
+                style={{
+                  backgroundColor:
+                    storyTier === 'friends' ? 'var(--rk-accent)' : 'var(--rk-surface-secondary)',
+                  borderColor:
+                    storyTier === 'friends' ? 'var(--rk-accent)' : 'var(--rk-border-subtle)',
+                  color: storyTier === 'friends' ? '#FFFFFF' : 'var(--rk-text-secondary)',
+                }}
+              >
+                Orbit Friends
+              </button>
+              <button
+                type="button"
+                onClick={() => setStoryTier('closeFriends')}
+                className="py-2.5 rounded-xl text-xs font-bold border cursor-pointer"
+                style={{
+                  backgroundColor:
+                    storyTier === 'closeFriends' ? '#10B981' : 'var(--rk-surface-secondary)',
+                  borderColor:
+                    storyTier === 'closeFriends' ? '#10B981' : 'var(--rk-border-subtle)',
+                  color: storyTier === 'closeFriends' ? '#FFFFFF' : 'var(--rk-text-secondary)',
+                }}
+              >
+                ★ Close Friends
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={!storyText.trim()}
+            className="w-full py-3 rounded-full text-sm font-bold text-white cursor-pointer disabled:opacity-40"
+            style={{ backgroundColor: 'var(--rk-accent)' }}
+          >
+            Share Story
+          </button>
+        </form>
+      </ModalShell>
+    </div>
+  );
+}
