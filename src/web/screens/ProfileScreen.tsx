@@ -449,7 +449,7 @@ export function ProfileScreen({
               {currentUser.accountPrivacy === 'private' ? (
                 <Lock size={12} style={{ color: 'var(--rk-accent)' }} />
               ) : (
-                <Globe size={12} style={{ color: 'var(--rk-accent)' }} />
+                <Globe size={12} style={{ color: '#10B981' }} />
               )}
               Account Privacy
             </div>
@@ -466,7 +466,7 @@ export function ProfileScreen({
                 borderColor:
                   currentUser.accountPrivacy === 'private'
                     ? 'var(--rk-accent)'
-                    : 'var(--rk-border-subtle)',
+                    : '#10B981',
               }}
             >
               <div className="min-w-0 space-y-0.5">
@@ -490,8 +490,8 @@ export function ProfileScreen({
                 </div>
                 <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
                   {currentUser.accountPrivacy === 'private'
-                    ? 'Private: People must send a friend request and wait for you to accept before connecting.'
-                    : 'Public: Anyone can become your friend directly without waiting for request approval.'}
+                    ? 'Private: People must send a friend request and wait for you to accept before connecting or seeing your posts.'
+                    : 'Public: Anyone can connect with you directly and view, like, and comment on your posts. Stories stay friends-only.'}
                 </p>
               </div>
               <div
@@ -500,7 +500,7 @@ export function ProfileScreen({
                   backgroundColor:
                     currentUser.accountPrivacy === 'private'
                       ? 'var(--rk-accent)'
-                      : 'rgba(148, 163, 184, 0.3)',
+                      : '#10B981',
                 }}
               >
                 <span

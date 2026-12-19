@@ -209,6 +209,155 @@ export interface IncomingWatchInvite {
   sourceType: WatchSourceType;
 }
 
+export type GameType = 'tictactoe' | 'connect4' | 'rps' | 'wordguess';
+export type RpsMove = 'rock' | 'paper' | 'scissors';
+
+export interface GamePlayer {
+  socketId: string;
+  uid: string;
+  displayName: string;
+  username: string;
+  seat: 0 | 1 | -1;
+}
+
+export interface GameChatMessage {
+  id: string;
+  senderUid: string;
+  senderName: string;
+  type: 'text' | 'system';
+  text: string;
+  createdAt: number;
+}
+
+export interface RpsRoundRecord {
+  round: number;
+  p0Move: RpsMove;
+  p1Move: RpsMove;
+  winnerSeat: 0 | 1 | 'draw';
+}
+
+export interface GameRoomSummary {
+  id: string;
+  code: string;
+  gameType: GameType;
+  title: string;
+  hostUid: string;
+  hostName: string;
+  status: 'waiting' | 'playing' | 'finished';
+  playerCount: number;
+  seatedCount: number;
+  scores: [number, number];
+  createdAt: number;
+}
+
+export interface TicTacToeState {
+  board: Array<0 | 1 | null>;
+  turnSeat: 0 | 1;
+  winnerSeat: 0 | 1 | 'draw' | null;
+  winLine: number[] | null;
+}
+
+export interface Connect4State {
+  // 6 rows x 7 cols = 42 cells, row-major (row 0 = top, row 5 = bottom)
+  board: Array<0 | 1 | null>;
+  turnSeat: 0 | 1;
+  winnerSeat: 0 | 1 | 'draw' | null;
+  winCells: number[] | null;
+  lastCell: number | null;
+}
+
+export interface RpsState {
+  round: number;
+  firstTo: number;
+  myLockedMove: RpsMove | null;
+  p0Locked: boolean;
+  p1Locked: boolean;
+  lastRound: RpsRoundRecord | null;
+  history: RpsRoundRecord[];
+  winnerSeat: 0 | 1 | null;
+}
+
+export interface WordGuessState {
+  setterSeat: 0 | 1;
+  phase: 'setting' | 'guessing' | 'won' | 'lost';
+  maskedWord: string;
+  wordLength: number;
+  hint: string;
+  guessedLetters: string[];
+  wrongCount: number;
+  maxWrong: number;
+  revealedWord: string | null;
+  winnerSeat: 0 | 1 | null;
+}
+
+export interface GameState {
+  id: string;
+  code: string;
+  gameType: GameType;
+  title: string;
+  hostUid: string;
+  hostName: string;
+  status: 'waiting' | 'playing' | 'finished';
+  players: GamePlayer[];
+  scores: [number, number];
+  startingSeat: 0 | 1;
+  invitedUids: string[];
+  messages: GameChatMessage[];
+  tictactoe?: TicTacToeState;
+  connect4?: Connect4State;
+  rps?: RpsState;
+  wordguess?: WordGuessState;
+  createdAt: number;
+}
+
+export interface IncomingGameInvite {
+  id: string;
+  gameId: string;
+  code: string;
+  gameType: GameType;
+  title: string;
+  hostName: string;
+}
+
+export interface GameMeta {
+  name: string;
+  shortName: string;
+  emoji: string;
+  accent: string;
+  description: string;
+}
+
+export const GAME_CONFIG: Record<GameType, GameMeta> = {
+  tictactoe: {
+    name: 'Tic Tac Toe',
+    shortName: 'X & O',
+    emoji: '❌',
+    accent: '#7052FF',
+    description: 'Classic 3×3 showdown — quick rounds with instant rematches.',
+  },
+  connect4: {
+    name: 'Connect 4',
+    shortName: '4 in a Row',
+    emoji: '🔴',
+    accent: '#38BDF8',
+    description: 'Drop discs on the 6×7 grid and line up four to win.',
+  },
+  rps: {
+    name: 'Rock Paper Scissors',
+    shortName: 'Best of 5',
+    emoji: '✊',
+    accent: '#FF3E83',
+    description: 'Secret simultaneous picks revealed together — first to 3 wins.',
+  },
+  wordguess: {
+    name: 'Word Guess',
+    shortName: 'Hangman',
+    emoji: '🔤',
+    accent: '#10B981',
+    description: 'Set a secret word with a hint and let your friend crack it.',
+  },
+};
+
 export interface WatchRoom {
   id: string;
   title: string;

@@ -12,10 +12,10 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
-  increment,
   limit,
   onSnapshot,
   orderBy,
@@ -63,22 +63,26 @@ interface PendingAuthUser {
   photoUrl: string;
 }
 
-interface PrivateInfoState {
-  email: string;
+interface LocalPrefs {
   theme: 'dark' | 'light';
   saveMediaToDevice: boolean;
   savedPostIds: string[];
-  closeFriendIds: string[];
   viewedStoryIds: string[];
-  chatPrefs: Record<string, ChatPref>;
+  deletedChatIds: string[];
 }
 
-interface FriendshipDoc {
+interface UserFriendDoc {
   id: string;
-  participants: string[];
-  requesterUid: string;
-  recipientUid: string;
-  status: 'pending' | 'accepted';
+  ownerId: string;
+  friendId: string;
+  requestId: string;
+}
+
+interface FriendRequestDoc {
+  id: string;
+  senderId: string;
+  recipientId: string;
+  status: 'pending' | 'accepted' | 'declined';
 }
 
 interface RawPostDoc {
@@ -86,12 +90,13 @@ interface RawPostDoc {
   authorUid: string;
   text: string;
   imageUrl: string | null;
-  likeCount: number;
   createdAt: number;
 }
 
 interface RawConversationDoc {
   id: string;
+  participantA: string;
+  participantB: string;
   otherUid: string;
   lastMessage: string;
   lastMessageAt: number;
@@ -104,6 +109,7 @@ interface RawGroupDoc {
   description: string;
   memberIds: string[];
   adminId: string;
+  adminIds: string[];
   lastMessage: string;
   lastMessageAt: number;
 }
@@ -119,32 +125,37 @@ const EMPTY_USER: UserProfile = {
   accountPrivacy: 'public',
 };
 
-const DEFAULT_PRIVATE_INFO: PrivateInfoState = {
-  email: '',
+const DEFAULT_LOCAL_PREFS: LocalPrefs = {
   theme: 'dark',
   saveMediaToDevice: false,
   savedPostIds: [],
-  closeFriendIds: [],
   viewedStoryIds: [],
-  chatPrefs: {},
+  deletedChatIds: [],
 };
 
+const ALLOWED_REACTION_EMOJIS = new Set(['❤️', '👍', '😂', '😮', '😢', '🔥']);
+const ALLOWED_PROFILE_PHOTO_RE =
+  /^(https:\/\/res\.cloudinary\.com\/cmpoe94k\/image\/upload\/[A-Za-z0-9_-][A-Za-z0-9_.-]*(\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*|https:\/\/rocket-media-api\.kkowshikreddy19\.workers\.dev\/media\/profile\/[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+)$/;
+const ALLOWED_STORY_IMAGE_RE =
+  /^(https:\/\/res\.cloudinary\.com\/cmpoe94k\/image\/upload\/.*|https:\/\/rocket-media-api\.kkowshikreddy19\.workers\.dev\/media\/.*)$/;
+
 function tsToMillis(val: unknown): number {
-  if (!val) return Date.now();
+  if (!val) return 0;
   if (val instanceof Timestamp) return val.toMillis();
-  if (typeof val === 'object' && val !== null && 'toMillis' in val && typeof (val as { toMillis: unknown }).toMillis === 'function') {
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'toMillis' in val &&
+    typeof (val as { toMillis: unknown }).toMillis === 'function'
+  ) {
     return (val as { toMillis: () => number }).toMillis();
   }
   if (typeof val === 'number' && Number.isFinite(val)) return val;
-  return Date.now();
+  return 0;
 }
 
-function makeFriendshipId(uidA: string, uidB: string): string {
-  return [uidA, uidB].sort().join('__');
-}
-
-function makeConversationId(uidA: string, uidB: string): string {
-  return `dm_${[uidA, uidB].sort().join('__')}`;
+function makeSortedPairId(uidA: string, uidB: string): string {
+  return uidA < uidB ? `${uidA}_${uidB}` : `${uidB}_${uidA}`;
 }
 
 function makeDocId(prefix: string): string {
@@ -152,20 +163,181 @@ function makeDocId(prefix: string): string {
   return `${prefix}_${Date.now()}_${rand}`;
 }
 
-function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessage {
+function toHttpsUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^https:\/\/\S+$/i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('/') && typeof window !== 'undefined') {
+    const abs = new URL(trimmed, window.location.origin).href;
+    if (/^https:\/\/\S+$/i.test(abs)) return abs;
+  }
+  return null;
+}
+
+function inferAttachmentKind(mimeType: string, name: string): ChatAttachment['kind'] {
+  const m = mimeType.toLowerCase();
+  if (m.startsWith('image/')) return 'image';
+  if (m.startsWith('video/')) return 'video';
+  if (m.startsWith('audio/')) return 'audio';
+  if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(name)) return 'image';
+  if (/\.(mp4|mov|webm|mkv)$/i.test(name)) return 'video';
+  if (/\.(mp3|wav|m4a|ogg|aac)$/i.test(name)) return 'audio';
+  return 'file';
+}
+
+function loadLocalPrefs(uid: string | null): LocalPrefs {
+  if (typeof localStorage === 'undefined') return DEFAULT_LOCAL_PREFS;
+  const savedTheme = localStorage.getItem('rocket_theme') === 'light' ? 'light' : 'dark';
+  if (!uid) return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme };
+  try {
+    const raw = localStorage.getItem(`rocket_prefs_${uid}`);
+    if (!raw) return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme };
+    const parsed = JSON.parse(raw) as Partial<LocalPrefs>;
+    return {
+      theme: parsed.theme === 'light' ? 'light' : savedTheme,
+      saveMediaToDevice: Boolean(parsed.saveMediaToDevice),
+      savedPostIds: Array.isArray(parsed.savedPostIds) ? parsed.savedPostIds.slice(0, 200) : [],
+      viewedStoryIds: Array.isArray(parsed.viewedStoryIds) ? parsed.viewedStoryIds.slice(0, 200) : [],
+      deletedChatIds: Array.isArray(parsed.deletedChatIds) ? parsed.deletedChatIds.slice(0, 200) : [],
+    };
+  } catch {
+    return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme };
+  }
+}
+
+function saveLocalPrefs(uid: string, prefs: LocalPrefs) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(`rocket_prefs_${uid}`, JSON.stringify(prefs));
+    localStorage.setItem('rocket_theme', prefs.theme);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function mapStoryDoc(id: string, data: Record<string, unknown>, viewedSet: Set<string>): Story {
+  const type = data.type === 'image' || data.type === 'video' ? 'image' : 'text';
+  const rawTheme = String(data.backgroundColor || data.theme || 'neon');
+  const theme = (['classic', 'modern', 'neon', 'mono'].includes(rawTheme)
+    ? rawTheme
+    : 'neon') as StoryTheme;
+  const tier: StoryTier = data.tier === 'closeFriends' ? 'closeFriends' : 'friends';
   return {
-    id: typeof data.id === 'string' ? data.id : id,
+    id,
+    authorUid: String(data.authorUid || ''),
+    type,
+    tier,
+    text: typeof data.text === 'string' && data.text ? data.text : null,
+    mediaUrl: typeof data.mediaUrl === 'string' && data.mediaUrl ? data.mediaUrl : null,
+    theme,
+    createdAt: tsToMillis(data.createdAt) || Date.now(),
+    viewedByMe: viewedSet.has(id),
+  };
+}
+
+function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessage {
+  const isDeleted = Boolean(data.deletedAt) || Boolean(data.deleted);
+
+  if (typeof data.callId === 'string' && data.callId) {
+    const callKind = data.callType === 'video' ? 'Video' : 'Voice';
+    const outcome =
+      typeof data.callOutcome === 'string' ? data.callOutcome : 'ended';
+    return {
+      id,
+      senderId: typeof data.callerId === 'string' ? data.callerId : '',
+      text: `${data.callType === 'video' ? '📹' : '📞'} ${callKind} call · ${outcome}`,
+      imageUrl: null,
+      attachment: null,
+      watchInvite: null,
+      replyTo: null,
+      reactions: {},
+      deleted: false,
+      createdAt: tsToMillis(data.createdAt) || tsToMillis(data.callEndedAt),
+    };
+  }
+
+  let attachment: ChatAttachment | null = null;
+  if (!isDeleted) {
+    if (typeof data.fileUrl === 'string' && data.fileUrl) {
+      const name = typeof data.fileName === 'string' && data.fileName ? data.fileName : 'File';
+      const mimeType =
+        typeof data.fileMimeType === 'string' && data.fileMimeType
+          ? data.fileMimeType
+          : 'application/octet-stream';
+      attachment = {
+        id: `att_${id}`,
+        url: data.fileUrl,
+        downloadUrl: data.fileUrl,
+        name,
+        size: typeof data.fileSize === 'number' ? data.fileSize : 0,
+        mimeType,
+        kind: inferAttachmentKind(mimeType, name),
+      };
+    } else if (typeof data.videoUrl === 'string' && data.videoUrl) {
+      attachment = {
+        id: `vid_${id}`,
+        url: data.videoUrl,
+        downloadUrl: data.videoUrl,
+        name: 'Video',
+        size: 0,
+        mimeType: 'video/mp4',
+        kind: 'video',
+      };
+    } else if (typeof data.audioUrl === 'string' && data.audioUrl) {
+      const durationMs = typeof data.audioDurationMs === 'number' ? data.audioDurationMs : 0;
+      attachment = {
+        id: `aud_${id}`,
+        url: data.audioUrl,
+        downloadUrl: data.audioUrl,
+        name: 'Voice message',
+        size: 0,
+        mimeType: typeof data.audioMimeType === 'string' ? data.audioMimeType : 'audio/mp4',
+        kind: 'audio',
+        isVoiceNote: true,
+        durationSec: Math.max(1, Math.round(durationMs / 1000)),
+      };
+    } else if (data.attachment && typeof data.attachment === 'object') {
+      attachment = data.attachment as ChatAttachment;
+    }
+  }
+
+  let replyTo: ReplyPreview | null = null;
+  if (typeof data.replyToMessageId === 'string' && data.replyToMessageId) {
+    replyTo = {
+      messageId: data.replyToMessageId,
+      senderName: '',
+      text: typeof data.replyToText === 'string' ? data.replyToText : '',
+    };
+  } else if (data.replyTo && typeof data.replyTo === 'object') {
+    replyTo = data.replyTo as ReplyPreview;
+  }
+
+  const rawText = typeof data.text === 'string' ? data.text : '';
+  const hasLocation = data.locationType === 'current' || data.locationType === 'live';
+  const text = isDeleted
+    ? 'This message was deleted'
+    : data.viewOnce === true && !rawText
+      ? 'View Once media'
+      : hasLocation && !rawText
+        ? data.locationType === 'live'
+          ? '📍 Live location'
+          : '📍 Location'
+        : rawText;
+
+  return {
+    id,
     senderId: typeof data.senderId === 'string' ? data.senderId : '',
-    text: typeof data.text === 'string' ? data.text : '',
-    imageUrl: typeof data.imageUrl === 'string' && data.imageUrl ? data.imageUrl : null,
-    attachment: (data.attachment as ChatAttachment | null | undefined) ?? null,
+    text,
+    imageUrl: !isDeleted && typeof data.imageUrl === 'string' && data.imageUrl ? data.imageUrl : null,
+    attachment,
     watchInvite: (data.watchInvite as WatchInviteMeta | null | undefined) ?? null,
-    replyTo: (data.replyTo as ReplyPreview | null | undefined) ?? null,
+    replyTo,
     reactions:
       data.reactions && typeof data.reactions === 'object'
         ? (data.reactions as Record<string, string>)
         : {},
-    deleted: Boolean(data.deleted),
+    deleted: isDeleted,
     createdAt: tsToMillis(data.createdAt),
   };
 }
@@ -259,21 +431,28 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [needsProfileSetup, setNeedsProfileSetup] = useState(false);
   const [currentUser, setCurrentUser] = useState<UserProfile>(EMPTY_USER);
-  const [privateInfo, setPrivateInfo] = useState<PrivateInfoState>(() => {
-    const savedTheme =
-      typeof localStorage !== 'undefined' && localStorage.getItem('rocket_theme') === 'light'
-        ? 'light'
-        : 'dark';
-    return { ...DEFAULT_PRIVATE_INFO, theme: savedTheme };
-  });
+  const [localPrefs, setLocalPrefs] = useState<LocalPrefs>(() => loadLocalPrefs(null));
 
-  const [users, setUsers] = useState<Record<string, UserProfile>>({});
-  const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
-  const [rawPosts, setRawPosts] = useState<RawPostDoc[]>([]);
+  const [rawUsers, setRawUsers] = useState<Record<string, UserProfile>>({});
+  const [presenceMap, setPresenceMap] = useState<Record<string, boolean>>({});
+  const [closeFriendIds, setCloseFriendIds] = useState<string[]>([]);
+  const [hiddenFromIds, setHiddenFromIds] = useState<string[]>([]);
+  const [remoteChatPrefs, setRemoteChatPrefs] = useState<Record<string, ChatPref>>({});
+
+  const [userFriends, setUserFriends] = useState<UserFriendDoc[]>([]);
+  const [incomingRequests, setIncomingRequests] = useState<FriendRequestDoc[]>([]);
+  const [outgoingRequests, setOutgoingRequests] = useState<FriendRequestDoc[]>([]);
+
+  const [rawPostsMap, setRawPostsMap] = useState<Record<string, RawPostDoc>>({});
+  const [likeCountsByPost, setLikeCountsByPost] = useState<Record<string, number>>({});
   const [likedPostIds, setLikedPostIds] = useState<Record<string, boolean>>({});
   const [commentsByPost, setCommentsByPost] = useState<Record<string, PostComment[]>>({});
-  const [rawStories, setRawStories] = useState<Story[]>([]);
-  const [rawConversations, setRawConversations] = useState<RawConversationDoc[]>([]);
+
+  const [ownStories, setOwnStories] = useState<Story[]>([]);
+  const [friendStories, setFriendStories] = useState<Story[]>([]);
+
+  const [convsAsA, setConvsAsA] = useState<Record<string, RawConversationDoc>>({});
+  const [convsAsB, setConvsAsB] = useState<Record<string, RawConversationDoc>>({});
   const [rawGroups, setRawGroups] = useState<RawGroupDoc[]>([]);
   const [messagesByChat, setMessagesByChat] = useState<Record<string, ChatMessage[]>>({});
   const [activeChatTarget, setActiveChatTarget] = useState<{ id: string; isGroup: boolean } | null>(null);
@@ -282,15 +461,24 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   const loadedPostMetaRef = useRef<Set<string>>(new Set());
   const autoSavedMsgIdsRef = useRef<Set<string>>(new Set());
   const saveMediaToDeviceRef = useRef<boolean>(false);
+  const userCreatedAtRef = useRef<Timestamp | null>(null);
+  const userPhotoUrlRawRef = useRef<string | null>(null);
+  const userUsernameLowerRef = useRef<string>('');
+  const viewedStoryIdsRef = useRef<Set<string>>(new Set());
+
   const signedInUid = firebaseUser && !needsProfileSetup && currentUser.uid ? currentUser.uid : null;
 
   useEffect(() => {
-    saveMediaToDeviceRef.current = privateInfo.saveMediaToDevice;
-  }, [privateInfo.saveMediaToDevice]);
+    saveMediaToDeviceRef.current = localPrefs.saveMediaToDevice;
+  }, [localPrefs.saveMediaToDevice]);
+
+  useEffect(() => {
+    viewedStoryIdsRef.current = new Set(localPrefs.viewedStoryIds);
+  }, [localPrefs.viewedStoryIds]);
 
   useEffect(() => {
     const root = document.documentElement;
-    if (privateInfo.theme === 'light') {
+    if (localPrefs.theme === 'light') {
       root.classList.add('light');
       root.classList.remove('dark');
     } else {
@@ -298,17 +486,22 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       root.classList.remove('light');
     }
     try {
-      localStorage.setItem('rocket_theme', privateInfo.theme);
+      localStorage.setItem('rocket_theme', localPrefs.theme);
     } catch {
       // ignore storage errors
     }
-  }, [privateInfo.theme]);
+  }, [localPrefs.theme]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     window.setTimeout(() => {
       setToastMessage((prev) => (prev === msg ? null : prev));
     }, 3200);
+  }, []);
+
+  const updateLocalPrefs = useCallback((uid: string | null, next: LocalPrefs) => {
+    setLocalPrefs(next);
+    if (uid) saveLocalPrefs(uid, next);
   }, []);
 
   const triggerDeviceDownload = (url: string, filename: string) => {
@@ -336,25 +529,31 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  // Persist helper for owner-only private info document
-  const persistPrivateInfo = async (uid: string, next: PrivateInfoState) => {
-    const path = `users/${uid}/private/info`;
-    try {
-      await setDoc(doc(db, 'users', uid, 'private', 'info'), {
-        uid,
-        email: next.email.slice(0, 254),
-        theme: next.theme,
-        saveMediaToDevice: Boolean(next.saveMediaToDevice),
-        savedPostIds: next.savedPostIds.slice(0, 200),
-        closeFriendIds: next.closeFriendIds.slice(0, 200),
-        viewedStoryIds: next.viewedStoryIds.slice(0, 200),
-        chatPrefs: next.chatPrefs,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
-  };
+  const resetAllState = useCallback(() => {
+    setRawUsers({});
+    setPresenceMap({});
+    setCloseFriendIds([]);
+    setHiddenFromIds([]);
+    setRemoteChatPrefs({});
+    setUserFriends([]);
+    setIncomingRequests([]);
+    setOutgoingRequests([]);
+    setRawPostsMap({});
+    setLikeCountsByPost({});
+    setLikedPostIds({});
+    setCommentsByPost({});
+    setOwnStories([]);
+    setFriendStories([]);
+    setConvsAsA({});
+    setConvsAsB({});
+    setRawGroups([]);
+    setMessagesByChat({});
+    setActiveChatTarget(null);
+    loadedPostMetaRef.current.clear();
+    userCreatedAtRef.current = null;
+    userPhotoUrlRawRef.current = null;
+    userUsernameLowerRef.current = '';
+  }, []);
 
   // 1. Auth Readiness Gate
   useEffect(() => {
@@ -363,22 +562,13 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         setFirebaseUser(null);
         setNeedsProfileSetup(false);
         setCurrentUser(EMPTY_USER);
-        setUsers({});
-        setFriendships([]);
-        setRawPosts([]);
-        setLikedPostIds({});
-        setCommentsByPost({});
-        setRawStories([]);
-        setRawConversations([]);
-        setRawGroups([]);
-        setMessagesByChat({});
-        setActiveChatTarget(null);
-        loadedPostMetaRef.current.clear();
+        resetAllState();
         setAuthReady(true);
         return;
       }
 
       setFirebaseUser(fbUser);
+      setLocalPrefs(loadLocalPrefs(fbUser.uid));
       const userDocPath = `users/${fbUser.uid}`;
       try {
         const snap = await getDoc(doc(db, 'users', fbUser.uid));
@@ -389,23 +579,30 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const data = snap.data();
+        const uname = String(data.username || '');
+        userCreatedAtRef.current = data.createdAt instanceof Timestamp ? data.createdAt : null;
+        userPhotoUrlRawRef.current = typeof data.photoUrl === 'string' ? data.photoUrl : null;
+        userUsernameLowerRef.current = String(data.usernameLower || uname.toLowerCase());
+
         const profile: UserProfile = {
           uid: fbUser.uid,
           displayName: String(data.displayName || fbUser.displayName || 'Rocket User'),
-          username: String(data.username || ''),
+          username: uname,
           email: fbUser.email || '',
           bio: String(data.bio || ''),
           photoUrl: typeof data.photoUrl === 'string' && data.photoUrl ? data.photoUrl : null,
           online: true,
-          accountPrivacy: data.accountPrivacy === 'private' ? 'private' : 'public',
+          accountPrivacy: data.accountPrivacy === 'public' ? 'public' : 'private',
         };
         setCurrentUser(profile);
         setNeedsProfileSetup(false);
         setAuthReady(true);
 
-        // Mark online presence
-        void updateDoc(doc(db, 'users', fbUser.uid), {
-          online: true,
+        // Publish online presence in /userPresence (original Rocket schema)
+        void setDoc(doc(db, 'userPresence', fbUser.uid), {
+          uid: fbUser.uid,
+          state: 'online',
+          lastSeen: serverTimestamp(),
           updatedAt: serverTimestamp(),
         }).catch(() => undefined);
       } catch (error) {
@@ -414,252 +611,309 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       }
     });
     return unsubscribe;
-  }, []);
+  }, [resetAllState]);
 
-  // 2. Live Firestore subscriptions once signed in & profile exists
+  // 2. Live Firestore subscriptions matching the original rocket-87c6a rules
   useEffect(() => {
     if (!authReady || !signedInUid) return;
 
     const uid = signedInUid;
     const unsubs: Array<() => void> = [];
 
-    // Own private info (theme, saveMediaToDevice, savedPostIds, closeFriendIds, viewedStoryIds, chatPrefs)
-    const privatePath = `users/${uid}/private/info`;
+    // Users directory (original schema allows authenticated read)
     unsubs.push(
       onSnapshot(
-        doc(db, 'users', uid, 'private', 'info'),
-        (snap) => {
-          if (!snap.exists()) return;
-          const d = snap.data();
-          setPrivateInfo({
-            email: typeof d.email === 'string' ? d.email : firebaseUser?.email || '',
-            theme: d.theme === 'light' ? 'light' : 'dark',
-            saveMediaToDevice: Boolean(d.saveMediaToDevice),
-            savedPostIds: Array.isArray(d.savedPostIds) ? (d.savedPostIds as string[]) : [],
-            closeFriendIds: Array.isArray(d.closeFriendIds) ? (d.closeFriendIds as string[]) : [],
-            viewedStoryIds: Array.isArray(d.viewedStoryIds) ? (d.viewedStoryIds as string[]) : [],
-            chatPrefs:
-              d.chatPrefs && typeof d.chatPrefs === 'object'
-                ? (d.chatPrefs as Record<string, ChatPref>)
-                : {},
-          });
-        },
-        (error) => handleFirestoreError(error, OperationType.GET, privatePath),
-      ),
-    );
-
-    // Public user profiles directory (bounded with limit & rule-aligned filter)
-    const usersQuery = query(
-      collection(db, 'users'),
-      where('accountPrivacy', 'in', ['public', 'private']),
-      limit(100),
-    );
-    unsubs.push(
-      onSnapshot(
-        usersQuery,
+        query(collection(db, 'users'), limit(200)),
         (snap) => {
           const map: Record<string, UserProfile> = {};
           snap.forEach((docSnap) => {
             const d = docSnap.data();
-            const profile: UserProfile = {
+            const isMe = docSnap.id === uid;
+            if (isMe) {
+              userCreatedAtRef.current = d.createdAt instanceof Timestamp ? d.createdAt : userCreatedAtRef.current;
+              userPhotoUrlRawRef.current = typeof d.photoUrl === 'string' ? d.photoUrl : null;
+              userUsernameLowerRef.current = String(d.usernameLower || String(d.username || '').toLowerCase());
+            }
+            map[docSnap.id] = {
               uid: docSnap.id,
               displayName: String(d.displayName || 'Rocket User'),
               username: String(d.username || ''),
-              email: docSnap.id === uid ? firebaseUser?.email || '' : '',
+              email: isMe ? firebaseUser?.email || '' : '',
               bio: String(d.bio || ''),
               photoUrl: typeof d.photoUrl === 'string' && d.photoUrl ? d.photoUrl : null,
-              online: Boolean(d.online),
-              accountPrivacy: d.accountPrivacy === 'private' ? 'private' : 'public',
+              online: false,
+              accountPrivacy: d.accountPrivacy === 'public' ? 'public' : 'private',
             };
-            map[docSnap.id] = profile;
           });
-          setUsers(map);
+          setRawUsers(map);
           if (map[uid]) {
-            setCurrentUser(map[uid]);
+            setCurrentUser((prev) => ({
+              ...map[uid],
+              online: prev.online,
+            }));
           }
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'users'),
       ),
     );
 
-    // Friendships involving current user
-    const friendshipsQuery = query(
-      collection(db, 'friendships'),
-      where('participants', 'array-contains', uid),
-      limit(100),
-    );
+    // Presence
     unsubs.push(
       onSnapshot(
-        friendshipsQuery,
+        query(collection(db, 'userPresence'), limit(200)),
         (snap) => {
-          const list: FriendshipDoc[] = [];
+          const map: Record<string, boolean> = {};
+          snap.forEach((docSnap) => {
+            map[docSnap.id] = docSnap.data().state === 'online';
+          });
+          setPresenceMap(map);
+        },
+        () => undefined,
+      ),
+    );
+
+    // Privacy lists (close friends & hiddenFrom)
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'privacyLists', uid),
+        (snap) => {
+          if (!snap.exists()) {
+            setCloseFriendIds([]);
+            setHiddenFromIds([]);
+            return;
+          }
+          const d = snap.data();
+          setCloseFriendIds(Array.isArray(d.closeFriends) ? (d.closeFriends as string[]) : []);
+          setHiddenFromIds(Array.isArray(d.hiddenFrom) ? (d.hiddenFrom as string[]) : []);
+        },
+        () => undefined,
+      ),
+    );
+
+    // Chat preferences subcollection
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'users', uid, 'chatPreferences'),
+        (snap) => {
+          const next: Record<string, ChatPref> = {};
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            next[docSnap.id] = {
+              pinned: Boolean(d.pinned),
+              archived: Boolean(d.archived),
+              muted: Boolean(d.muted),
+            };
+          });
+          setRemoteChatPrefs(next);
+        },
+        () => undefined,
+      ),
+    );
+
+    // Friends list (original /userFriends collection)
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'userFriends'), where('ownerId', '==', uid), limit(200)),
+        (snap) => {
+          const list: UserFriendDoc[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            if (typeof d.friendId === 'string' && d.friendId) {
+              list.push({
+                id: docSnap.id,
+                ownerId: String(d.ownerId || uid),
+                friendId: d.friendId,
+                requestId: String(d.requestId || ''),
+              });
+            }
+          });
+          setUserFriends(list);
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'userFriends'),
+      ),
+    );
+
+    // Incoming friend requests
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'friendRequests'), where('recipientId', '==', uid), limit(100)),
+        (snap) => {
+          const list: FriendRequestDoc[] = [];
           snap.forEach((docSnap) => {
             const d = docSnap.data();
             list.push({
               id: docSnap.id,
-              participants: Array.isArray(d.participants) ? (d.participants as string[]) : [],
-              requesterUid: String(d.requesterUid || ''),
-              recipientUid: String(d.recipientUid || ''),
-              status: d.status === 'accepted' ? 'accepted' : 'pending',
+              senderId: String(d.senderId || ''),
+              recipientId: String(d.recipientId || ''),
+              status:
+                d.status === 'accepted'
+                  ? 'accepted'
+                  : d.status === 'declined'
+                    ? 'declined'
+                    : 'pending',
             });
           });
-          setFriendships(list);
+          setIncomingRequests(list);
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'friendships'),
+        (error) => handleFirestoreError(error, OperationType.LIST, 'friendRequests'),
       ),
     );
 
-    // Posts feed (bounded with rule-aligned filter, sorted client-side to avoid composite index requirement)
-    const postsQuery = query(
-      collection(db, 'posts'),
-      where('visibility', 'in', ['public', 'friends']),
-      limit(50),
-    );
+    // Outgoing friend requests
     unsubs.push(
       onSnapshot(
-        postsQuery,
+        query(collection(db, 'friendRequests'), where('senderId', '==', uid), limit(100)),
         (snap) => {
-          const list: RawPostDoc[] = [];
+          const list: FriendRequestDoc[] = [];
           snap.forEach((docSnap) => {
             const d = docSnap.data();
             list.push({
-              postId: docSnap.id,
-              authorUid: String(d.authorUid || ''),
-              text: String(d.text || ''),
-              imageUrl: typeof d.imageUrl === 'string' && d.imageUrl ? d.imageUrl : null,
-              likeCount: typeof d.likeCount === 'number' ? d.likeCount : 0,
-              createdAt: tsToMillis(d.createdAt),
+              id: docSnap.id,
+              senderId: String(d.senderId || ''),
+              recipientId: String(d.recipientId || ''),
+              status:
+                d.status === 'accepted'
+                  ? 'accepted'
+                  : d.status === 'declined'
+                    ? 'declined'
+                    : 'pending',
             });
           });
-          list.sort((a, b) => b.createdAt - a.createdAt);
-          setRawPosts(list);
-
-          // One-time load of like status & comments for newly discovered posts
-          for (const p of list) {
-            if (loadedPostMetaRef.current.has(p.postId)) continue;
-            loadedPostMetaRef.current.add(p.postId);
-
-            void getDoc(doc(db, 'posts', p.postId, 'likes', uid))
-              .then((likeSnap) => {
-                setLikedPostIds((prev) => ({ ...prev, [p.postId]: likeSnap.exists() }));
-              })
-              .catch(() => undefined);
-
-            void getDocs(
-              query(
-                collection(db, 'posts', p.postId, 'comments'),
-                orderBy('createdAt', 'asc'),
-                limit(30),
-              ),
-            )
-              .then((commentsSnap) => {
-                const comments: PostComment[] = [];
-                commentsSnap.forEach((cDoc) => {
-                  const cd = cDoc.data();
-                  comments.push({
-                    commentId: cDoc.id,
-                    authorUid: String(cd.authorUid || ''),
-                    text: String(cd.text || ''),
-                    createdAt: tsToMillis(cd.createdAt),
-                  });
-                });
-                setCommentsByPost((prev) => ({ ...prev, [p.postId]: comments }));
-              })
-              .catch(() => undefined);
-          }
+          setOutgoingRequests(list);
         },
-        (error) => handleFirestoreError(error, OperationType.LIST, 'posts'),
+        (error) => handleFirestoreError(error, OperationType.LIST, 'friendRequests'),
       ),
     );
 
-    // Stories (bounded with rule-aligned filter, filtered to active 24h and sorted client-side)
-    const storiesQuery = query(
-      collection(db, 'stories'),
-      where('tier', 'in', ['friends', 'closeFriends']),
-      limit(60),
-    );
+    // Own stories
     unsubs.push(
       onSnapshot(
-        storiesQuery,
+        query(collection(db, 'stories'), where('authorUid', '==', uid), limit(30)),
         (snap) => {
-          const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+          const now = Date.now();
           const list: Story[] = [];
           snap.forEach((docSnap) => {
             const d = docSnap.data();
-            const createdAt = tsToMillis(d.createdAt);
-            if (createdAt < cutoff) return;
-            list.push({
-              id: docSnap.id,
-              authorUid: String(d.authorUid || ''),
-              type: d.type === 'image' ? 'image' : 'text',
-              tier: d.tier === 'closeFriends' ? 'closeFriends' : 'friends',
-              text: typeof d.text === 'string' && d.text ? d.text : null,
-              mediaUrl: typeof d.mediaUrl === 'string' && d.mediaUrl ? d.mediaUrl : null,
-              theme: (['classic', 'modern', 'neon', 'mono'].includes(String(d.theme))
-                ? String(d.theme)
-                : 'neon') as StoryTheme,
-              createdAt,
-            });
+            const exp = tsToMillis(d.expiresAt);
+            if (exp && exp < now) return;
+            list.push(mapStoryDoc(docSnap.id, d, viewedStoryIdsRef.current));
           });
           list.sort((a, b) => b.createdAt - a.createdAt);
-          setRawStories(list);
+          setOwnStories(list);
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'stories'),
       ),
     );
 
-    // 1-on-1 Conversations involving current user
-    const convsQuery = query(
-      collection(db, 'conversations'),
-      where('participants', 'array-contains', uid),
-      limit(50),
-    );
+    // Friends' stories via /storyDiscovery
     unsubs.push(
       onSnapshot(
-        convsQuery,
+        query(collection(db, 'storyDiscovery'), where('allowedViewers', 'array-contains', uid), limit(60)),
         (snap) => {
-          const list: RawConversationDoc[] = [];
+          const now = Date.now();
+          const ids: string[] = [];
           snap.forEach((docSnap) => {
             const d = docSnap.data();
-            const participants = Array.isArray(d.participants) ? (d.participants as string[]) : [];
-            const otherUid = participants.find((p) => p !== uid) || '';
-            if (!otherUid) return;
-            list.push({
-              id: docSnap.id,
-              otherUid,
-              lastMessage: String(d.lastMessage || ''),
-              lastMessageAt: tsToMillis(d.lastMessageAt),
-              lastSenderUid: String(d.lastSenderUid || ''),
-            });
+            const exp = tsToMillis(d.expiresAt);
+            if (exp && exp < now) return;
+            ids.push(docSnap.id);
           });
-          list.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
-          setRawConversations(list);
+          if (ids.length === 0) {
+            setFriendStories([]);
+            return;
+          }
+          void Promise.all(
+            ids.map(async (sid) => {
+              try {
+                const sSnap = await getDoc(doc(db, 'stories', sid));
+                if (!sSnap.exists()) return null;
+                const d = sSnap.data();
+                const exp = tsToMillis(d.expiresAt);
+                if (exp && exp < Date.now()) return null;
+                return mapStoryDoc(sSnap.id, d, viewedStoryIdsRef.current);
+              } catch {
+                return null;
+              }
+            }),
+          ).then((results) => {
+            const valid = results.filter((s): s is Story => s !== null);
+            valid.sort((a, b) => b.createdAt - a.createdAt);
+            setFriendStories(valid);
+          });
+        },
+        () => undefined,
+      ),
+    );
+
+    // 1-on-1 Conversations (original schema uses participantA and participantB)
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'conversations'), where('participantA', '==', uid), limit(100)),
+        (snap) => {
+          const map: Record<string, RawConversationDoc> = {};
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            const pA = String(d.participantA || '');
+            const pB = String(d.participantB || '');
+            map[docSnap.id] = {
+              id: docSnap.id,
+              participantA: pA,
+              participantB: pB,
+              otherUid: pB || pA,
+              lastMessage: typeof d.lastMessage === 'string' ? d.lastMessage : '',
+              lastMessageAt: tsToMillis(d.lastMessageAt) || tsToMillis(d.createdAt),
+              lastSenderUid: typeof d.lastMessageSenderId === 'string' ? d.lastMessageSenderId : '',
+            };
+          });
+          setConvsAsA(map);
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'conversations'),
       ),
     );
 
-    // Group chats involving current user
-    const groupsQuery = query(
-      collection(db, 'groups'),
-      where('memberIds', 'array-contains', uid),
-      limit(50),
-    );
     unsubs.push(
       onSnapshot(
-        groupsQuery,
+        query(collection(db, 'conversations'), where('participantB', '==', uid), limit(100)),
+        (snap) => {
+          const map: Record<string, RawConversationDoc> = {};
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            const pA = String(d.participantA || '');
+            const pB = String(d.participantB || '');
+            map[docSnap.id] = {
+              id: docSnap.id,
+              participantA: pA,
+              participantB: pB,
+              otherUid: pA || pB,
+              lastMessage: typeof d.lastMessage === 'string' ? d.lastMessage : '',
+              lastMessageAt: tsToMillis(d.lastMessageAt) || tsToMillis(d.createdAt),
+              lastSenderUid: typeof d.lastMessageSenderId === 'string' ? d.lastMessageSenderId : '',
+            };
+          });
+          setConvsAsB(map);
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'conversations'),
+      ),
+    );
+
+    // Group chats
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'groups'), where('memberIds', 'array-contains', uid), limit(50)),
         (snap) => {
           const list: RawGroupDoc[] = [];
           snap.forEach((docSnap) => {
             const d = docSnap.data();
+            const adminIds = Array.isArray(d.adminIds) ? (d.adminIds as string[]) : [];
             list.push({
               id: docSnap.id,
               name: String(d.name || 'Orbit Group'),
-              description: String(d.description || ''),
+              description: '',
               memberIds: Array.isArray(d.memberIds) ? (d.memberIds as string[]) : [],
-              adminId: String(d.adminId || ''),
-              lastMessage: String(d.lastMessage || ''),
-              lastMessageAt: tsToMillis(d.lastMessageAt),
+              adminId: adminIds[0] || String(d.createdBy || ''),
+              adminIds,
+              lastMessage: typeof d.lastMessage === 'string' ? d.lastMessage : '',
+              lastMessageAt: tsToMillis(d.lastMessageAt) || tsToMillis(d.updatedAt) || tsToMillis(d.createdAt),
             });
           });
           list.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
@@ -673,6 +927,119 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       unsubs.forEach((fn) => fn());
     };
   }, [authReady, signedInUid, firebaseUser?.email]);
+
+  // Derived friend relationships
+  const friendIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const uf of userFriends) {
+      if (uf.friendId && uf.friendId !== signedInUid) set.add(uf.friendId);
+    }
+    return Array.from(set);
+  }, [userFriends, signedInUid]);
+
+  const friendIdsKey = useMemo(() => friendIds.slice().sort().join(','), [friendIds]);
+
+  const incomingRequestIds = useMemo(
+    () => incomingRequests.filter((r) => r.status === 'pending').map((r) => r.senderId),
+    [incomingRequests],
+  );
+
+  const outgoingRequestIds = useMemo(
+    () => outgoingRequests.filter((r) => r.status === 'pending').map((r) => r.recipientId),
+    [outgoingRequests],
+  );
+
+  // 2b. Posts feed scoped strictly to self + accepted friends (required by original rules)
+  useEffect(() => {
+    if (!authReady || !signedInUid) return;
+    const uid = signedInUid;
+    const authors = friendIdsKey ? [uid, ...friendIdsKey.split(',').filter(Boolean)] : [uid];
+    const chunks: string[][] = [];
+    for (let i = 0; i < authors.length; i += 10) {
+      chunks.push(authors.slice(i, i + 10));
+    }
+
+    const unsubs: Array<() => void> = [];
+    const chunkResults = new Map<number, RawPostDoc[]>();
+
+    const syncMerged = () => {
+      const next: Record<string, RawPostDoc> = {};
+      for (const arr of chunkResults.values()) {
+        for (const p of arr) next[p.postId] = p;
+      }
+      setRawPostsMap(next);
+    };
+
+    chunks.forEach((chunk, idx) => {
+      const postsQuery = query(
+        collection(db, 'posts'),
+        where('authorUid', 'in', chunk),
+        limit(50),
+      );
+      unsubs.push(
+        onSnapshot(
+          postsQuery,
+          (snap) => {
+            const list: RawPostDoc[] = [];
+            snap.forEach((docSnap) => {
+              const d = docSnap.data();
+              list.push({
+                postId: docSnap.id,
+                authorUid: String(d.authorUid || ''),
+                text: String(d.text || ''),
+                imageUrl: typeof d.imageUrl === 'string' && d.imageUrl ? d.imageUrl : null,
+                createdAt: tsToMillis(d.createdAt),
+              });
+            });
+            chunkResults.set(idx, list);
+            syncMerged();
+
+            for (const p of list) {
+              if (loadedPostMetaRef.current.has(p.postId)) continue;
+              loadedPostMetaRef.current.add(p.postId);
+
+              void getDocs(collection(db, 'posts', p.postId, 'likes'))
+                .then((likesSnap) => {
+                  setLikeCountsByPost((prev) => ({ ...prev, [p.postId]: likesSnap.size }));
+                  setLikedPostIds((prev) => ({
+                    ...prev,
+                    [p.postId]: likesSnap.docs.some((ld) => ld.id === uid),
+                  }));
+                })
+                .catch(() => undefined);
+
+              void getDocs(
+                query(
+                  collection(db, 'posts', p.postId, 'comments'),
+                  orderBy('createdAt', 'asc'),
+                  limit(30),
+                ),
+              )
+                .then((commentsSnap) => {
+                  const comments: PostComment[] = [];
+                  commentsSnap.forEach((cDoc) => {
+                    const cd = cDoc.data();
+                    comments.push({
+                      commentId: cDoc.id,
+                      authorUid: String(cd.authorUid || ''),
+                      text: String(cd.text || ''),
+                      createdAt: tsToMillis(cd.createdAt),
+                    });
+                  });
+                  setCommentsByPost((prev) => ({ ...prev, [p.postId]: comments }));
+                })
+                .catch(() => undefined);
+            }
+          },
+          (error) => handleFirestoreError(error, OperationType.LIST, 'posts'),
+        ),
+      );
+    });
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [authReady, signedInUid, friendIdsKey]);
 
   // 3. Live messages listener for the currently open chat
   const activeChatId = activeChatTarget?.id ?? null;
@@ -728,69 +1095,81 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     );
 
     return unsubscribe;
-  }, [authReady, signedInUid, activeChatId, activeChatIsGroup]);
+  }, [authReady, signedInUid, activeChatId, activeChatIsGroup, showToast]);
 
-  // Derived friend relationships
-  const { friendIds, incomingRequestIds, outgoingRequestIds } = useMemo(() => {
-    const friends: string[] = [];
-    const incoming: string[] = [];
-    const outgoing: string[] = [];
-    if (!signedInUid) {
-      return { friendIds: friends, incomingRequestIds: incoming, outgoingRequestIds: outgoing };
+  // Users merged with live presence
+  const users = useMemo<Record<string, UserProfile>>(() => {
+    const out: Record<string, UserProfile> = {};
+    for (const [uid, profile] of Object.entries(rawUsers)) {
+      out[uid] = {
+        ...profile,
+        online: Boolean(presenceMap[uid]),
+      };
     }
-    for (const f of friendships) {
-      const other = f.participants.find((p) => p !== signedInUid);
-      if (!other) continue;
-      if (f.status === 'accepted') {
-        friends.push(other);
-      } else if (f.recipientUid === signedInUid) {
-        incoming.push(other);
-      } else if (f.requesterUid === signedInUid) {
-        outgoing.push(other);
-      }
+    return out;
+  }, [rawUsers, presenceMap]);
+
+  // Merged chatPrefs (remote /chatPreferences + local deleted state)
+  const chatPrefs = useMemo<Record<string, ChatPref>>(() => {
+    const merged: Record<string, ChatPref> = { ...remoteChatPrefs };
+    for (const id of localPrefs.deletedChatIds) {
+      merged[id] = { ...(merged[id] || {}), deleted: true };
     }
-    return { friendIds: friends, incomingRequestIds: incoming, outgoingRequestIds: outgoing };
-  }, [friendships, signedInUid]);
+    return merged;
+  }, [remoteChatPrefs, localPrefs.deletedChatIds]);
 
   // Merged posts with likes & comments
-  const posts = useMemo<Post[]>(
-    () =>
-      rawPosts.map((p) => ({
-        ...p,
-        likedByViewer: Boolean(likedPostIds[p.postId]),
-        comments: commentsByPost[p.postId] || [],
-      })),
-    [rawPosts, likedPostIds, commentsByPost],
-  );
+  const posts = useMemo<Post[]>(() => {
+    const list = Object.values(rawPostsMap);
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    return list.map((p) => ({
+      postId: p.postId,
+      authorUid: p.authorUid,
+      text: p.text,
+      imageUrl: p.imageUrl,
+      likeCount: likeCountsByPost[p.postId] || 0,
+      createdAt: p.createdAt,
+      likedByViewer: Boolean(likedPostIds[p.postId]),
+      comments: commentsByPost[p.postId] || [],
+    }));
+  }, [rawPostsMap, likeCountsByPost, likedPostIds, commentsByPost]);
 
   // Merged stories with viewed status
   const stories = useMemo<Story[]>(() => {
-    const viewedSet = new Set(privateInfo.viewedStoryIds);
-    return rawStories.map((s) => ({
-      ...s,
-      viewedByMe: viewedSet.has(s.id),
-    }));
-  }, [rawStories, privateInfo.viewedStoryIds]);
+    const viewedSet = new Set(localPrefs.viewedStoryIds);
+    const byId = new Map<string, Story>();
+    for (const s of [...ownStories, ...friendStories]) {
+      byId.set(s.id, { ...s, viewedByMe: viewedSet.has(s.id) });
+    }
+    return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }, [ownStories, friendStories, localPrefs.viewedStoryIds]);
 
-  // Merged conversations with live messages
-  const conversations = useMemo<Conversation[]>(
-    () =>
-      rawConversations.map((c) => ({
+  // Merged conversations
+  const conversations = useMemo<Conversation[]>(() => {
+    const merged: Record<string, RawConversationDoc> = { ...convsAsA, ...convsAsB };
+    return Object.values(merged)
+      .sort((a, b) => b.lastMessageAt - a.lastMessageAt)
+      .map((c) => ({
         id: c.id,
         otherUid: c.otherUid,
         lastMessage: c.lastMessage,
         lastMessageAt: c.lastMessageAt,
         unreadCount: 0,
         messages: messagesByChat[`d:${c.id}`] || [],
-      })),
-    [rawConversations, messagesByChat],
-  );
+      }));
+  }, [convsAsA, convsAsB, messagesByChat]);
 
-  // Merged groups with live messages
+  // Merged groups
   const groups = useMemo<GroupChat[]>(
     () =>
       rawGroups.map((g) => ({
-        ...g,
+        id: g.id,
+        name: g.name,
+        description: g.description,
+        memberIds: g.memberIds,
+        adminId: g.adminId,
+        lastMessage: g.lastMessage,
+        lastMessageAt: g.lastMessageAt,
         messages: messagesByChat[`g:${g.id}`] || [],
       })),
     [rawGroups, messagesByChat],
@@ -806,7 +1185,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     };
   }, [firebaseUser]);
 
-  // Helper to atomically claim username + create user profile + private info
+  // Helper to claim username + create user profile matching original rocket-87c6a rules
   const createUserDocuments = async (
     fbUser: FirebaseUser,
     input: {
@@ -819,59 +1198,56 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     if (!isValidUsernameFormat(cleanUsername)) {
       throw new Error('Username must be 3–24 characters using lowercase letters, numbers, _ or .');
     }
+    const usernameLower = cleanUsername.toLowerCase();
 
-    const unameRef = doc(db, 'usernames', cleanUsername);
+    const unameRef = doc(db, 'usernames', usernameLower);
     const unameSnap = await getDoc(unameRef);
     if (unameSnap.exists() && unameSnap.data().uid !== fbUser.uid) {
       throw new Error(`@${cleanUsername} is already taken. Try another username.`);
     }
 
     const cleanName = input.displayName.trim().slice(0, 60) || cleanUsername;
-    const photoUrl = (fbUser.photoURL || '').slice(0, 1000);
-    const email = (fbUser.email || '').slice(0, 254);
+    const rawPhoto = fbUser.photoURL || '';
+    const allowedPhoto = ALLOWED_PROFILE_PHOTO_RE.test(rawPhoto) ? rawPhoto : null;
 
     const batch = writeBatch(db);
     if (!unameSnap.exists()) {
-      batch.set(unameRef, {
-        uid: fbUser.uid,
-        createdAt: serverTimestamp(),
-      });
+      batch.set(unameRef, { uid: fbUser.uid });
     }
-    batch.set(doc(db, 'users', fbUser.uid), {
+    const userPayload: Record<string, unknown> = {
       uid: fbUser.uid,
       displayName: cleanName,
       username: cleanUsername,
+      usernameLower,
       bio: '',
-      photoUrl,
-      online: true,
-      accountPrivacy: input.accountPrivacy,
+      accountPrivacy: input.accountPrivacy === 'public' ? 'public' : 'private',
       createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'users', fbUser.uid, 'private', 'info'), {
+    };
+    if (allowedPhoto) {
+      userPayload.photoUrl = allowedPhoto;
+    }
+    batch.set(doc(db, 'users', fbUser.uid), userPayload);
+    batch.set(doc(db, 'userPresence', fbUser.uid), {
       uid: fbUser.uid,
-      email,
-      theme: privateInfo.theme,
-      saveMediaToDevice: false,
-      savedPostIds: [],
-      closeFriendIds: [],
-      viewedStoryIds: [],
-      chatPrefs: {},
+      state: 'online',
+      lastSeen: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
     await batch.commit();
     await updateFirebaseAuthProfile(fbUser, { displayName: cleanName }).catch(() => undefined);
 
+    userUsernameLowerRef.current = usernameLower;
+    userPhotoUrlRawRef.current = allowedPhoto;
     setCurrentUser({
       uid: fbUser.uid,
       displayName: cleanName,
       username: cleanUsername,
-      email,
+      email: fbUser.email || '',
       bio: '',
-      photoUrl: photoUrl || null,
+      photoUrl: allowedPhoto,
       online: true,
-      accountPrivacy: input.accountPrivacy,
+      accountPrivacy: input.accountPrivacy === 'public' ? 'public' : 'private',
     });
     setNeedsProfileSetup(false);
   };
@@ -882,35 +1258,31 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       signedIn: Boolean(signedInUid),
       needsProfileSetup,
       pendingAuthUser,
-      theme: privateInfo.theme,
-      saveMediaToDevice: privateInfo.saveMediaToDevice,
+      theme: localPrefs.theme,
+      saveMediaToDevice: localPrefs.saveMediaToDevice,
       currentUser,
       users,
       friendIds,
       incomingRequestIds,
       outgoingRequestIds,
-      closeFriendIds: privateInfo.closeFriendIds,
-      savedPostIds: privateInfo.savedPostIds,
+      closeFriendIds,
+      savedPostIds: localPrefs.savedPostIds,
       posts,
       stories,
       conversations,
       groups,
-      chatPrefs: privateInfo.chatPrefs,
+      chatPrefs,
       watchRooms: [],
       toastMessage,
       showToast,
       setActiveChatTarget,
 
       setTheme: (theme) => {
-        const next: PrivateInfoState = { ...privateInfo, theme };
-        setPrivateInfo(next);
-        if (signedInUid) void persistPrivateInfo(signedInUid, next);
+        updateLocalPrefs(signedInUid, { ...localPrefs, theme });
       },
 
       setSaveMediaToDevice: (enabled) => {
-        const next: PrivateInfoState = { ...privateInfo, saveMediaToDevice: enabled };
-        setPrivateInfo(next);
-        if (signedInUid) void persistPrivateInfo(signedInUid, next);
+        updateLocalPrefs(signedInUid, { ...localPrefs, saveMediaToDevice: enabled });
         showToast(
           enabled
             ? 'Auto-save media enabled (excludes voice notes)'
@@ -926,37 +1298,22 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       setAccountPrivacy: (privacy) => {
         if (!signedInUid) return;
         const uid = signedInUid;
-        setCurrentUser((prev) => ({ ...prev, accountPrivacy: privacy }));
-        void (async () => {
-          try {
-            await updateDoc(doc(db, 'users', uid), {
-              accountPrivacy: privacy,
-              updatedAt: serverTimestamp(),
-            });
-            if (privacy === 'public' && incomingRequestIds.length > 0) {
-              const batch = writeBatch(db);
-              for (const requesterUid of incomingRequestIds) {
-                const fid = makeFriendshipId(uid, requesterUid);
-                batch.update(doc(db, 'friendships', fid), {
-                  status: 'accepted',
-                  updatedAt: serverTimestamp(),
-                });
-              }
-              await batch.commit();
-              showToast(
-                `Account is now Public · ${incomingRequestIds.length} pending ${
-                  incomingRequestIds.length === 1 ? 'request' : 'requests'
-                } added`,
-              );
-            } else if (privacy === 'public') {
-              showToast('Account is now Public — anyone can add you directly');
-            } else {
-              showToast('Account is now Private — new friends need your approval');
-            }
-          } catch (error) {
+        const next: AccountPrivacy = privacy === 'public' ? 'public' : 'private';
+        const prev: AccountPrivacy = currentUser.accountPrivacy === 'public' ? 'public' : 'private';
+        if (next === prev) return;
+        setCurrentUser((cur) => ({ ...cur, accountPrivacy: next }));
+        void updateDoc(doc(db, 'users', uid), { accountPrivacy: next })
+          .then(() =>
+            showToast(
+              next === 'public'
+                ? 'Account is now Public — anyone can connect directly and view your posts'
+                : 'Account is now Private — friend approval is required',
+            ),
+          )
+          .catch((error) => {
+            setCurrentUser((cur) => ({ ...cur, accountPrivacy: prev }));
             handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
-          }
-        })();
+          });
       },
 
       signInWithCredentials: async (identifier, password) => {
@@ -979,7 +1336,6 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
             accountPrivacy,
           });
         } catch (err) {
-          // Roll back auth user if username reservation failed
           await deleteUser(cred.user).catch(() => undefined);
           throw err;
         }
@@ -996,8 +1352,10 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
       signOut: async () => {
         if (signedInUid) {
-          await updateDoc(doc(db, 'users', signedInUid), {
-            online: false,
+          await setDoc(doc(db, 'userPresence', signedInUid), {
+            uid: signedInUid,
+            state: 'offline',
+            lastSeen: serverTimestamp(),
             updatedAt: serverTimestamp(),
           }).catch(() => undefined);
         }
@@ -1011,33 +1369,40 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         const cleanBio = bio.trim().slice(0, 150);
         const cleanHandle = normalizeUsername(username);
         const targetHandle = isValidUsernameFormat(cleanHandle) ? cleanHandle : currentUser.username;
+        const targetLower = targetHandle.toLowerCase();
+        const prevLower = userUsernameLowerRef.current || currentUser.username.toLowerCase();
 
         try {
-          if (targetHandle !== currentUser.username) {
-            const nextRef = doc(db, 'usernames', targetHandle);
+          const payload: Record<string, unknown> = {
+            uid,
+            displayName: cleanName,
+            username: targetHandle,
+            usernameLower: targetLower,
+            bio: cleanBio,
+            accountPrivacy: currentUser.accountPrivacy === 'public' ? 'public' : 'private',
+            createdAt: userCreatedAtRef.current || serverTimestamp(),
+          };
+          if (userPhotoUrlRawRef.current && ALLOWED_PROFILE_PHOTO_RE.test(userPhotoUrlRawRef.current)) {
+            payload.photoUrl = userPhotoUrlRawRef.current;
+          }
+
+          if (targetLower !== prevLower) {
+            const nextRef = doc(db, 'usernames', targetLower);
             const snap = await getDoc(nextRef);
             if (snap.exists() && snap.data().uid !== uid) {
               showToast(`@${targetHandle} is already taken`);
               return;
             }
             const batch = writeBatch(db);
-            batch.set(nextRef, { uid, createdAt: serverTimestamp() });
-            batch.update(doc(db, 'users', uid), {
-              displayName: cleanName,
-              username: targetHandle,
-              bio: cleanBio,
-              updatedAt: serverTimestamp(),
-            });
-            if (currentUser.username && isValidUsernameFormat(currentUser.username)) {
-              batch.delete(doc(db, 'usernames', currentUser.username));
+            batch.set(nextRef, { uid });
+            batch.set(doc(db, 'users', uid), payload);
+            if (prevLower) {
+              batch.delete(doc(db, 'usernames', prevLower));
             }
             await batch.commit();
+            userUsernameLowerRef.current = targetLower;
           } else {
-            await updateDoc(doc(db, 'users', uid), {
-              displayName: cleanName,
-              bio: cleanBio,
-              updatedAt: serverTimestamp(),
-            });
+            await setDoc(doc(db, 'users', uid), payload);
           }
           showToast('Profile updated');
         } catch (error) {
@@ -1047,21 +1412,22 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
       createPost: (text, imageUrl) => {
         if (!signedInUid) return;
-        const cleanText = text.trim().slice(0, 2000);
-        const cleanImageUrl = (imageUrl || '').trim().slice(0, 2000);
-        if (!cleanText && !cleanImageUrl) return;
+        const cleanText = text.trim().slice(0, 1000);
+        const httpsImage = toHttpsUrl(imageUrl);
+        if (!cleanText && !httpsImage) {
+          if (imageUrl) showToast('Post images need an HTTPS URL.');
+          return;
+        }
         const postId = makeDocId('post');
-        const visibility = currentUser.accountPrivacy === 'private' ? 'friends' : 'public';
-        void setDoc(doc(db, 'posts', postId), {
-          postId,
+        const payload: Record<string, unknown> = {
           authorUid: signedInUid,
           text: cleanText,
-          imageUrl: cleanImageUrl,
-          visibility,
-          likeCount: 0,
           createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
+        };
+        if (httpsImage) {
+          payload.imageUrl = httpsImage;
+        }
+        void setDoc(doc(db, 'posts', postId), payload)
           .then(() => showToast('Published to your orbit'))
           .catch((error) => handleFirestoreError(error, OperationType.CREATE, `posts/${postId}`));
       },
@@ -1078,20 +1444,22 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         const uid = signedInUid;
         const alreadyLiked = Boolean(likedPostIds[postId]);
         setLikedPostIds((prev) => ({ ...prev, [postId]: !alreadyLiked }));
+        setLikeCountsByPost((prev) => ({
+          ...prev,
+          [postId]: Math.max(0, (prev[postId] || 0) + (alreadyLiked ? -1 : 1)),
+        }));
 
-        const batch = writeBatch(db);
         const likeRef = doc(db, 'posts', postId, 'likes', uid);
-        const postRef = doc(db, 'posts', postId);
-        if (alreadyLiked) {
-          batch.delete(likeRef);
-          batch.update(postRef, { likeCount: increment(-1), updatedAt: serverTimestamp() });
-        } else {
-          batch.set(likeRef, { uid, createdAt: serverTimestamp() });
-          batch.update(postRef, { likeCount: increment(1), updatedAt: serverTimestamp() });
-        }
-        void batch.commit().catch((error) => {
+        const op = alreadyLiked
+          ? deleteDoc(likeRef)
+          : setDoc(likeRef, { userUid: uid, createdAt: serverTimestamp() });
+        void op.catch((error) => {
           setLikedPostIds((prev) => ({ ...prev, [postId]: alreadyLiked }));
-          handleFirestoreError(error, OperationType.UPDATE, `posts/${postId}`);
+          setLikeCountsByPost((prev) => ({
+            ...prev,
+            [postId]: Math.max(0, (prev[postId] || 0) + (alreadyLiked ? 1 : -1)),
+          }));
+          handleFirestoreError(error, OperationType.WRITE, `posts/${postId}/likes/${uid}`);
         });
       },
 
@@ -1111,7 +1479,6 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           [postId]: [...(prev[postId] || []), optimistic],
         }));
         void setDoc(doc(db, 'posts', postId, 'comments', commentId), {
-          commentId,
           authorUid: signedInUid,
           text: clean,
           createdAt: serverTimestamp(),
@@ -1122,77 +1489,120 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
       toggleSavePost: (postId) => {
         if (!signedInUid) return;
-        const exists = privateInfo.savedPostIds.includes(postId);
+        const exists = localPrefs.savedPostIds.includes(postId);
         const nextSaved = exists
-          ? privateInfo.savedPostIds.filter((id) => id !== postId)
-          : [postId, ...privateInfo.savedPostIds].slice(0, 200);
-        const next: PrivateInfoState = { ...privateInfo, savedPostIds: nextSaved };
-        setPrivateInfo(next);
-        void persistPrivateInfo(signedInUid, next);
+          ? localPrefs.savedPostIds.filter((id) => id !== postId)
+          : [postId, ...localPrefs.savedPostIds].slice(0, 200);
+        updateLocalPrefs(signedInUid, { ...localPrefs, savedPostIds: nextSaved });
       },
 
       createStory: (text, theme, tier, mediaUrl = null) => {
         if (!signedInUid) return;
-        const cleanText = text.trim().slice(0, 400);
-        const cleanMedia = (mediaUrl || '').trim().slice(0, 2000);
-        if (!cleanText && !cleanMedia) return;
+        const uid = signedInUid;
+        const cleanText = text.trim().slice(0, 1000);
+        const httpsMedia = toHttpsUrl(mediaUrl);
+
+        if (httpsMedia && !ALLOWED_STORY_IMAGE_RE.test(httpsMedia)) {
+          showToast('Image stories on Rocket require a Cloudinary or Rocket media URL. Try a text story.');
+          return;
+        }
+        if (!cleanText && !httpsMedia) return;
+
         const id = makeDocId('story');
-        void setDoc(doc(db, 'stories', id), {
-          id,
-          authorUid: signedInUid,
-          type: cleanMedia ? 'image' : 'text',
+        const expiresAt = Timestamp.fromMillis(Date.now() + 24 * 60 * 60 * 1000);
+        const isImage = Boolean(httpsMedia);
+        const allowedViewers = (
+          tier === 'closeFriends' ? closeFriendIds : friendIds
+        ).filter((fid) => fid !== uid && !hiddenFromIds.includes(fid)).slice(0, 500);
+
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'stories', id), {
+          authorUid: uid,
+          type: isImage ? 'image' : 'text',
           tier,
-          text: cleanText,
-          mediaUrl: cleanMedia,
-          theme,
+          selectedIds: null,
+          mediaUrl: isImage ? httpsMedia : null,
+          text: isImage ? null : cleanText,
+          backgroundColor: isImage ? null : theme,
           createdAt: serverTimestamp(),
-        })
+          expiresAt,
+        });
+        batch.set(doc(db, 'storyDiscovery', id), {
+          authorUid: uid,
+          expiresAt,
+          allowedViewers,
+          tier,
+          type: isImage ? 'image' : 'text',
+        });
+
+        void batch
+          .commit()
           .then(() => showToast('Story added to your orbit'))
           .catch((error) => handleFirestoreError(error, OperationType.CREATE, `stories/${id}`));
       },
 
       markStoryViewed: (storyId) => {
         if (!signedInUid) return;
-        if (privateInfo.viewedStoryIds.includes(storyId)) return;
-        const nextViewed = [storyId, ...privateInfo.viewedStoryIds].slice(0, 200);
-        const next: PrivateInfoState = { ...privateInfo, viewedStoryIds: nextViewed };
-        setPrivateInfo(next);
-        void persistPrivateInfo(signedInUid, next);
+        if (localPrefs.viewedStoryIds.includes(storyId)) return;
+        const nextViewed = [storyId, ...localPrefs.viewedStoryIds].slice(0, 200);
+        updateLocalPrefs(signedInUid, { ...localPrefs, viewedStoryIds: nextViewed });
+
+        const targetStory = [...ownStories, ...friendStories].find((s) => s.id === storyId);
+        if (targetStory && targetStory.authorUid !== signedInUid) {
+          void setDoc(doc(db, 'stories', storyId, 'viewers', signedInUid), {
+            viewerUid: signedInUid,
+            viewedAt: serverTimestamp(),
+          }).catch(() => undefined);
+        }
       },
 
       openOrCreateConversation: (otherUid) => {
         if (!signedInUid) return '';
-        const convId = makeConversationId(signedInUid, otherUid);
-        const existing = rawConversations.find((c) => c.id === convId);
+        const convId = makeSortedPairId(signedInUid, otherUid);
+        const existing = convsAsA[convId] || convsAsB[convId];
 
-        if (privateInfo.chatPrefs[convId]?.deleted || privateInfo.chatPrefs[convId]?.archived) {
-          const nextPrefs = {
-            ...privateInfo.chatPrefs,
-            [convId]: { ...(privateInfo.chatPrefs[convId] || {}), deleted: false, archived: false },
-          };
-          const next = { ...privateInfo, chatPrefs: nextPrefs };
-          setPrivateInfo(next);
-          void persistPrivateInfo(signedInUid, next);
+        if (localPrefs.deletedChatIds.includes(convId)) {
+          updateLocalPrefs(signedInUid, {
+            ...localPrefs,
+            deletedChatIds: localPrefs.deletedChatIds.filter((id) => id !== convId),
+          });
+        }
+        if (remoteChatPrefs[convId]?.archived) {
+          const prefRef = doc(db, 'users', signedInUid, 'chatPreferences', convId);
+          void setDoc(
+            prefRef,
+            {
+              chatId: convId,
+              chatType: 'direct',
+              ownerUid: signedInUid,
+              pinned: Boolean(remoteChatPrefs[convId]?.pinned),
+              archived: false,
+              muted: Boolean(remoteChatPrefs[convId]?.muted),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true },
+          ).catch(() => undefined);
         }
 
         if (!existing) {
-          const participants = [signedInUid, otherUid].sort();
+          const [participantA, participantB] =
+            signedInUid < otherUid ? [signedInUid, otherUid] : [otherUid, signedInUid];
           void getDoc(doc(db, 'conversations', convId))
             .then((snap) => {
               if (snap.exists()) return;
               return setDoc(doc(db, 'conversations', convId), {
-                id: convId,
-                participants,
-                lastMessage: '',
-                lastSenderUid: signedInUid,
-                lastMessageAt: serverTimestamp(),
+                participantA,
+                participantB,
                 createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
+                lastMessage: null,
+                lastMessageAt: null,
+                lastMessageSenderId: null,
               });
             })
-            .catch((error) =>
-              handleFirestoreError(error, OperationType.CREATE, `conversations/${convId}`),
-            );
+            .catch((error) => {
+              showToast('Add each other as friends first to start a chat.');
+              handleFirestoreError(error, OperationType.CREATE, `conversations/${convId}`);
+            });
         }
 
         return convId;
@@ -1200,66 +1610,86 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
       sendDirectMessage: (conversationId, text, options) => {
         if (!signedInUid) return;
-        const clean = text.trim().slice(0, 2000);
+        const clean = text.trim().slice(0, 5000);
         const att = options?.attachment ?? null;
-        const imgUrl = (options?.imageUrl || '').trim().slice(0, 2000);
+        const imgUrl = toHttpsUrl(options?.imageUrl);
         if (!clean && !imgUrl && !att && !options?.watchInvite) return;
 
         const msgId = makeDocId('msg');
-        const previewFallback = att
-          ? att.isVoiceNote
-            ? `🎤 Voice message (${formatPlaybackTime(att.durationSec || 0)})`
-            : att.kind === 'image'
-              ? `📷 ${att.name}`
-              : att.kind === 'video'
-                ? `🎥 ${att.name}`
-                : att.kind === 'audio'
-                  ? `🎵 ${att.name}`
-                  : `📎 ${att.name}`
-          : options?.watchInvite
-            ? `🎬 Watch Party: ${options.watchInvite.title}`
-            : '📷 Photo';
-        const preview = (clean || previewFallback).slice(0, 500);
+        const conv = convsAsA[conversationId] || convsAsB[conversationId];
+        const parts = conversationId.split('_');
+        const recipientId =
+          conv?.otherUid ||
+          parts.find((p) => p !== signedInUid) ||
+          signedInUid;
+
+        const fallbackText = options?.watchInvite
+          ? `🎬 Watch Party: ${options.watchInvite.title}${options.watchInvite.code ? ` (Code: ${options.watchInvite.code})` : ''}`
+          : '';
+        const finalText = clean || fallbackText;
+        const attUrl = att ? toHttpsUrl(att.url) : null;
+
+        let msgPayload: Record<string, unknown>;
+        let preview = finalText;
+
+        if (imgUrl) {
+          msgPayload = {
+            senderId: signedInUid,
+            recipientId,
+            text: finalText,
+            imageUrl: imgUrl,
+            createdAt: serverTimestamp(),
+          };
+          preview = finalText || '📷 Photo';
+        } else if (att && attUrl) {
+          msgPayload = {
+            senderId: signedInUid,
+            recipientId,
+            text: finalText,
+            fileUrl: attUrl,
+            fileName: att.name || 'file',
+            fileSize: Math.max(0, Math.round(att.size || 0)),
+            fileMimeType: att.mimeType || 'application/octet-stream',
+            createdAt: serverTimestamp(),
+          };
+          preview =
+            finalText ||
+            (att.isVoiceNote
+              ? `🎤 Voice message (${formatPlaybackTime(att.durationSec || 0)})`
+              : `📎 ${att.name}`);
+        } else {
+          if (!finalText) return;
+          msgPayload = {
+            senderId: signedInUid,
+            recipientId,
+            text: finalText,
+            createdAt: serverTimestamp(),
+          };
+          preview = finalText;
+        }
 
         void (async () => {
           try {
-            // Ensure parent conversation exists before writing subcollection message (Master Gate)
             const convRef = doc(db, 'conversations', conversationId);
             const convSnap = await getDoc(convRef);
             if (!convSnap.exists()) {
-              const parts = conversationId.replace(/^dm_/, '').split('__');
-              if (parts.length === 2) {
-                await setDoc(convRef, {
-                  id: conversationId,
-                  participants: parts.sort(),
-                  lastMessage: preview,
-                  lastSenderUid: signedInUid,
-                  lastMessageAt: serverTimestamp(),
-                  createdAt: serverTimestamp(),
-                  updatedAt: serverTimestamp(),
-                });
-              }
+              const [participantA, participantB] =
+                signedInUid < recipientId ? [signedInUid, recipientId] : [recipientId, signedInUid];
+              await setDoc(convRef, {
+                participantA,
+                participantB,
+                createdAt: serverTimestamp(),
+                lastMessage: null,
+                lastMessageAt: null,
+                lastMessageSenderId: null,
+              });
             }
 
-            await setDoc(doc(db, 'conversations', conversationId, 'messages', msgId), {
-              id: msgId,
-              senderId: signedInUid,
-              text: clean,
-              imageUrl: imgUrl,
-              attachment: att,
-              watchInvite: options?.watchInvite ?? null,
-              replyTo: options?.replyTo ?? null,
-              deleted: false,
-              reactions: {},
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-
+            await setDoc(doc(db, 'conversations', conversationId, 'messages', msgId), msgPayload);
             await updateDoc(convRef, {
-              lastMessage: preview,
-              lastSenderUid: signedInUid,
+              lastMessage: preview.slice(0, 5000),
               lastMessageAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
+              lastMessageSenderId: signedInUid,
             });
           } catch (error) {
             handleFirestoreError(
@@ -1270,42 +1700,31 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           }
         })();
 
-        maybeAutoSaveChatMedia(att, imgUrl || null);
+        maybeAutoSaveChatMedia(att, imgUrl);
       },
 
-      createGroup: (name, description, memberIds) => {
+      createGroup: (name, _description, memberIds) => {
         if (!signedInUid) return '';
+        const members = Array.from(new Set([signedInUid, ...memberIds])).slice(0, 30);
+        if (members.length < 2) {
+          showToast('Pick at least one friend to create a group.');
+          return '';
+        }
         const groupId = makeDocId('group');
-        const cleanName = name.trim().slice(0, 80);
-        const cleanDesc = description.trim().slice(0, 240);
-        const members = Array.from(new Set([signedInUid, ...memberIds])).slice(0, 50);
+        const cleanName = name.trim().slice(0, 60) || 'Orbit Group';
 
         void (async () => {
           try {
             await setDoc(doc(db, 'groups', groupId), {
-              id: groupId,
               name: cleanName,
-              description: cleanDesc,
-              adminId: signedInUid,
+              createdBy: signedInUid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
               memberIds: members,
-              lastMessage: `Created group "${cleanName}"`.slice(0, 500),
-              lastMessageAt: serverTimestamp(),
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-            const initMsgId = makeDocId('gm');
-            await setDoc(doc(db, 'groups', groupId, 'messages', initMsgId), {
-              id: initMsgId,
-              senderId: signedInUid,
-              text: `Created group "${cleanName}"`,
-              imageUrl: '',
-              attachment: null,
-              watchInvite: null,
-              replyTo: null,
-              deleted: false,
-              reactions: {},
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
+              adminIds: [signedInUid],
+              lastMessage: null,
+              lastMessageAt: null,
+              lastMessageSenderId: null,
             });
             showToast(`Created ${cleanName}`);
           } catch (error) {
@@ -1318,46 +1737,64 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
       sendGroupMessage: (groupId, text, options) => {
         if (!signedInUid) return;
-        const clean = text.trim().slice(0, 2000);
+        const clean = text.trim().slice(0, 5000);
         const att = options?.attachment ?? null;
-        const imgUrl = (options?.imageUrl || '').trim().slice(0, 2000);
+        const imgUrl = toHttpsUrl(options?.imageUrl);
         if (!clean && !imgUrl && !att && !options?.watchInvite) return;
 
         const msgId = makeDocId('gm');
-        const previewFallback = att
-          ? att.isVoiceNote
-            ? `🎤 Voice message (${formatPlaybackTime(att.durationSec || 0)})`
-            : att.kind === 'image'
-              ? `📷 ${att.name}`
-              : att.kind === 'video'
-                ? `🎥 ${att.name}`
-                : att.kind === 'audio'
-                  ? `🎵 ${att.name}`
-                  : `📎 ${att.name}`
-          : options?.watchInvite
-            ? `🎬 Watch Party: ${options.watchInvite.title}`
-            : '📷 Photo';
+        const fallbackText = options?.watchInvite
+          ? `🎬 Watch Party: ${options.watchInvite.title}${options.watchInvite.code ? ` (Code: ${options.watchInvite.code})` : ''}`
+          : '';
+        const finalText = clean || fallbackText;
+        const attUrl = att ? toHttpsUrl(att.url) : null;
+
+        let msgPayload: Record<string, unknown>;
+        let previewBase = finalText;
+
+        if (imgUrl) {
+          msgPayload = {
+            senderId: signedInUid,
+            text: finalText,
+            imageUrl: imgUrl,
+            createdAt: serverTimestamp(),
+          };
+          previewBase = finalText || '📷 Photo';
+        } else if (att && attUrl) {
+          msgPayload = {
+            senderId: signedInUid,
+            text: finalText,
+            fileUrl: attUrl,
+            fileName: att.name || 'file',
+            fileSize: Math.max(0, Math.round(att.size || 0)),
+            fileMimeType: att.mimeType || 'application/octet-stream',
+            createdAt: serverTimestamp(),
+          };
+          previewBase =
+            finalText ||
+            (att.isVoiceNote
+              ? `🎤 Voice message (${formatPlaybackTime(att.durationSec || 0)})`
+              : `📎 ${att.name}`);
+        } else {
+          if (!finalText) return;
+          msgPayload = {
+            senderId: signedInUid,
+            text: finalText,
+            createdAt: serverTimestamp(),
+          };
+          previewBase = finalText;
+        }
+
         const firstName = currentUser.displayName.split(' ')[0] || currentUser.username;
-        const preview = `${firstName}: ${clean || previewFallback}`.slice(0, 500);
+        const preview = `${firstName}: ${previewBase}`.slice(0, 500);
 
         void (async () => {
           try {
-            await setDoc(doc(db, 'groups', groupId, 'messages', msgId), {
-              id: msgId,
-              senderId: signedInUid,
-              text: clean,
-              imageUrl: imgUrl,
-              attachment: att,
-              watchInvite: options?.watchInvite ?? null,
-              replyTo: options?.replyTo ?? null,
-              deleted: false,
-              reactions: {},
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
+            await setDoc(doc(db, 'groups', groupId, 'messages', msgId), msgPayload);
             await updateDoc(doc(db, 'groups', groupId), {
               lastMessage: preview,
               lastMessageAt: serverTimestamp(),
+              lastMessageSenderId: signedInUid,
               updatedAt: serverTimestamp(),
             });
           } catch (error) {
@@ -1369,12 +1806,20 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           }
         })();
 
-        maybeAutoSaveChatMedia(att, imgUrl || null);
+        maybeAutoSaveChatMedia(att, imgUrl);
       },
 
       reactToMessage: (chatId, isGroup, messageId, emoji) => {
         if (!signedInUid) return;
-        const chatKey = `${isGroup ? 'g' : 'd'}:${chatId}`;
+        if (isGroup) {
+          showToast('Reactions are supported in direct chats.');
+          return;
+        }
+        if (!ALLOWED_REACTION_EMOJIS.has(emoji)) {
+          showToast('That reaction emoji is not supported yet.');
+          return;
+        }
+        const chatKey = `d:${chatId}`;
         const list = messagesByChat[chatKey] || [];
         const target = list.find((m) => m.id === messageId);
         if (!target) return;
@@ -1386,82 +1831,146 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           nextReactions[signedInUid] = emoji;
         }
 
-        const parentCol = isGroup ? 'groups' : 'conversations';
-        void updateDoc(doc(db, parentCol, chatId, 'messages', messageId), {
+        void updateDoc(doc(db, 'conversations', chatId, 'messages', messageId), {
           reactions: nextReactions,
-          updatedAt: serverTimestamp(),
         }).catch((error) =>
           handleFirestoreError(
             error,
             OperationType.UPDATE,
-            `${parentCol}/${chatId}/messages/${messageId}`,
+            `conversations/${chatId}/messages/${messageId}`,
           ),
         );
       },
 
       deleteMessage: (chatId, isGroup, messageId) => {
         if (!signedInUid) return;
-        const parentCol = isGroup ? 'groups' : 'conversations';
-        void updateDoc(doc(db, parentCol, chatId, 'messages', messageId), {
-          deleted: true,
-          text: 'This message was deleted',
-          imageUrl: '',
-          attachment: null,
-          updatedAt: serverTimestamp(),
+        if (isGroup) {
+          showToast('Deleting messages in groups is not enabled in Rocket rules.');
+          return;
+        }
+        void updateDoc(doc(db, 'conversations', chatId, 'messages', messageId), {
+          deletedAt: serverTimestamp(),
+          deletedBy: signedInUid,
         }).catch((error) =>
           handleFirestoreError(
             error,
             OperationType.UPDATE,
-            `${parentCol}/${chatId}/messages/${messageId}`,
+            `conversations/${chatId}/messages/${messageId}`,
           ),
         );
       },
 
       updateChatPref: (chatId, patch) => {
         if (!signedInUid) return;
-        const nextPrefs = {
-          ...privateInfo.chatPrefs,
-          [chatId]: { ...(privateInfo.chatPrefs[chatId] || {}), ...patch },
+        if (patch.deleted !== undefined) {
+          const nextDeleted = patch.deleted
+            ? Array.from(new Set([...localPrefs.deletedChatIds, chatId]))
+            : localPrefs.deletedChatIds.filter((id) => id !== chatId);
+          updateLocalPrefs(signedInUid, { ...localPrefs, deletedChatIds: nextDeleted });
+        }
+        const isGroup = rawGroups.some((g) => g.id === chatId);
+        const existing = remoteChatPrefs[chatId] || {};
+        const payload = {
+          chatId,
+          chatType: isGroup ? 'group' : 'direct',
+          ownerUid: signedInUid,
+          pinned: patch.pinned !== undefined ? Boolean(patch.pinned) : Boolean(existing.pinned),
+          archived:
+            patch.archived !== undefined ? Boolean(patch.archived) : Boolean(existing.archived),
+          muted: patch.muted !== undefined ? Boolean(patch.muted) : Boolean(existing.muted),
+          updatedAt: serverTimestamp(),
         };
-        const next: PrivateInfoState = { ...privateInfo, chatPrefs: nextPrefs };
-        setPrivateInfo(next);
-        void persistPrivateInfo(signedInUid, next);
+        void setDoc(doc(db, 'users', signedInUid, 'chatPreferences', chatId), payload, {
+          merge: true,
+        }).catch(() => undefined);
       },
 
       acceptFriendRequest: (otherUid) => {
         if (!signedInUid) return;
-        const fid = makeFriendshipId(signedInUid, otherUid);
-        void updateDoc(doc(db, 'friendships', fid), {
+        const uid = signedInUid;
+        const requestId = `${otherUid}_${uid}`;
+        const friendshipId = makeSortedPairId(uid, otherUid);
+        const [userA, userB] = uid < otherUid ? [uid, otherUid] : [otherUid, uid];
+
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'friendRequests', requestId), {
           status: 'accepted',
-          updatedAt: serverTimestamp(),
-        })
+          acceptedAt: serverTimestamp(),
+        });
+        batch.set(doc(db, 'friendships', friendshipId), {
+          userA,
+          userB,
+          requestId,
+          createdAt: serverTimestamp(),
+        });
+        batch.set(doc(db, 'userFriends', `${uid}_${otherUid}`), {
+          ownerId: uid,
+          friendId: otherUid,
+          requestId,
+          createdAt: serverTimestamp(),
+        });
+        batch.set(doc(db, 'userFriends', `${otherUid}_${uid}`), {
+          ownerId: otherUid,
+          friendId: uid,
+          requestId,
+          createdAt: serverTimestamp(),
+        });
+
+        void batch
+          .commit()
           .then(() => showToast('Friend request accepted'))
           .catch((error) =>
-            handleFirestoreError(error, OperationType.UPDATE, `friendships/${fid}`),
+            handleFirestoreError(error, OperationType.UPDATE, `friendRequests/${requestId}`),
           );
       },
 
       declineFriendRequest: (otherUid) => {
         if (!signedInUid) return;
-        const fid = makeFriendshipId(signedInUid, otherUid);
-        void deleteDoc(doc(db, 'friendships', fid))
+        const requestId = `${otherUid}_${signedInUid}`;
+        void updateDoc(doc(db, 'friendRequests', requestId), {
+          status: 'declined',
+          declinedAt: serverTimestamp(),
+        })
           .then(() => showToast('Friend request declined'))
           .catch((error) =>
-            handleFirestoreError(error, OperationType.DELETE, `friendships/${fid}`),
+            handleFirestoreError(error, OperationType.UPDATE, `friendRequests/${requestId}`),
           );
       },
 
       addFriend: (targetUid) => {
         if (!signedInUid || targetUid === signedInUid) return;
+        const uid = signedInUid;
         const target = users[targetUid];
-        const fid = makeFriendshipId(signedInUid, targetUid);
 
-        // If target already sent us an incoming request, accept it directly
         if (incomingRequestIds.includes(targetUid)) {
-          void updateDoc(doc(db, 'friendships', fid), {
+          const requestId = `${targetUid}_${uid}`;
+          const friendshipId = makeSortedPairId(uid, targetUid);
+          const [userA, userB] = uid < targetUid ? [uid, targetUid] : [targetUid, uid];
+          const batch = writeBatch(db);
+          batch.update(doc(db, 'friendRequests', requestId), {
             status: 'accepted',
-            updatedAt: serverTimestamp(),
-          })
+            acceptedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'friendships', friendshipId), {
+            userA,
+            userB,
+            requestId,
+            createdAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'userFriends', `${uid}_${targetUid}`), {
+            ownerId: uid,
+            friendId: targetUid,
+            requestId,
+            createdAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'userFriends', `${targetUid}_${uid}`), {
+            ownerId: targetUid,
+            friendId: uid,
+            requestId,
+            createdAt: serverTimestamp(),
+          });
+          void batch
+            .commit()
             .then(() =>
               showToast(
                 target
@@ -1470,76 +1979,139 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               ),
             )
             .catch((error) =>
-              handleFirestoreError(error, OperationType.UPDATE, `friendships/${fid}`),
+              handleFirestoreError(error, OperationType.UPDATE, `friendRequests/${requestId}`),
             );
           return;
         }
 
-        const isTargetPrivate = target?.accountPrivacy === 'private';
-        const status: 'pending' | 'accepted' = isTargetPrivate ? 'pending' : 'accepted';
+        const requestId = `${uid}_${targetUid}`;
+        const existingOut = outgoingRequests.find((r) => r.id === requestId);
 
-        void setDoc(doc(db, 'friendships', fid), {
-          id: fid,
-          participants: [signedInUid, targetUid].sort(),
-          requesterUid: signedInUid,
-          recipientUid: targetUid,
-          status,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-          .then(() => {
-            if (isTargetPrivate) {
-              showToast(`Friend request sent to ${target?.displayName || 'user'}`);
-            } else {
-              showToast(
-                target ? `You and ${target.displayName} are now friends!` : 'Added to your orbit',
-              );
-            }
-          })
+        // Public account direct connect (allowed by rocket-87c6a rules when creating fresh)
+        if (target?.accountPrivacy === 'public' && !existingOut) {
+          const friendshipId = makeSortedPairId(uid, targetUid);
+          const [userA, userB] = uid < targetUid ? [uid, targetUid] : [targetUid, uid];
+          const batch = writeBatch(db);
+          batch.set(doc(db, 'friendRequests', requestId), {
+            senderId: uid,
+            recipientId: targetUid,
+            status: 'accepted',
+            createdAt: serverTimestamp(),
+            acceptedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'friendships', friendshipId), {
+            userA,
+            userB,
+            requestId,
+            createdAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'userFriends', `${uid}_${targetUid}`), {
+            ownerId: uid,
+            friendId: targetUid,
+            requestId,
+            createdAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'userFriends', `${targetUid}_${uid}`), {
+            ownerId: targetUid,
+            friendId: uid,
+            requestId,
+            createdAt: serverTimestamp(),
+          });
+          void batch
+            .commit()
+            .then(() => showToast(`You and ${target.displayName} are now friends!`))
+            .catch((error) =>
+              handleFirestoreError(error, OperationType.CREATE, `friendRequests/${requestId}`),
+            );
+          return;
+        }
+
+        const op =
+          existingOut?.status === 'declined'
+            ? updateDoc(doc(db, 'friendRequests', requestId), {
+                status: 'pending',
+                declinedAt: deleteField(),
+              })
+            : setDoc(doc(db, 'friendRequests', requestId), {
+                senderId: uid,
+                recipientId: targetUid,
+                status: 'pending',
+                createdAt: serverTimestamp(),
+              });
+
+        void op
+          .then(() => showToast(`Friend request sent to ${target?.displayName || 'user'}`))
           .catch((error) =>
-            handleFirestoreError(error, OperationType.CREATE, `friendships/${fid}`),
+            handleFirestoreError(error, OperationType.CREATE, `friendRequests/${requestId}`),
           );
       },
 
       cancelFriendRequest: (otherUid) => {
         if (!signedInUid) return;
-        const fid = makeFriendshipId(signedInUid, otherUid);
-        void deleteDoc(doc(db, 'friendships', fid))
+        const requestId = `${signedInUid}_${otherUid}`;
+        void updateDoc(doc(db, 'friendRequests', requestId), {
+          status: 'declined',
+          declinedAt: serverTimestamp(),
+        })
           .then(() => showToast('Friend request cancelled'))
           .catch((error) =>
-            handleFirestoreError(error, OperationType.DELETE, `friendships/${fid}`),
+            handleFirestoreError(error, OperationType.UPDATE, `friendRequests/${requestId}`),
           );
       },
 
       removeFriend: (otherUid) => {
         if (!signedInUid) return;
-        const fid = makeFriendshipId(signedInUid, otherUid);
-        void deleteDoc(doc(db, 'friendships', fid))
+        const uid = signedInUid;
+        const friendDoc = userFriends.find((f) => f.friendId === otherUid);
+        const requestId = friendDoc?.requestId || `${uid}_${otherUid}`;
+        const friendshipId = makeSortedPairId(uid, otherUid);
+
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'friendRequests', requestId), {
+          status: 'declined',
+          declinedAt: serverTimestamp(),
+          acceptedAt: deleteField(),
+        });
+        batch.delete(doc(db, 'friendships', friendshipId));
+        batch.delete(doc(db, 'userFriends', `${uid}_${otherUid}`));
+        batch.delete(doc(db, 'userFriends', `${otherUid}_${uid}`));
+
+        void batch
+          .commit()
           .then(() => {
-            if (privateInfo.closeFriendIds.includes(otherUid)) {
-              const next: PrivateInfoState = {
-                ...privateInfo,
-                closeFriendIds: privateInfo.closeFriendIds.filter((id) => id !== otherUid),
-              };
-              setPrivateInfo(next);
-              void persistPrivateInfo(signedInUid, next);
+            if (closeFriendIds.includes(otherUid)) {
+              const nextClose = closeFriendIds.filter((id) => id !== otherUid);
+              setCloseFriendIds(nextClose);
+              void setDoc(doc(db, 'privacyLists', uid), {
+                ownerUid: uid,
+                closeFriends: nextClose,
+                hiddenFrom: hiddenFromIds,
+                updatedAt: serverTimestamp(),
+              }).catch(() => undefined);
             }
             showToast('Removed from friends');
           })
           .catch((error) =>
-            handleFirestoreError(error, OperationType.DELETE, `friendships/${fid}`),
+            handleFirestoreError(error, OperationType.DELETE, `friendships/${friendshipId}`),
           );
       },
 
       toggleCloseFriend: (otherUid) => {
         if (!signedInUid) return;
-        const exists = privateInfo.closeFriendIds.includes(otherUid);
+        const uid = signedInUid;
+        const exists = closeFriendIds.includes(otherUid);
         const nextClose = exists
-          ? privateInfo.closeFriendIds.filter((id) => id !== otherUid)
-          : [...privateInfo.closeFriendIds, otherUid].slice(0, 200);
-        const next: PrivateInfoState = { ...privateInfo, closeFriendIds: nextClose };
-        setPrivateInfo(next);
-        void persistPrivateInfo(signedInUid, next);
+          ? closeFriendIds.filter((id) => id !== otherUid)
+          : [...closeFriendIds, otherUid].slice(0, 200);
+        setCloseFriendIds(nextClose);
+        void setDoc(doc(db, 'privacyLists', uid), {
+          ownerUid: uid,
+          closeFriends: nextClose,
+          hiddenFrom: hiddenFromIds,
+          updatedAt: serverTimestamp(),
+        }).catch((error) =>
+          handleFirestoreError(error, OperationType.WRITE, `privacyLists/${uid}`),
+        );
       },
     }),
     [
@@ -1547,21 +2119,33 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       signedInUid,
       needsProfileSetup,
       pendingAuthUser,
-      privateInfo,
+      localPrefs,
       currentUser,
       users,
       friendIds,
       incomingRequestIds,
       outgoingRequestIds,
+      closeFriendIds,
+      hiddenFromIds,
       posts,
       stories,
       conversations,
       groups,
+      chatPrefs,
       toastMessage,
+      showToast,
+      updateLocalPrefs,
       firebaseUser,
       likedPostIds,
-      rawConversations,
+      convsAsA,
+      convsAsB,
+      rawGroups,
+      remoteChatPrefs,
       messagesByChat,
+      outgoingRequests,
+      userFriends,
+      ownStories,
+      friendStories,
     ],
   );
 

@@ -83,9 +83,114 @@ interface ConnectedClient {
   displayName: string;
   username: string;
   roomId: string | null;
+  gameId: string | null;
   authenticated: boolean;
   isAlive: boolean;
 }
+
+type GameType = 'tictactoe' | 'connect4' | 'rps' | 'wordguess';
+type RpsMove = 'rock' | 'paper' | 'scissors';
+
+interface GamePlayer {
+  socketId: string;
+  uid: string;
+  displayName: string;
+  username: string;
+  seat: 0 | 1 | -1;
+}
+
+interface GameChatMessage {
+  id: string;
+  senderUid: string;
+  senderName: string;
+  type: 'text' | 'system';
+  text: string;
+  createdAt: number;
+}
+
+interface RpsRoundRecord {
+  round: number;
+  p0Move: RpsMove;
+  p1Move: RpsMove;
+  winnerSeat: 0 | 1 | 'draw';
+}
+
+interface ServerGameRoom {
+  id: string;
+  code: string;
+  gameType: GameType;
+  title: string;
+  hostUid: string;
+  hostName: string;
+  status: 'waiting' | 'playing' | 'finished';
+  players: GamePlayer[];
+  scores: [number, number];
+  startingSeat: 0 | 1;
+  invitedUids: string[];
+  messages: GameChatMessage[];
+  tictactoe?: {
+    board: Array<0 | 1 | null>;
+    turnSeat: 0 | 1;
+    winnerSeat: 0 | 1 | 'draw' | null;
+    winLine: number[] | null;
+  };
+  connect4?: {
+    board: Array<0 | 1 | null>;
+    turnSeat: 0 | 1;
+    winnerSeat: 0 | 1 | 'draw' | null;
+    winCells: number[] | null;
+    lastCell: number | null;
+  };
+  rps?: {
+    round: number;
+    firstTo: number;
+    pending: [RpsMove | null, RpsMove | null];
+    lastRound: RpsRoundRecord | null;
+    history: RpsRoundRecord[];
+    winnerSeat: 0 | 1 | null;
+  };
+  wordguess?: {
+    setterSeat: 0 | 1;
+    phase: 'setting' | 'guessing' | 'won' | 'lost';
+    secretWord: string;
+    hint: string;
+    guessedLetters: string[];
+    wrongCount: number;
+    maxWrong: number;
+    winnerSeat: 0 | 1 | null;
+  };
+  createdAt: number;
+  lastActivityAt: number;
+  emptySince: number | null;
+}
+
+const VALID_GAME_TYPES = new Set<string>(['tictactoe', 'connect4', 'rps', 'wordguess']);
+const VALID_RPS_MOVES = new Set<string>(['rock', 'paper', 'scissors']);
+const GAME_DEFAULT_TITLES: Record<GameType, string> = {
+  tictactoe: 'Tic Tac Toe',
+  connect4: 'Connect 4',
+  rps: 'Rock Paper Scissors',
+  wordguess: 'Word Guess',
+};
+const WORD_GUESS_BANK: Array<{ word: string; hint: string }> = [
+  { word: 'ROCKET', hint: 'Blasts off into orbit' },
+  { word: 'GALAXY', hint: 'Billions of stars together' },
+  { word: 'COFFEE', hint: 'Morning energy booster' },
+  { word: 'GUITAR', hint: 'Six-string instrument' },
+  { word: 'PIZZA', hint: 'Cheesy slice night' },
+  { word: 'SUNSET', hint: 'Colors at dusk' },
+  { word: 'PLANET', hint: 'Orbits a star' },
+  { word: 'PUZZLE', hint: 'Pieces that fit together' },
+  { word: 'CASTLE', hint: 'Medieval stone fortress' },
+  { word: 'LANTERN', hint: 'Portable glowing light' },
+  { word: 'DOLPHIN', hint: 'Friendly ocean swimmer' },
+  { word: 'THUNDER', hint: 'Follows a flash of lightning' },
+  { word: 'COMPASS', hint: 'Points north for explorers' },
+  { word: 'POPCORN', hint: 'Classic watch party snack' },
+  { word: 'BALLOON', hint: 'Floats up at parties' },
+  { word: 'VOYAGE', hint: 'A long exciting journey' },
+];
+const games = new Map<string, ServerGameRoom>();
 
 interface VerifiedFirebaseUser {
   uid: string;
@@ -114,22 +219,26 @@ const WS_HEARTBEAT_INTERVAL_MS = 25_000;
 function loadFirebaseConfig(): { projectId: string; apiKey: string } {
   let projectId = '';
   let apiKey = '';
-  try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
-        projectId?: unknown;
-        apiKey?: unknown;
-      };
-      if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
-        projectId = parsed.projectId.trim();
+  const candidates = ['rocket-firebase-config.json', 'firebase-applet-config.json'];
+  for (const filename of candidates) {
+    if (projectId && apiKey) break;
+    try {
+      const cfgPath = path.resolve(process.cwd(), filename);
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+          projectId?: unknown;
+          apiKey?: unknown;
+        };
+        if (!projectId && typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
+          projectId = parsed.projectId.trim();
+        }
+        if (!apiKey && typeof parsed.apiKey === 'string' && parsed.apiKey.trim()) {
+          apiKey = parsed.apiKey.trim();
+        }
       }
-      if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim()) {
-        apiKey = parsed.apiKey.trim();
-      }
+    } catch {
+      // ignore invalid config file
     }
-  } catch {
-    // ignore invalid config file
   }
   if (!projectId) {
     projectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
@@ -811,6 +920,334 @@ function sweepExpiredRooms() {
   if (removedAny) {
     broadcastRoomsList();
   }
+
+  let removedGame = false;
+  for (const game of Array.from(games.values())) {
+    const expiredEmpty =
+      game.players.length === 0 && game.emptySince !== null && now - game.emptySince > EMPTY_ROOM_TTL_MS;
+    const expiredInactive = now - game.lastActivityAt > INACTIVE_ROOM_TTL_MS;
+    if (expiredEmpty || expiredInactive) {
+      for (const p of game.players) {
+        const c = clients.get(p.socketId);
+        if (c && c.gameId === game.id) {
+          c.gameId = null;
+          sendJson(c.ws, { type: 'game:left', gameId: game.id, reason: 'Game room expired.' });
+        }
+      }
+      games.delete(game.id);
+      removedGame = true;
+    }
+  }
+  if (removedGame) {
+    broadcastGamesList();
+  }
+}
+
+// ==================== MINI-GAMES ENGINE (SERVER AUTHORITATIVE) ====================
+function generateGameCode(): string {
+  const existingCodes = new Set(Array.from(games.values()).map((g) => g.code.toUpperCase()));
+  for (let i = 0; i < 40; i++) {
+    const code = generateRoomCode();
+    if (!existingCodes.has(code)) return code;
+  }
+  return crypto.randomBytes(3).toString('hex').toUpperCase();
+}
+
+function appendGameMessage(game: ServerGameRoom, msg: GameChatMessage) {
+  game.messages.push(msg);
+  if (game.messages.length > 80) {
+    game.messages = game.messages.slice(-80);
+  }
+}
+
+function initGameRoundState(game: ServerGameRoom) {
+  const seatedCount = game.players.filter((p) => p.seat === 0 || p.seat === 1).length;
+  game.status = seatedCount >= 2 ? 'playing' : 'waiting';
+  if (game.gameType === 'tictactoe') {
+    game.tictactoe = {
+      board: Array(9).fill(null) as Array<0 | 1 | null>,
+      turnSeat: game.startingSeat,
+      winnerSeat: null,
+      winLine: null,
+    };
+  } else if (game.gameType === 'connect4') {
+    game.connect4 = {
+      board: Array(42).fill(null) as Array<0 | 1 | null>,
+      turnSeat: game.startingSeat,
+      winnerSeat: null,
+      winCells: null,
+      lastCell: null,
+    };
+  } else if (game.gameType === 'rps') {
+    game.rps = {
+      round: 1,
+      firstTo: 3,
+      pending: [null, null],
+      lastRound: null,
+      history: [],
+      winnerSeat: null,
+    };
+  } else if (game.gameType === 'wordguess') {
+    game.wordguess = {
+      setterSeat: game.startingSeat,
+      phase: 'setting',
+      secretWord: '',
+      hint: '',
+      guessedLetters: [],
+      wrongCount: 0,
+      maxWrong: 6,
+      winnerSeat: null,
+    };
+  }
+}
+
+function checkTicTacToeWinner(board: Array<0 | 1 | null>): { winnerSeat: 0 | 1 | 'draw' | null; winLine: number[] | null } {
+  const lines = [
+    [0, 1, 2],
+    [3, 4, 5],
+    [6, 7, 8],
+    [0, 3, 6],
+    [1, 4, 7],
+    [2, 5, 8],
+    [0, 4, 8],
+    [2, 4, 6],
+  ];
+  for (const line of lines) {
+    const [a, b, c] = line;
+    if (board[a] !== null && board[a] === board[b] && board[b] === board[c]) {
+      return { winnerSeat: board[a], winLine: line };
+    }
+  }
+  if (board.every((cell) => cell !== null)) {
+    return { winnerSeat: 'draw', winLine: null };
+  }
+  return { winnerSeat: null, winLine: null };
+}
+
+function checkConnect4Winner(board: Array<0 | 1 | null>): { winnerSeat: 0 | 1 | 'draw' | null; winCells: number[] | null } {
+  const rows = 6;
+  const cols = 7;
+  const dirs: Array<[number, number]> = [
+    [0, 1],
+    [1, 0],
+    [1, 1],
+    [1, -1],
+  ];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const seat = board[r * cols + c];
+      if (seat === null) continue;
+      for (const [dr, dc] of dirs) {
+        const cells = [r * cols + c];
+        for (let step = 1; step < 4; step++) {
+          const nr = r + dr * step;
+          const nc = c + dc * step;
+          if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) break;
+          if (board[nr * cols + nc] !== seat) break;
+          cells.push(nr * cols + nc);
+        }
+        if (cells.length === 4) {
+          return { winnerSeat: seat, winCells: cells };
+        }
+      }
+    }
+  }
+  if (board.every((cell) => cell !== null)) {
+    return { winnerSeat: 'draw', winCells: null };
+  }
+  return { winnerSeat: null, winCells: null };
+}
+
+function resolveRpsWinner(m0: RpsMove, m1: RpsMove): 0 | 1 | 'draw' {
+  if (m0 === m1) return 'draw';
+  if (
+    (m0 === 'rock' && m1 === 'scissors') ||
+    (m0 === 'paper' && m1 === 'rock') ||
+    (m0 === 'scissors' && m1 === 'paper')
+  ) {
+    return 0;
+  }
+  return 1;
+}
+
+function buildMaskedWord(secret: string, guessed: string[]): string {
+  const set = new Set(guessed);
+  return secret
+    .split('')
+    .map((ch) => (set.has(ch) ? ch : '_'))
+    .join('');
+}
+
+function getGameRoomSummaries() {
+  return Array.from(games.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((g) => ({
+      id: g.id,
+      code: g.code,
+      gameType: g.gameType,
+      title: g.title,
+      hostUid: g.hostUid,
+      hostName: g.hostName,
+      status: g.status,
+      playerCount: g.players.length,
+      seatedCount: g.players.filter((p) => p.seat === 0 || p.seat === 1).length,
+      scores: g.scores,
+      createdAt: g.createdAt,
+    }));
+}
+
+function serializeGameForClient(game: ServerGameRoom, viewerSocketId: string) {
+  const viewer = game.players.find((p) => p.socketId === viewerSocketId);
+  const viewerSeat = viewer?.seat ?? -1;
+
+  const base = {
+    id: game.id,
+    code: game.code,
+    gameType: game.gameType,
+    title: game.title,
+    hostUid: game.hostUid,
+    hostName: game.hostName,
+    status: game.status,
+    players: game.players,
+    scores: game.scores,
+    startingSeat: game.startingSeat,
+    invitedUids: game.invitedUids,
+    messages: game.messages,
+    createdAt: game.createdAt,
+  };
+
+  if (game.gameType === 'tictactoe' && game.tictactoe) {
+    return { ...base, tictactoe: game.tictactoe };
+  }
+  if (game.gameType === 'connect4' && game.connect4) {
+    return { ...base, connect4: game.connect4 };
+  }
+  if (game.gameType === 'rps' && game.rps) {
+    const myLockedMove =
+      viewerSeat === 0 ? game.rps.pending[0] : viewerSeat === 1 ? game.rps.pending[1] : null;
+    return {
+      ...base,
+      rps: {
+        round: game.rps.round,
+        firstTo: game.rps.firstTo,
+        myLockedMove,
+        p0Locked: game.rps.pending[0] !== null,
+        p1Locked: game.rps.pending[1] !== null,
+        lastRound: game.rps.lastRound,
+        history: game.rps.history,
+        winnerSeat: game.rps.winnerSeat,
+      },
+    };
+  }
+  if (game.gameType === 'wordguess' && game.wordguess) {
+    const wg = game.wordguess;
+    const canSeeSecret =
+      viewerSeat === wg.setterSeat || wg.phase === 'won' || wg.phase === 'lost';
+    return {
+      ...base,
+      wordguess: {
+        setterSeat: wg.setterSeat,
+        phase: wg.phase,
+        maskedWord: wg.secretWord ? buildMaskedWord(wg.secretWord, wg.guessedLetters) : '',
+        wordLength: wg.secretWord.length,
+        hint: wg.hint,
+        guessedLetters: wg.guessedLetters,
+        wrongCount: wg.wrongCount,
+        maxWrong: wg.maxWrong,
+        revealedWord: canSeeSecret && wg.secretWord ? wg.secretWord : null,
+        winnerSeat: wg.winnerSeat,
+      },
+    };
+  }
+  return base;
+}
+
+function broadcastGamesList() {
+  const payload = {
+    type: 'games:list',
+    games: getGameRoomSummaries(),
+    serverTime: Date.now(),
+  };
+  for (const client of clients.values()) {
+    if (client.authenticated) {
+      sendJson(client.ws, payload);
+    }
+  }
+}
+
+function broadcastGameState(gameId: string) {
+  const game = games.get(gameId);
+  if (!game) return;
+  const serverTime = Date.now();
+  for (const p of game.players) {
+    const c = clients.get(p.socketId);
+    if (c && c.authenticated) {
+      sendJson(c.ws, {
+        type: 'game:state',
+        game: serializeGameForClient(game, c.socketId),
+        serverTime,
+      });
+    }
+  }
+}
+
+function sendGameInvites(game: ServerGameRoom, senderName: string, targetUids: string[]) {
+  const targetSet = new Set(targetUids.filter((u) => typeof u === 'string' && u.trim()));
+  for (const uid of targetSet) {
+    if (!game.invitedUids.includes(uid)) game.invitedUids.push(uid);
+  }
+  for (const c of clients.values()) {
+    if (c.authenticated && targetSet.has(c.uid) && c.uid !== game.hostUid) {
+      sendJson(c.ws, {
+        type: 'game:invite',
+        gameId: game.id,
+        code: game.code,
+        gameType: game.gameType,
+        title: game.title,
+        hostName: senderName,
+      });
+    }
+  }
+}
+
+function removeClientFromCurrentGame(client: ConnectedClient) {
+  if (!client.gameId) return;
+  const game = games.get(client.gameId);
+  const oldGameId = client.gameId;
+  client.gameId = null;
+  if (!game) return;
+
+  const prevLen = game.players.length;
+  game.players = game.players.filter((p) => p.socketId !== client.socketId);
+  if (game.players.length === prevLen) return;
+
+  const now = Date.now();
+  game.lastActivityAt = now;
+  appendGameMessage(game, {
+    id: `gsys-${now}-${crypto.randomBytes(3).toString('hex')}`,
+    senderUid: client.uid,
+    senderName: client.displayName,
+    type: 'system',
+    text: 'left the game',
+    createdAt: now,
+  });
+
+  if (game.players.length === 0) {
+    game.emptySince = now;
+    if (game.status === 'playing') game.status = 'waiting';
+  } else {
+    const seatedCount = game.players.filter((p) => p.seat === 0 || p.seat === 1).length;
+    if (seatedCount < 2 && game.status === 'playing') {
+      game.status = 'waiting';
+    }
+    if (!game.players.some((p) => p.uid === game.hostUid)) {
+      game.hostUid = game.players[0].uid;
+      game.hostName = game.players[0].displayName;
+    }
+  }
+
+  broadcastGameState(oldGameId);
+  broadcastGamesList();
 }
 
 async function startServer() {
@@ -1343,6 +1780,7 @@ export class ErrorOverlay {}
       displayName: 'User',
       username: 'user',
       roomId: null,
+      gameId: null,
       authenticated: false,
       isAlive: true,
     };
@@ -1423,6 +1861,11 @@ export class ErrorOverlay {}
         sendJson(ws, {
           type: 'rooms:list',
           rooms: getSortedRoomSummaries(),
+          serverTime: Date.now(),
+        });
+        sendJson(ws, {
+          type: 'games:list',
+          games: getGameRoomSummaries(),
           serverTime: Date.now(),
         });
         return;
@@ -2040,15 +2483,432 @@ export class ErrorOverlay {}
           kind: data.kind === 'audio' ? 'audio' : 'screen',
           payload: data.payload,
         });
+        return;
+      }
+
+      // ==================== MINI-GAMES WS HANDLERS ====================
+      if (type === 'game:create') {
+        if (games.size >= 100) {
+          sendJson(ws, { type: 'error', message: 'Too many active games right now. Try again shortly.' });
+          return;
+        }
+        const rawType = typeof data.gameType === 'string' ? data.gameType : 'tictactoe';
+        if (!VALID_GAME_TYPES.has(rawType)) {
+          sendJson(ws, { type: 'error', message: 'Unsupported game type.' });
+          return;
+        }
+        const gameType = rawType as GameType;
+        removeClientFromCurrentGame(client);
+
+        const now = Date.now();
+        const gameId = `game-${crypto.randomUUID().slice(0, 8)}`;
+        const code = generateGameCode();
+        const title =
+          typeof data.title === 'string' && data.title.trim()
+            ? data.title.trim().slice(0, 60)
+            : `${GAME_DEFAULT_TITLES[gameType]}`;
+        const invitedUids = Array.isArray(data.invitedUids)
+          ? data.invitedUids
+              .filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
+              .slice(0, 20)
+          : [];
+
+        const game: ServerGameRoom = {
+          id: gameId,
+          code,
+          gameType,
+          title,
+          hostUid: client.uid,
+          hostName: client.displayName,
+          status: 'waiting',
+          players: [
+            {
+              socketId: client.socketId,
+              uid: client.uid,
+              displayName: client.displayName,
+              username: client.username,
+              seat: 0,
+            },
+          ],
+          scores: [0, 0],
+          startingSeat: 0,
+          invitedUids: [],
+          messages: [
+            {
+              id: `gsys-${now}-${crypto.randomBytes(3).toString('hex')}`,
+              senderUid: client.uid,
+              senderName: client.displayName,
+              type: 'system',
+              text: `started ${GAME_DEFAULT_TITLES[gameType]}`,
+              createdAt: now,
+            },
+          ],
+          createdAt: now,
+          lastActivityAt: now,
+          emptySince: null,
+        };
+        initGameRoundState(game);
+        games.set(gameId, game);
+        client.gameId = gameId;
+
+        if (invitedUids.length > 0) {
+          sendGameInvites(game, client.displayName, invitedUids);
+        }
+
+        sendJson(ws, {
+          type: 'game:created',
+          game: serializeGameForClient(game, client.socketId),
+          serverTime: Date.now(),
+        });
+        broadcastGamesList();
+        return;
+      }
+
+      if (type === 'game:join') {
+        const gameIdParam = typeof data.gameId === 'string' ? data.gameId : '';
+        const codeParam = typeof data.code === 'string' ? data.code.trim().toUpperCase() : '';
+        let game = gameIdParam ? games.get(gameIdParam) : undefined;
+        if (!game && codeParam) {
+          game = Array.from(games.values()).find((g) => g.code.toUpperCase() === codeParam);
+        }
+        if (!game) {
+          sendJson(ws, { type: 'error', message: 'Game room not found. Check the code and try again.' });
+          return;
+        }
+
+        if (client.gameId && client.gameId !== game.id) {
+          removeClientFromCurrentGame(client);
+        }
+        client.gameId = game.id;
+        game.emptySince = null;
+        game.lastActivityAt = Date.now();
+
+        const existingPlayer = game.players.find((p) => p.socketId === client.socketId);
+        if (!existingPlayer) {
+          // Assign first open player seat (0 or 1), otherwise join as spectator (-1)
+          const takenSeats = new Set(game.players.map((p) => p.seat));
+          const seat: 0 | 1 | -1 = !takenSeats.has(0) ? 0 : !takenSeats.has(1) ? 1 : -1;
+          game.players.push({
+            socketId: client.socketId,
+            uid: client.uid,
+            displayName: client.displayName,
+            username: client.username,
+            seat,
+          });
+          appendGameMessage(game, {
+            id: `gsys-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+            senderUid: client.uid,
+            senderName: client.displayName,
+            type: 'system',
+            text: seat === -1 ? 'joined to watch' : 'joined the match',
+            createdAt: Date.now(),
+          });
+          const seatedCount = game.players.filter((p) => p.seat === 0 || p.seat === 1).length;
+          if (seatedCount >= 2 && game.status === 'waiting') {
+            game.status = 'playing';
+          }
+        }
+
+        broadcastGameState(game.id);
+        broadcastGamesList();
+        return;
+      }
+
+      if (type === 'game:leave') {
+        const oldGameId = client.gameId;
+        removeClientFromCurrentGame(client);
+        sendJson(ws, { type: 'game:left', gameId: oldGameId });
+        return;
+      }
+
+      if (type === 'game:delete') {
+        const gameId = typeof data.gameId === 'string' && data.gameId ? data.gameId : client.gameId;
+        if (!gameId) return;
+        const game = games.get(gameId);
+        if (!game) {
+          sendJson(ws, { type: 'game:left', gameId });
+          broadcastGamesList();
+          return;
+        }
+        if (game.hostUid !== client.uid) {
+          sendJson(ws, { type: 'error', message: 'Only the host can delete this game room.' });
+          return;
+        }
+        for (const p of game.players) {
+          const c = clients.get(p.socketId);
+          if (c) {
+            if (c.gameId === gameId) c.gameId = null;
+            sendJson(c.ws, {
+              type: 'game:left',
+              gameId,
+              reason:
+                c.socketId === client.socketId
+                  ? 'Game room deleted.'
+                  : `${client.displayName} deleted the game room.`,
+            });
+          }
+        }
+        for (const c of clients.values()) {
+          if (c.gameId === gameId) {
+            c.gameId = null;
+            sendJson(c.ws, {
+              type: 'game:left',
+              gameId,
+              reason: `${client.displayName} deleted the game room.`,
+            });
+          }
+        }
+        games.delete(gameId);
+        if (client.gameId === gameId) {
+          client.gameId = null;
+        }
+        if (!game.players.some((p) => p.socketId === client.socketId)) {
+          sendJson(ws, { type: 'game:left', gameId, reason: 'Game room deleted.' });
+        }
+        broadcastGamesList();
+        return;
+      }
+
+      if (type === 'game:move') {
+        const gameId = typeof data.gameId === 'string' ? data.gameId : client.gameId;
+        if (!gameId) return;
+        const game = games.get(gameId);
+        if (!game) return;
+        const player = game.players.find((p) => p.socketId === client.socketId);
+        if (!player || (player.seat !== 0 && player.seat !== 1)) {
+          sendJson(ws, { type: 'error', message: 'You are spectating this match.' });
+          return;
+        }
+        const seat = player.seat;
+        const seatedCount = game.players.filter((p) => p.seat === 0 || p.seat === 1).length;
+        if (seatedCount < 2) {
+          sendJson(ws, { type: 'error', message: 'Waiting for your opponent to join.' });
+          return;
+        }
+        game.lastActivityAt = Date.now();
+
+        if (game.gameType === 'tictactoe' && game.tictactoe) {
+          const ttt = game.tictactoe;
+          if (ttt.winnerSeat !== null) return;
+          if (ttt.turnSeat !== seat) {
+            sendJson(ws, { type: 'error', message: "Wait — it's your opponent's turn." });
+            return;
+          }
+          const idx = typeof data.cell === 'number' ? Math.floor(data.cell) : -1;
+          if (idx < 0 || idx > 8 || ttt.board[idx] !== null) return;
+          ttt.board[idx] = seat;
+          const res = checkTicTacToeWinner(ttt.board);
+          if (res.winnerSeat !== null) {
+            ttt.winnerSeat = res.winnerSeat;
+            ttt.winLine = res.winLine;
+            game.status = 'finished';
+            if (res.winnerSeat === 0 || res.winnerSeat === 1) {
+              game.scores[res.winnerSeat] += 1;
+            }
+          } else {
+            ttt.turnSeat = seat === 0 ? 1 : 0;
+          }
+          broadcastGameState(gameId);
+          broadcastGamesList();
+          return;
+        }
+
+        if (game.gameType === 'connect4' && game.connect4) {
+          const c4 = game.connect4;
+          if (c4.winnerSeat !== null) return;
+          if (c4.turnSeat !== seat) {
+            sendJson(ws, { type: 'error', message: "Wait — it's your opponent's turn." });
+            return;
+          }
+          const col = typeof data.col === 'number' ? Math.floor(data.col) : -1;
+          if (col < 0 || col > 6) return;
+          let targetCell = -1;
+          for (let r = 5; r >= 0; r--) {
+            if (c4.board[r * 7 + col] === null) {
+              targetCell = r * 7 + col;
+              break;
+            }
+          }
+          if (targetCell === -1) return;
+          c4.board[targetCell] = seat;
+          c4.lastCell = targetCell;
+          const res = checkConnect4Winner(c4.board);
+          if (res.winnerSeat !== null) {
+            c4.winnerSeat = res.winnerSeat;
+            c4.winCells = res.winCells;
+            game.status = 'finished';
+            if (res.winnerSeat === 0 || res.winnerSeat === 1) {
+              game.scores[res.winnerSeat] += 1;
+            }
+          } else {
+            c4.turnSeat = seat === 0 ? 1 : 0;
+          }
+          broadcastGameState(gameId);
+          broadcastGamesList();
+          return;
+        }
+
+        if (game.gameType === 'rps' && game.rps) {
+          const rps = game.rps;
+          if (rps.winnerSeat !== null) return;
+          const move = typeof data.move === 'string' ? data.move : '';
+          if (!VALID_RPS_MOVES.has(move)) return;
+          if (rps.pending[seat] !== null) return;
+          rps.pending[seat] = move as RpsMove;
+
+          if (rps.pending[0] !== null && rps.pending[1] !== null) {
+            const p0Move = rps.pending[0];
+            const p1Move = rps.pending[1];
+            const roundWinner = resolveRpsWinner(p0Move, p1Move);
+            const record: RpsRoundRecord = {
+              round: rps.round,
+              p0Move,
+              p1Move,
+              winnerSeat: roundWinner,
+            };
+            rps.lastRound = record;
+            rps.history.push(record);
+            if (rps.history.length > 15) rps.history = rps.history.slice(-15);
+            rps.pending = [null, null];
+            rps.round += 1;
+            if (roundWinner === 0 || roundWinner === 1) {
+              game.scores[roundWinner] += 1;
+              if (game.scores[roundWinner] >= rps.firstTo) {
+                rps.winnerSeat = roundWinner;
+                game.status = 'finished';
+              }
+            }
+          }
+          broadcastGameState(gameId);
+          broadcastGamesList();
+          return;
+        }
+
+        if (game.gameType === 'wordguess' && game.wordguess) {
+          const wg = game.wordguess;
+          if (wg.phase === 'setting') {
+            if (seat !== wg.setterSeat) return;
+            if (data.random === true) {
+              const pick = WORD_GUESS_BANK[Math.floor(Math.random() * WORD_GUESS_BANK.length)];
+              wg.secretWord = pick.word;
+              wg.hint = pick.hint;
+              wg.phase = 'guessing';
+              wg.guessedLetters = [];
+              wg.wrongCount = 0;
+              broadcastGameState(gameId);
+              return;
+            }
+            const rawWord = typeof data.word === 'string' ? data.word.trim().toUpperCase() : '';
+            if (!/^[A-Z]{3,14}$/.test(rawWord)) {
+              sendJson(ws, { type: 'error', message: 'Enter a word of 3–14 letters (A–Z only).' });
+              return;
+            }
+            const hint = typeof data.hint === 'string' ? data.hint.trim().slice(0, 80) : '';
+            wg.secretWord = rawWord;
+            wg.hint = hint;
+            wg.phase = 'guessing';
+            wg.guessedLetters = [];
+            wg.wrongCount = 0;
+            broadcastGameState(gameId);
+            return;
+          }
+          if (wg.phase === 'guessing') {
+            if (seat === wg.setterSeat) return;
+            const letter = typeof data.letter === 'string' ? data.letter.trim().toUpperCase() : '';
+            if (!/^[A-Z]$/.test(letter)) return;
+            if (wg.guessedLetters.includes(letter)) return;
+            wg.guessedLetters.push(letter);
+            if (!wg.secretWord.includes(letter)) {
+              wg.wrongCount += 1;
+            }
+            const masked = buildMaskedWord(wg.secretWord, wg.guessedLetters);
+            if (!masked.includes('_')) {
+              wg.phase = 'won';
+              wg.winnerSeat = seat;
+              game.scores[seat] += 1;
+              game.status = 'finished';
+            } else if (wg.wrongCount >= wg.maxWrong) {
+              wg.phase = 'lost';
+              wg.winnerSeat = wg.setterSeat;
+              game.scores[wg.setterSeat] += 1;
+              game.status = 'finished';
+            }
+            broadcastGameState(gameId);
+            broadcastGamesList();
+            return;
+          }
+        }
+        return;
+      }
+
+      if (type === 'game:rematch') {
+        const gameId = typeof data.gameId === 'string' ? data.gameId : client.gameId;
+        if (!gameId) return;
+        const game = games.get(gameId);
+        if (!game) return;
+        const player = game.players.find((p) => p.socketId === client.socketId);
+        if (!player || (player.seat !== 0 && player.seat !== 1)) return;
+
+        game.startingSeat = game.startingSeat === 0 ? 1 : 0;
+        if (game.gameType === 'rps') {
+          // Best-of-5 match restarts cleanly; keep running match wins only on full rematch
+          game.scores = [0, 0];
+        }
+        initGameRoundState(game);
+        game.lastActivityAt = Date.now();
+        appendGameMessage(game, {
+          id: `gsys-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          senderUid: client.uid,
+          senderName: client.displayName,
+          type: 'system',
+          text: 'started a rematch',
+          createdAt: Date.now(),
+        });
+        broadcastGameState(gameId);
+        broadcastGamesList();
+        return;
+      }
+
+      if (type === 'game:chat') {
+        const gameId = typeof data.gameId === 'string' ? data.gameId : client.gameId;
+        const text = typeof data.text === 'string' ? data.text.trim().slice(0, 300) : '';
+        if (!gameId || !text) return;
+        const game = games.get(gameId);
+        if (!game) return;
+        if (!game.players.some((p) => p.socketId === client.socketId)) return;
+        game.lastActivityAt = Date.now();
+        appendGameMessage(game, {
+          id: `gmsg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          senderUid: client.uid,
+          senderName: client.displayName,
+          type: 'text',
+          text,
+          createdAt: Date.now(),
+        });
+        broadcastGameState(gameId);
+        return;
+      }
+
+      if (type === 'game:invite') {
+        const gameId = typeof data.gameId === 'string' ? data.gameId : client.gameId;
+        const targetUids = Array.isArray(data.targetUids)
+          ? data.targetUids.filter((u): u is string => typeof u === 'string').slice(0, 20)
+          : [];
+        if (!gameId || targetUids.length === 0) return;
+        const game = games.get(gameId);
+        if (!game) return;
+        sendGameInvites(game, client.displayName, targetUids);
+        return;
       }
       } catch (err) {
         console.error('[Rocket WS] Message handler error:', err instanceof Error ? err.message : err);
-        sendJson(ws, { type: 'error', message: 'Something went wrong in the watch party.' });
+        sendJson(ws, { type: 'error', message: 'Something went wrong in Rocket Together.' });
       }
     });
 
     ws.on('close', () => {
       removeClientFromCurrentRoom(client);
+      removeClientFromCurrentGame(client);
       clients.delete(socketId);
     });
   });

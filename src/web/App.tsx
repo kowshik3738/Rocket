@@ -16,20 +16,29 @@ import { RocketBrand } from './components/ui';
 
 function RocketShell() {
   const { authReady, currentUser, signedIn, toastMessage, openOrCreateConversation } = useRocket();
-  const { activeRoom, incomingInvite, joinRoom, dismissInvite } = useTogether();
+  const {
+    activeRoom,
+    incomingInvite,
+    joinRoom,
+    dismissInvite,
+    activeGame,
+    incomingGameInvite,
+    joinGame,
+    dismissGameInvite,
+  } = useTogether();
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [showFriends, setShowFriends] = useState(false);
   const [viewingUserUid, setViewingUserUid] = useState<string | null>(null);
   const [pendingChat, setPendingChat] = useState<{ id: string; isGroup: boolean } | null>(null);
 
-  // If a user joins a watch party via ?room=CODE deep link or chat invite, open the Together tab automatically
+  // If a user joins a watch party or game via deep link or invite, open the Together tab automatically
   useEffect(() => {
-    if (activeRoom) {
+    if (activeRoom || activeGame) {
       setShowFriends(false);
       setViewingUserUid(null);
       setActiveTab('together');
     }
-  }, [activeRoom]);
+  }, [activeRoom, activeGame]);
 
   if (!authReady) {
     return (
@@ -110,6 +119,37 @@ function RocketShell() {
               <button
                 type="button"
                 onClick={dismissInvite}
+                className="w-7 h-7 rounded-full text-xs text-slate-400 hover:text-white cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        ) : incomingGameInvite ? (
+          <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-[460px] rounded-2xl border p-3.5 shadow-2xl flex items-center justify-between gap-3 bg-[#111625] border-[#10B981]/50">
+            <div className="min-w-0">
+              <div className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#10B981]">
+                <Sparkles size={11} /> Game Invite
+              </div>
+              <div className="text-xs font-bold text-white truncate">
+                {incomingGameInvite.hostName} challenged you to {incomingGameInvite.title}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  joinGame({ gameId: incomingGameInvite.gameId, code: incomingGameInvite.code });
+                  setShowFriends(false);
+                  setActiveTab('together');
+                }}
+                className="px-3 py-1.5 rounded-full text-xs font-bold text-white bg-[#10B981] cursor-pointer"
+              >
+                Play
+              </button>
+              <button
+                type="button"
+                onClick={dismissGameInvite}
                 className="w-7 h-7 rounded-full text-xs text-slate-400 hover:text-white cursor-pointer"
               >
                 ✕

@@ -6,6 +6,7 @@ import {
   Crown,
   Film,
   FolderOpen,
+  Gamepad2,
   Globe,
   Hash,
   ListVideo,
@@ -29,13 +30,24 @@ import {
   ControllerMode,
   extractGoogleDriveEmbedUrl,
   extractYouTubeId,
+  GAME_CONFIG,
+  GameType,
   isValidSafeUrl,
   TOGETHER_QUICK_PICKS,
   WATCH_SOURCE_CONFIG,
   WatchSourceType,
 } from '../types';
+import {
+  Connect4Board,
+  GameRematchBar,
+  RpsBoard,
+  TicTacToeBoard,
+  WordGuessBoard,
+} from '../components/GameBoards';
 import { TogetherPlayer } from '../components/TogetherPlayer';
 import { ModalShell, RocketAvatar } from '../components/ui';
+
+const GAME_KEYS: GameType[] = ['tictactoe', 'connect4', 'rps', 'wordguess'];
 
 const SOURCE_KEYS: WatchSourceType[] = [
   'youtube',
@@ -99,10 +111,46 @@ export function TogetherScreen() {
     stopScreenShare,
     toggleMic,
     uploadLocalVideo,
+    games,
+    activeGame,
+    createGame,
+    joinGame,
+    leaveGame,
+    deleteGame,
+    sendGameMove,
+    requestRematch,
+    sendGameChat,
+    inviteFriendsToGame,
   } = useTogether();
 
-  // Lobby join-by-code
+  // Lobby mode switcher (Watch vs Games)
+  const [togetherTab, setTogetherTab] = useState<'watch' | 'games'>('watch');
   const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [gameCodeInput, setGameCodeInput] = useState('');
+
+  // Create Game Modal State
+  const [gameModalOpen, setGameModalOpen] = useState(false);
+  const [selectedGameType, setSelectedGameType] = useState<GameType>('tictactoe');
+  const [gameTitleInput, setGameTitleInput] = useState('');
+  const [gameInviteSelection, setGameInviteSelection] = useState<string[]>([]);
+
+  // Active Game Room State
+  const [gameChatInput, setGameChatInput] = useState('');
+  const [gameInviteModalOpen, setGameInviteModalOpen] = useState(false);
+  const [inGameInviteSelection, setInGameInviteSelection] = useState<string[]>([]);
+  const [deleteConfirmGame, setDeleteConfirmGame] = useState<{ id: string; title: string } | null>(null);
+  const gameChatEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    gameChatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeGame?.messages.length]);
+
+  const openCreateGameModal = (type: GameType) => {
+    setSelectedGameType(type);
+    setGameTitleInput(GAME_CONFIG[type].name);
+    setGameInviteSelection([]);
+    setGameModalOpen(true);
+  };
 
   // Create Room Modal State
   const [modalOpen, setModalOpen] = useState(false);
@@ -897,6 +945,396 @@ export function TogetherScreen() {
     );
   }
 
+  // ==================== ACTIVE MULTIPLAYER GAME ROOM ====================
+  if (activeGame) {
+    const gConf = GAME_CONFIG[activeGame.gameType];
+    const mePlayer = activeGame.players.find((p) => p.socketId === socketId);
+    const mySeat: 0 | 1 | -1 = mePlayer?.seat ?? -1;
+    const p0 = activeGame.players.find((p) => p.seat === 0);
+    const p1 = activeGame.players.find((p) => p.seat === 1);
+    const isFinished = activeGame.status === 'finished';
+
+    const handleCopyGameInvite = () => {
+      const url = `${window.location.origin}${window.location.pathname}?game=${activeGame.code}`;
+      if (navigator.clipboard) {
+        void navigator.clipboard.writeText(url).catch(() => undefined);
+      }
+      showToast(`Game invite link copied! Code: ${activeGame.code}`);
+    };
+
+    const handleSendGameChat = (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!gameChatInput.trim()) return;
+      sendGameChat(gameChatInput);
+      setGameChatInput('');
+    };
+
+    return (
+      <div className="pb-28">
+        <header
+          className="flex items-center justify-between gap-2 px-3 py-2.5 border-b sticky top-0 z-20"
+          style={{
+            backgroundColor: 'var(--rk-bg)',
+            borderColor: 'var(--rk-border-subtle)',
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={leaveGame}
+              className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+              style={{ color: 'var(--rk-text)', backgroundColor: 'var(--rk-surface-secondary)' }}
+              aria-label="Leave game"
+            >
+              <ArrowLeft size={16} />
+            </button>
+            <div className="min-w-0">
+              <div className="text-sm font-extrabold truncate" style={{ color: 'var(--rk-text)' }}>
+                {gConf.emoji} {activeGame.title}
+              </div>
+              <div className="text-[11px] font-mono" style={{ color: 'var(--rk-text-muted)' }}>
+                Code {activeGame.code} · {activeGame.players.length} in room
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleCopyGameInvite}
+              className="w-8 h-8 rounded-full flex items-center justify-center border cursor-pointer"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border-subtle)',
+                color: 'var(--rk-text)',
+              }}
+              title="Copy game link"
+            >
+              <Copy size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setInGameInviteSelection([]);
+                setGameInviteModalOpen(true);
+              }}
+              className="px-3 h-8 rounded-full text-xs font-bold text-white inline-flex items-center gap-1 cursor-pointer"
+              style={{ backgroundColor: gConf.accent }}
+            >
+              <UserPlus size={13} /> Invite
+            </button>
+            {activeGame.hostUid === currentUser.uid ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setDeleteConfirmGame({ id: activeGame.id, title: activeGame.title })
+                }
+                className="w-8 h-8 rounded-full flex items-center justify-center border cursor-pointer text-red-400 border-red-500/30 bg-red-500/10"
+                title="Delete game room"
+                aria-label="Delete game room"
+              >
+                <Trash2 size={14} />
+              </button>
+            ) : null}
+          </div>
+        </header>
+
+        <div className="p-4 space-y-4">
+          {/* Player Scoreboard */}
+          <div
+            className="rounded-2xl border p-3 flex items-center justify-between gap-2"
+            style={{
+              backgroundColor: 'var(--rk-surface-secondary)',
+              borderColor: 'var(--rk-border-subtle)',
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <RocketAvatar uid={p0?.uid || 'p0'} name={p0?.displayName || '?'} size={34} />
+              <div className="min-w-0">
+                <div className="text-xs font-bold truncate" style={{ color: 'var(--rk-text)' }}>
+                  {p0 ? (p0.seat === mySeat ? `${p0.displayName} (You)` : p0.displayName) : 'Waiting...'}
+                </div>
+                <div className="text-[10px] font-bold uppercase" style={{ color: '#7052FF' }}>
+                  {activeGame.gameType === 'tictactoe' ? 'Player X' : activeGame.gameType === 'connect4' ? 'Violet' : 'Player 1'}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-3 py-1 rounded-xl text-center font-black font-mono text-base shrink-0" style={{ backgroundColor: 'var(--rk-surface)', color: 'var(--rk-text)' }}>
+              {activeGame.scores[0]} : {activeGame.scores[1]}
+            </div>
+
+            <div className="flex items-center gap-2 min-w-0 flex-1 justify-end text-right">
+              <div className="min-w-0">
+                <div className="text-xs font-bold truncate" style={{ color: 'var(--rk-text)' }}>
+                  {p1 ? (p1.seat === mySeat ? `${p1.displayName} (You)` : p1.displayName) : 'Open seat'}
+                </div>
+                <div className="text-[10px] font-bold uppercase" style={{ color: '#FF3E83' }}>
+                  {activeGame.gameType === 'tictactoe' ? 'Player O' : activeGame.gameType === 'connect4' ? 'Pink' : 'Player 2'}
+                </div>
+              </div>
+              <RocketAvatar uid={p1?.uid || 'p1'} name={p1?.displayName || '?'} size={34} />
+            </div>
+          </div>
+
+          {mySeat === -1 ? (
+            <div className="text-center text-xs font-semibold py-1.5 px-3 rounded-xl border" style={{ borderColor: 'var(--rk-border-subtle)', color: 'var(--rk-text-muted)' }}>
+              Spectating this live match
+            </div>
+          ) : null}
+
+          {/* Live Game Board */}
+          <div
+            className="rounded-2xl border p-4 space-y-4"
+            style={{
+              backgroundColor: 'var(--rk-surface)',
+              borderColor: 'var(--rk-border-subtle)',
+            }}
+          >
+            {activeGame.gameType === 'tictactoe' ? (
+              <TicTacToeBoard game={activeGame} mySeat={mySeat} onMove={sendGameMove} />
+            ) : activeGame.gameType === 'connect4' ? (
+              <Connect4Board game={activeGame} mySeat={mySeat} onMove={sendGameMove} />
+            ) : activeGame.gameType === 'rps' ? (
+              <RpsBoard game={activeGame} mySeat={mySeat} onMove={sendGameMove} />
+            ) : (
+              <WordGuessBoard game={activeGame} mySeat={mySeat} onMove={sendGameMove} />
+            )}
+
+            <GameRematchBar
+              show={isFinished && (mySeat === 0 || mySeat === 1)}
+              onRematch={requestRematch}
+            />
+          </div>
+
+          {/* Waiting invite helper */}
+          {!p1 && mySeat !== -1 ? (
+            <div
+              className="rounded-2xl border p-3.5 flex items-center justify-between gap-3"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border-subtle)',
+              }}
+            >
+              <div className="text-xs" style={{ color: 'var(--rk-text-secondary)' }}>
+                Share code <span className="font-mono font-bold" style={{ color: 'var(--rk-text)' }}>{activeGame.code}</span> or invite a friend to play!
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setInGameInviteSelection([]);
+                  setGameInviteModalOpen(true);
+                }}
+                className="px-3 py-1.5 rounded-full text-xs font-bold text-white shrink-0 cursor-pointer"
+                style={{ backgroundColor: gConf.accent }}
+              >
+                Invite Friend
+              </button>
+            </div>
+          ) : null}
+
+          {/* Compact Match Chat */}
+          <div
+            className="rounded-2xl border overflow-hidden"
+            style={{
+              backgroundColor: 'var(--rk-surface)',
+              borderColor: 'var(--rk-border-subtle)',
+            }}
+          >
+            <div
+              className="px-3.5 py-2 border-b text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5"
+              style={{ borderColor: 'var(--rk-border-subtle)', color: 'var(--rk-text-muted)' }}
+            >
+              <MessageCircle size={12} /> Match Chat
+            </div>
+            <div className="max-h-[160px] overflow-y-auto p-3 space-y-1.5">
+              {activeGame.messages.map((m) => (
+                <div key={m.id} className="text-xs">
+                  {m.type === 'system' ? (
+                    <span style={{ color: 'var(--rk-text-muted)' }}>
+                      <strong style={{ color: 'var(--rk-text-secondary)' }}>{m.senderName}</strong> {m.text}
+                    </span>
+                  ) : (
+                    <span style={{ color: 'var(--rk-text)' }}>
+                      <strong style={{ color: gConf.accent }}>{m.senderName}:</strong> {m.text}
+                    </span>
+                  )}
+                </div>
+              ))}
+              <div ref={gameChatEndRef} />
+            </div>
+            <form
+              onSubmit={handleSendGameChat}
+              className="flex items-center gap-2 p-2 border-t"
+              style={{ borderColor: 'var(--rk-border-subtle)' }}
+            >
+              <input
+                type="text"
+                value={gameChatInput}
+                onChange={(e) => setGameChatInput(e.target.value)}
+                placeholder="Say gg or send a message..."
+                className="flex-1 bg-transparent px-2 text-xs outline-none"
+                style={{ color: 'var(--rk-text)' }}
+              />
+              <button
+                type="submit"
+                disabled={!gameChatInput.trim()}
+                className="w-8 h-8 rounded-full flex items-center justify-center text-white disabled:opacity-40 cursor-pointer"
+                style={{ backgroundColor: gConf.accent }}
+              >
+                <Send size={13} />
+              </button>
+            </form>
+          </div>
+        </div>
+
+        {/* Invite Friends Modal inside Game */}
+        <ModalShell
+          open={gameInviteModalOpen}
+          onClose={() => setGameInviteModalOpen(false)}
+          title={`Invite Friends to ${gConf.name}`}
+        >
+          <div className="p-5 space-y-4">
+            <div
+              className="rounded-2xl border p-3.5 flex items-center justify-between gap-3"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border-subtle)',
+              }}
+            >
+              <div>
+                <div className="text-[11px] font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
+                  Game Code
+                </div>
+                <div className="text-lg font-black tracking-widest font-mono" style={{ color: gConf.accent }}>
+                  {activeGame.code}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCopyGameInvite}
+                className="px-3.5 py-2 rounded-full text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                style={{ backgroundColor: gConf.accent }}
+              >
+                <Copy size={13} /> Copy Link
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {friendIds.length === 0 ? (
+                <div
+                  className="rounded-xl border p-3.5 text-xs text-center"
+                  style={{
+                    backgroundColor: 'var(--rk-surface-secondary)',
+                    borderColor: 'var(--rk-border-subtle)',
+                    color: 'var(--rk-text-secondary)',
+                  }}
+                >
+                  No friends added yet. Copy the game code or link above to challenge anyone!
+                </div>
+              ) : (
+                friendIds.map((uid) => {
+                  const f = users[uid];
+                  if (!f) return null;
+                  const checked = inGameInviteSelection.includes(uid);
+                  return (
+                    <button
+                      key={uid}
+                      type="button"
+                      onClick={() =>
+                        setInGameInviteSelection((prev) =>
+                          prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid],
+                        )
+                      }
+                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl border cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--rk-surface-secondary)',
+                        borderColor: checked ? gConf.accent : 'var(--rk-border-subtle)',
+                      }}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <RocketAvatar uid={uid} name={f.displayName} size={32} online={f.online} />
+                        <div className="text-left">
+                          <div className="text-xs font-bold" style={{ color: 'var(--rk-text)' }}>
+                            {f.displayName}
+                          </div>
+                          <div className="text-[11px]" style={{ color: 'var(--rk-text-muted)' }}>
+                            @{f.username}
+                          </div>
+                        </div>
+                      </div>
+                      <div
+                        className="w-5 h-5 rounded-md border flex items-center justify-center"
+                        style={{
+                          backgroundColor: checked ? gConf.accent : 'transparent',
+                          borderColor: checked ? gConf.accent : 'var(--rk-border)',
+                          color: '#FFFFFF',
+                        }}
+                      >
+                        {checked ? <Check size={12} /> : null}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={inGameInviteSelection.length === 0}
+              onClick={() => {
+                inviteFriendsToGame(inGameInviteSelection);
+                setGameInviteModalOpen(false);
+              }}
+              className="w-full py-3 rounded-full text-sm font-bold text-white cursor-pointer disabled:opacity-40"
+              style={{ backgroundColor: gConf.accent }}
+            >
+              Send Game Invite ({inGameInviteSelection.length})
+            </button>
+          </div>
+        </ModalShell>
+
+        <ModalShell
+          open={Boolean(deleteConfirmGame)}
+          onClose={() => setDeleteConfirmGame(null)}
+          title="Delete Game Room?"
+        >
+          <div className="p-5 space-y-4">
+            <p className="text-sm" style={{ color: 'var(--rk-text-secondary)' }}>
+              Delete <span className="font-bold" style={{ color: 'var(--rk-text)' }}>{deleteConfirmGame?.title}</span>? Everyone inside will be disconnected and the room will be removed.
+            </p>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmGame(null)}
+                className="py-2.5 rounded-full text-xs font-bold border cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--rk-surface-secondary)',
+                  borderColor: 'var(--rk-border)',
+                  color: 'var(--rk-text)',
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (deleteConfirmGame) {
+                    deleteGame(deleteConfirmGame.id);
+                    setDeleteConfirmGame(null);
+                  }
+                }}
+                className="py-2.5 rounded-full text-xs font-bold text-white bg-red-500 cursor-pointer"
+              >
+                Delete Room
+              </button>
+            </div>
+          </div>
+        </ModalShell>
+      </div>
+    );
+  }
+
   // ==================== TOGETHER LOBBY ====================
   return (
     <div className="pb-28">
@@ -911,13 +1349,57 @@ export function TogetherScreen() {
         </div>
         <button
           type="button"
-          onClick={() => openCreateModal('youtube')}
+          onClick={() =>
+            togetherTab === 'games' ? openCreateGameModal('tictactoe') : openCreateModal('youtube')
+          }
           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-bold text-white cursor-pointer"
           style={{ backgroundColor: 'var(--rk-accent)' }}
         >
-          <Plus size={15} /> New Party
+          <Plus size={15} /> {togetherTab === 'games' ? 'New Game' : 'New Party'}
         </button>
       </header>
+
+      {/* Watch vs Games Switcher */}
+      <div className="px-4 pt-3">
+        <div
+          className="grid grid-cols-2 p-1 rounded-2xl border"
+          style={{
+            backgroundColor: 'var(--rk-surface-secondary)',
+            borderColor: 'var(--rk-border-subtle)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setTogetherTab('watch')}
+            className="h-9 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            style={{
+              backgroundColor: togetherTab === 'watch' ? 'var(--rk-surface)' : 'transparent',
+              color: togetherTab === 'watch' ? 'var(--rk-text)' : 'var(--rk-text-muted)',
+            }}
+          >
+            <Film size={14} /> Watch Parties
+          </button>
+          <button
+            type="button"
+            onClick={() => setTogetherTab('games')}
+            className="h-9 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            style={{
+              backgroundColor: togetherTab === 'games' ? 'var(--rk-surface)' : 'transparent',
+              color: togetherTab === 'games' ? 'var(--rk-text)' : 'var(--rk-text-muted)',
+            }}
+          >
+            <Gamepad2 size={14} /> Games
+            {games.length > 0 ? (
+              <span
+                className="px-1.5 py-0.5 rounded-full text-[10px] font-black text-white"
+                style={{ backgroundColor: '#10B981' }}
+              >
+                {games.length}
+              </span>
+            ) : null}
+          </button>
+        </div>
+      </div>
 
       <div className="p-4 space-y-6">
         {connectionError ? (
@@ -933,8 +1415,10 @@ export function TogetherScreen() {
           </div>
         ) : null}
 
-        {/* Hero + Join by Room Code */}
-        <section
+        {togetherTab === 'watch' ? (
+          <>
+            {/* Hero + Join by Room Code */}
+            <section
           className="rounded-2xl border p-4 space-y-3"
           style={{
             backgroundColor: 'var(--rk-surface-secondary)',
@@ -1151,6 +1635,273 @@ export function TogetherScreen() {
             })}
           </div>
         </section>
+          </>
+        ) : (
+          <>
+            {/* Hero + Join by Game Code */}
+            <section
+              className="rounded-2xl border p-4 space-y-3"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border-subtle)',
+              }}
+            >
+              <div className="space-y-1">
+                <div
+                  className="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider uppercase"
+                  style={{ color: '#10B981' }}
+                >
+                  <Gamepad2 size={14} /> LIVE 2-PLAYER MINI-GAMES
+                </div>
+                <h2 className="text-lg font-extrabold" style={{ color: 'var(--rk-text)' }}>
+                  Challenge Friends on Rocket
+                </h2>
+                <p className="text-xs leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+                  Start a quick match of Tic Tac Toe, Connect 4, Rock Paper Scissors, or Word Guess and invite friends with a live popup or room code.
+                </p>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!gameCodeInput.trim()) return;
+                  joinGame({ code: gameCodeInput.trim().toUpperCase() });
+                  setGameCodeInput('');
+                }}
+                className="flex items-center gap-2 pt-1"
+              >
+                <div
+                  className="flex-1 flex items-center gap-2 rounded-full border px-3.5 h-10"
+                  style={{
+                    backgroundColor: 'var(--rk-surface)',
+                    borderColor: 'var(--rk-border)',
+                  }}
+                >
+                  <Hash size={14} style={{ color: 'var(--rk-text-muted)' }} />
+                  <input
+                    type="text"
+                    value={gameCodeInput}
+                    onChange={(e) => setGameCodeInput(e.target.value.toUpperCase().slice(0, 8))}
+                    placeholder="Enter 6-character game code"
+                    className="flex-1 bg-transparent text-xs font-mono font-bold uppercase outline-none"
+                    style={{ color: 'var(--rk-text)' }}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={!gameCodeInput.trim()}
+                  className="px-4 h-10 rounded-full text-xs font-bold text-white cursor-pointer disabled:opacity-40"
+                  style={{ backgroundColor: '#10B981' }}
+                >
+                  Join
+                </button>
+              </form>
+            </section>
+
+            {/* Live Active Games */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-base" style={{ color: 'var(--rk-text)' }}>
+                  Active Games
+                </h3>
+                <span
+                  className="text-xs font-bold px-2.5 py-0.5 rounded-full"
+                  style={{
+                    backgroundColor: 'var(--rk-surface-secondary)',
+                    color: 'var(--rk-text-secondary)',
+                  }}
+                >
+                  {games.length}
+                </span>
+              </div>
+
+              {games.length === 0 ? (
+                <div
+                  className="rounded-2xl border p-6 text-center space-y-2"
+                  style={{
+                    backgroundColor: 'var(--rk-surface-secondary)',
+                    borderColor: 'var(--rk-border-subtle)',
+                  }}
+                >
+                  <Gamepad2 size={30} className="mx-auto" style={{ color: 'var(--rk-text-muted)' }} />
+                  <div className="font-bold text-sm" style={{ color: 'var(--rk-text)' }}>
+                    No active games yet
+                  </div>
+                  <p className="text-xs max-w-xs mx-auto" style={{ color: 'var(--rk-text-secondary)' }}>
+                    Pick a mini-game below and invite a friend to play live!
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {games.map((g) => {
+                    const gConf = GAME_CONFIG[g.gameType];
+                    const isHost = g.hostUid === currentUser.uid;
+                    const isFull = g.seatedCount >= 2;
+                    const spectators = Math.max(0, g.playerCount - g.seatedCount);
+                    const statusColor =
+                      g.status === 'playing'
+                        ? '#10B981'
+                        : g.status === 'waiting'
+                          ? '#F59E0B'
+                          : 'var(--rk-text-muted)';
+                    const statusLabel =
+                      g.status === 'playing'
+                        ? 'LIVE'
+                        : g.status === 'waiting'
+                          ? 'WAITING'
+                          : 'FINISHED';
+
+                    return (
+                      <div
+                        key={g.id}
+                        className="rounded-2xl border p-4 space-y-3"
+                        style={{
+                          backgroundColor: 'var(--rk-surface)',
+                          borderColor: 'var(--rk-border-subtle)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold"
+                              style={{
+                                backgroundColor: `${gConf.accent}22`,
+                                color: gConf.accent,
+                              }}
+                            >
+                              <span>{gConf.emoji}</span>
+                              {gConf.name}
+                            </span>
+                            <span
+                              className="text-[11px] font-mono font-bold px-2 py-0.5 rounded"
+                              style={{
+                                backgroundColor: 'var(--rk-surface-secondary)',
+                                color: 'var(--rk-text-muted)',
+                              }}
+                            >
+                              {g.code}
+                            </span>
+                          </div>
+
+                          <span
+                            className="inline-flex items-center gap-1.5 text-[11px] font-extrabold"
+                            style={{ color: statusColor }}
+                          >
+                            {g.status === 'playing' ? (
+                              <span className="w-2 h-2 rounded-full bg-[#10B981] animate-pulse" />
+                            ) : null}
+                            {statusLabel}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-bold text-base truncate" style={{ color: 'var(--rk-text)' }}>
+                              {g.title}
+                            </div>
+                            <div className="text-xs mt-0.5 truncate" style={{ color: 'var(--rk-text-muted)' }}>
+                              {g.seatedCount < 2
+                                ? `${g.hostName} · Waiting for opponent`
+                                : '2 players in match'}
+                            </div>
+                          </div>
+                          <div
+                            className="text-xs font-mono font-black px-2.5 py-1 rounded-lg shrink-0"
+                            style={{
+                              backgroundColor: 'var(--rk-surface-secondary)',
+                              color: 'var(--rk-text)',
+                            }}
+                          >
+                            {g.scores[0]} : {g.scores[1]}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3 pt-1">
+                          <div className="flex items-center gap-2.5">
+                            <RocketAvatar uid={g.hostUid} name={g.hostName} size={32} />
+                            <div className="text-xs">
+                              <div style={{ color: 'var(--rk-text-secondary)' }}>
+                                {isHost ? 'Created by You' : `Host: ${g.hostName}`}
+                              </div>
+                              <div style={{ color: 'var(--rk-text-muted)' }}>
+                                {g.seatedCount}/2 players{spectators > 0 ? ` · ${spectators} watching` : ''}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            {isHost ? (
+                              <button
+                                type="button"
+                                onClick={() => setDeleteConfirmGame({ id: g.id, title: g.title })}
+                                className="w-8 h-8 rounded-full flex items-center justify-center border cursor-pointer text-red-400 border-red-500/30 bg-red-500/10"
+                                title="Delete game room"
+                                aria-label="Delete game room"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              onClick={() => joinGame({ gameId: g.id })}
+                              className="px-4 py-2 rounded-full text-xs font-bold text-white cursor-pointer"
+                              style={{ backgroundColor: gConf.accent }}
+                            >
+                              {isFull && !isHost ? 'Spectate' : 'Play'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Start a Mini-Game Grid */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-base" style={{ color: 'var(--rk-text)' }}>
+                  Start a Mini-Game
+                </h3>
+                <span className="text-xs" style={{ color: 'var(--rk-text-secondary)' }}>
+                  Live turn sync
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                {GAME_KEYS.map((key) => {
+                  const gConf = GAME_CONFIG[key];
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => openCreateGameModal(key)}
+                      className="rounded-2xl border p-3.5 text-left space-y-1.5 cursor-pointer transition-transform active:scale-[0.98]"
+                      style={{
+                        backgroundColor: 'var(--rk-surface-secondary)',
+                        borderColor: 'var(--rk-border-subtle)',
+                      }}
+                    >
+                      <div
+                        className="w-10 h-10 rounded-full flex items-center justify-center mb-1 text-xl"
+                        style={{ backgroundColor: `${gConf.accent}22` }}
+                      >
+                        {gConf.emoji}
+                      </div>
+                      <div className="font-bold text-sm" style={{ color: 'var(--rk-text)' }}>
+                        {gConf.name}
+                      </div>
+                      <p className="text-[11px] leading-snug line-clamp-2" style={{ color: 'var(--rk-text-muted)' }}>
+                        {gConf.description}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          </>
+        )}
       </div>
 
       {/* Create Watch Party Modal */}
@@ -1382,6 +2133,188 @@ export function TogetherScreen() {
             {submitting ? 'Preparing Watch Party...' : 'Launch Watch Party'}
           </button>
         </form>
+      </ModalShell>
+
+      {/* Create & Invite Game Modal */}
+      <ModalShell
+        open={gameModalOpen}
+        onClose={() => setGameModalOpen(false)}
+        title={`Start ${GAME_CONFIG[selectedGameType].name}`}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            createGame({
+              gameType: selectedGameType,
+              title: gameTitleInput.trim() || GAME_CONFIG[selectedGameType].name,
+              invitedUids: gameInviteSelection,
+            });
+            setGameModalOpen(false);
+          }}
+          className="p-5 space-y-4"
+        >
+          <div
+            className="rounded-xl border p-3.5 flex items-start gap-3"
+            style={{
+              backgroundColor: 'var(--rk-surface-secondary)',
+              borderColor: 'var(--rk-border-subtle)',
+            }}
+          >
+            <div
+              className="w-11 h-11 rounded-2xl flex items-center justify-center text-2xl shrink-0"
+              style={{ backgroundColor: `${GAME_CONFIG[selectedGameType].accent}22` }}
+            >
+              {GAME_CONFIG[selectedGameType].emoji}
+            </div>
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-bold text-sm" style={{ color: 'var(--rk-text)' }}>
+                {GAME_CONFIG[selectedGameType].name}
+              </div>
+              <p className="text-xs leading-snug" style={{ color: 'var(--rk-text-secondary)' }}>
+                {GAME_CONFIG[selectedGameType].description}
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              className="text-[11px] font-bold uppercase tracking-wider"
+              style={{ color: 'var(--rk-text-muted)' }}
+            >
+              Game Title (Optional)
+            </label>
+            <input
+              type="text"
+              value={gameTitleInput}
+              onChange={(e) => setGameTitleInput(e.target.value)}
+              placeholder={GAME_CONFIG[selectedGameType].name}
+              className="w-full rounded-xl px-3.5 py-2.5 text-sm border outline-none"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border)',
+                color: 'var(--rk-text)',
+              }}
+            />
+          </div>
+
+          <div className="space-y-2">
+            <label
+              className="text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5"
+              style={{ color: 'var(--rk-text-muted)' }}
+            >
+              <Users size={13} /> Invite Friends ({gameInviteSelection.length})
+            </label>
+
+            {friendIds.length === 0 ? (
+              <div
+                className="rounded-xl border p-3.5 text-xs text-center"
+                style={{
+                  backgroundColor: 'var(--rk-surface-secondary)',
+                  borderColor: 'var(--rk-border-subtle)',
+                  color: 'var(--rk-text-secondary)',
+                }}
+              >
+                No friends added yet. You can still start the game and share the 6-character code or link!
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                {friendIds.map((uid) => {
+                  const f = users[uid];
+                  if (!f) return null;
+                  const checked = gameInviteSelection.includes(uid);
+                  return (
+                    <button
+                      key={uid}
+                      type="button"
+                      onClick={() =>
+                        setGameInviteSelection((prev) =>
+                          prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid],
+                        )
+                      }
+                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl border cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--rk-surface-secondary)',
+                        borderColor: checked
+                          ? GAME_CONFIG[selectedGameType].accent
+                          : 'var(--rk-border-subtle)',
+                      }}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <RocketAvatar uid={uid} name={f.displayName} size={32} online={f.online} />
+                        <div className="text-left">
+                          <div className="text-xs font-bold" style={{ color: 'var(--rk-text)' }}>
+                            {f.displayName}
+                          </div>
+                          <div className="text-[11px]" style={{ color: 'var(--rk-text-muted)' }}>
+                            @{f.username}
+                          </div>
+                        </div>
+                      </div>
+                      <div
+                        className="w-5 h-5 rounded-md border flex items-center justify-center"
+                        style={{
+                          backgroundColor: checked ? GAME_CONFIG[selectedGameType].accent : 'transparent',
+                          borderColor: checked ? GAME_CONFIG[selectedGameType].accent : 'var(--rk-border)',
+                          color: '#FFFFFF',
+                        }}
+                      >
+                        {checked ? <Check size={12} /> : null}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="submit"
+            className="w-full py-3 rounded-full text-sm font-bold text-white cursor-pointer"
+            style={{ backgroundColor: GAME_CONFIG[selectedGameType].accent }}
+          >
+            {gameInviteSelection.length > 0
+              ? `Start & Invite (${gameInviteSelection.length})`
+              : 'Start Game'}
+          </button>
+        </form>
+      </ModalShell>
+
+      <ModalShell
+        open={Boolean(deleteConfirmGame)}
+        onClose={() => setDeleteConfirmGame(null)}
+        title="Delete Game Room?"
+      >
+        <div className="p-5 space-y-4">
+          <p className="text-sm" style={{ color: 'var(--rk-text-secondary)' }}>
+            Delete <span className="font-bold" style={{ color: 'var(--rk-text)' }}>{deleteConfirmGame?.title}</span>? Everyone inside will be disconnected and the room will be removed.
+          </p>
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setDeleteConfirmGame(null)}
+              className="py-2.5 rounded-full text-xs font-bold border cursor-pointer"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border)',
+                color: 'var(--rk-text)',
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (deleteConfirmGame) {
+                  deleteGame(deleteConfirmGame.id);
+                  setDeleteConfirmGame(null);
+                }
+              }}
+              className="py-2.5 rounded-full text-xs font-bold text-white bg-red-500 cursor-pointer"
+            >
+              Delete Room
+            </button>
+          </div>
+        </div>
       </ModalShell>
     </div>
   );

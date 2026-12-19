@@ -3,6 +3,11 @@ import { getIdTokenOrNull } from './firebase';
 import { useRocket } from './store';
 import {
   ControllerMode,
+  GAME_CONFIG,
+  GameRoomSummary,
+  GameState,
+  GameType,
+  IncomingGameInvite,
   IncomingWatchInvite,
   ServerWatchRoom,
   ServerWatchRoomSummary,
@@ -57,6 +62,18 @@ interface TogetherContextValue {
   stopScreenShare: () => void;
   toggleMic: () => Promise<void>;
   uploadLocalVideo: (file: File, onProgress?: (pct: number) => void) => Promise<string>;
+  games: GameRoomSummary[];
+  activeGame: GameState | null;
+  incomingGameInvite: IncomingGameInvite | null;
+  dismissGameInvite: () => void;
+  createGame: (input: { gameType: GameType; title?: string; invitedUids?: string[] }) => void;
+  joinGame: (opts: { gameId?: string; code?: string }) => void;
+  leaveGame: () => void;
+  deleteGame: (gameId?: string) => void;
+  sendGameMove: (payload: Record<string, unknown>) => void;
+  requestRematch: () => void;
+  sendGameChat: (text: string) => void;
+  inviteFriendsToGame: (uids: string[]) => void;
 }
 
 const TogetherContext = createContext<TogetherContextValue | null>(null);
@@ -76,6 +93,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const [activeRoom, setActiveRoom] = useState<ServerWatchRoom | null>(null);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [incomingInvite, setIncomingInvite] = useState<IncomingWatchInvite | null>(null);
+  const [games, setGames] = useState<GameRoomSummary[]>([]);
+  const [activeGame, setActiveGame] = useState<GameState | null>(null);
+  const [incomingGameInvite, setIncomingGameInvite] = useState<IncomingGameInvite | null>(null);
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
   const [lastPlaybackActor, setLastPlaybackActor] = useState<string | null>(null);
 
@@ -98,6 +118,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const screenPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const audioPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const pendingUrlCodeRef = useRef<string | null>(null);
+  const pendingGameCodeRef = useRef<string | null>(null);
+  const activeGameIdRef = useRef<string | null>(null);
+  const activeGameRef = useRef<GameState | null>(null);
   const currentUserRef = useRef(currentUser);
   const openOrCreateConversationRef = useRef(openOrCreateConversation);
   const sendDirectMessageRef = useRef(sendDirectMessage);
@@ -125,13 +148,19 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   showToastRef.current = showToast;
   activeRoomIdRef.current = activeRoom?.id ?? null;
   activeRoomRef.current = activeRoom;
+  activeGameIdRef.current = activeGame?.id ?? null;
+  activeGameRef.current = activeGame;
 
-  // Read optional ?room=CODE deep link on initial mount
+  // Read optional ?room=CODE or ?game=CODE deep link on initial mount
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const code = params.get('room');
     if (code && code.trim()) {
       pendingUrlCodeRef.current = code.trim().toUpperCase();
+    }
+    const gcode = params.get('game');
+    if (gcode && gcode.trim()) {
+      pendingGameCodeRef.current = gcode.trim().toUpperCase();
     }
   }, []);
 
@@ -466,6 +495,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
               pendingUrlCodeRef.current = null;
               sendWs({ type: 'room:join', code });
             }
+            if (activeGameIdRef.current) {
+              sendWs({ type: 'game:join', gameId: activeGameIdRef.current });
+            } else if (pendingGameCodeRef.current) {
+              const gcode = pendingGameCodeRef.current;
+              pendingGameCodeRef.current = null;
+              sendWs({ type: 'game:join', code: gcode });
+            }
           }
           return;
         }
@@ -635,6 +671,52 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             kind: msg.kind === 'audio' ? 'audio' : 'screen',
             signalType: String(msg.signalType || ''),
             payload: msg.payload,
+          });
+          return;
+        }
+
+        if (type === 'games:list' && Array.isArray(msg.games)) {
+          setGames(msg.games as GameRoomSummary[]);
+          return;
+        }
+
+        if ((type === 'game:created' || type === 'game:state') && msg.game) {
+          const game = msg.game as GameState;
+          setActiveGame(game);
+          if (type === 'game:created' && game.invitedUids.length > 0) {
+            const url = `${window.location.origin}${window.location.pathname}?game=${game.code}`;
+            const label = GAME_CONFIG[game.gameType]?.name || 'a mini-game';
+            for (const uid of game.invitedUids) {
+              if (uid === currentUserRef.current.uid) continue;
+              const convId = openOrCreateConversationRef.current(uid);
+              sendDirectMessageRef.current(
+                convId,
+                `🎮 Play ${label} with me in Rocket Together! Code: ${game.code} — ${url}`,
+              );
+            }
+          }
+          return;
+        }
+
+        if (type === 'game:left') {
+          const leftId = typeof msg.gameId === 'string' ? msg.gameId : '';
+          if (!leftId || leftId === activeGameIdRef.current) {
+            setActiveGame(null);
+          }
+          if (typeof msg.reason === 'string') {
+            showToastRef.current(msg.reason);
+          }
+          return;
+        }
+
+        if (type === 'game:invite') {
+          setIncomingGameInvite({
+            id: `ginv-${Date.now()}`,
+            gameId: String(msg.gameId || ''),
+            code: String(msg.code || ''),
+            gameType: (msg.gameType as GameType) || 'tictactoe',
+            title: String(msg.title || 'Mini-Game'),
+            hostName: String(msg.hostName || 'A friend'),
           });
           return;
         }
@@ -1049,6 +1131,78 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       stopScreenShare,
       toggleMic,
       uploadLocalVideo,
+      games,
+      activeGame,
+      incomingGameInvite,
+      dismissGameInvite: () => setIncomingGameInvite(null),
+      createGame: ({ gameType, title, invitedUids }) => {
+        if (!wsAuthedRef.current) {
+          showToast('Still connecting to Rocket Together — try again in a second.');
+          return;
+        }
+        sendWs({
+          type: 'game:create',
+          gameType,
+          title,
+          invitedUids: invitedUids || [],
+        });
+      },
+      joinGame: (opts) => {
+        setIncomingGameInvite(null);
+        if (!wsAuthedRef.current) {
+          showToast('Still connecting to Rocket Together — try again in a second.');
+          return;
+        }
+        sendWs({ type: 'game:join', gameId: opts.gameId, code: opts.code });
+      },
+      leaveGame: () => {
+        if (activeGameIdRef.current) {
+          sendWs({ type: 'game:leave', gameId: activeGameIdRef.current });
+        }
+        setActiveGame(null);
+      },
+      deleteGame: (gameId) => {
+        const targetId = gameId || activeGameIdRef.current;
+        if (!targetId) return;
+        if (!wsAuthedRef.current) {
+          showToast('Still connecting to Rocket Together — try again in a second.');
+          return;
+        }
+        sendWs({ type: 'game:delete', gameId: targetId });
+        if (targetId === activeGameIdRef.current) {
+          setActiveGame(null);
+        }
+      },
+      sendGameMove: (payload) => {
+        if (!activeGameIdRef.current) return;
+        sendWs({ type: 'game:move', gameId: activeGameIdRef.current, ...payload });
+      },
+      requestRematch: () => {
+        if (!activeGameIdRef.current) return;
+        sendWs({ type: 'game:rematch', gameId: activeGameIdRef.current });
+      },
+      sendGameChat: (text) => {
+        const clean = text.trim();
+        if (!activeGameIdRef.current || !clean) return;
+        sendWs({ type: 'game:chat', gameId: activeGameIdRef.current, text: clean });
+      },
+      inviteFriendsToGame: (uids) => {
+        const game = activeGameRef.current;
+        if (!game || uids.length === 0) return;
+        sendWs({ type: 'game:invite', gameId: game.id, targetUids: uids });
+        const url = `${window.location.origin}${window.location.pathname}?game=${game.code}`;
+        const label = GAME_CONFIG[game.gameType]?.name || 'a mini-game';
+        for (const uid of uids) {
+          const convId = openOrCreateConversation(uid);
+          sendDirectMessage(
+            convId,
+            `🎮 Play ${label} with me in Rocket Together! Code: ${game.code} — ${url}`,
+          );
+        }
+        showToast(
+          `Invited ${uids.length} ${uids.length === 1 ? 'friend' : 'friends'} to ${label}`,
+        );
+      },
     }),
     [
       connected,
@@ -1064,6 +1218,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       remoteScreenStream,
       isMicOn,
       remoteAudioStreams,
+      games,
+      activeGame,
+      incomingGameInvite,
       sendWs,
       cleanupAllPeers,
       openOrCreateConversation,
