@@ -72,7 +72,8 @@ function SourceIcon({ type, color, size = 20 }: { type: WatchSourceType; color: 
 export function TogetherScreen() {
   const { currentUser, users, friendIds, showToast } = useRocket();
   const {
-    connected,
+    connectionError,
+    retryConnection,
     socketId,
     rooms,
     activeRoom,
@@ -363,7 +364,7 @@ export function TogetherScreen() {
               <UserPlus size={15} />
             </button>
 
-            {isHost && !activeRoom.isPersistentDemo ? (
+            {isHost ? (
               <button
                 type="button"
                 onClick={endRoom}
@@ -819,49 +820,62 @@ export function TogetherScreen() {
                 Send In-App Invite
               </div>
               <div className="space-y-1.5">
-                {friendIds.map((uid) => {
-                  const f = users[uid];
-                  if (!f) return null;
-                  const checked = inviteSelection.includes(uid);
-                  return (
-                    <button
-                      key={uid}
-                      type="button"
-                      onClick={() =>
-                        setInviteSelection((prev) =>
-                          prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid],
-                        )
-                      }
-                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl border cursor-pointer"
-                      style={{
-                        backgroundColor: 'var(--rk-surface-secondary)',
-                        borderColor: checked ? 'var(--rk-accent)' : 'var(--rk-border-subtle)',
-                      }}
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <RocketAvatar uid={uid} name={f.displayName} size={32} online={f.online} />
-                        <div className="text-left">
-                          <div className="text-xs font-bold" style={{ color: 'var(--rk-text)' }}>
-                            {f.displayName}
-                          </div>
-                          <div className="text-[11px]" style={{ color: 'var(--rk-text-muted)' }}>
-                            @{f.username}
-                          </div>
-                        </div>
-                      </div>
-                      <div
-                        className="w-5 h-5 rounded-md border flex items-center justify-center"
+                {friendIds.length === 0 ? (
+                  <div
+                    className="rounded-xl border p-3.5 text-xs text-center"
+                    style={{
+                      backgroundColor: 'var(--rk-surface-secondary)',
+                      borderColor: 'var(--rk-border-subtle)',
+                      color: 'var(--rk-text-secondary)',
+                    }}
+                  >
+                    No friends added yet. Copy the room code or link above to invite anyone!
+                  </div>
+                ) : (
+                  friendIds.map((uid) => {
+                    const f = users[uid];
+                    if (!f) return null;
+                    const checked = inviteSelection.includes(uid);
+                    return (
+                      <button
+                        key={uid}
+                        type="button"
+                        onClick={() =>
+                          setInviteSelection((prev) =>
+                            prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid],
+                          )
+                        }
+                        className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl border cursor-pointer"
                         style={{
-                          backgroundColor: checked ? 'var(--rk-accent)' : 'transparent',
-                          borderColor: checked ? 'var(--rk-accent)' : 'var(--rk-border)',
-                          color: '#FFFFFF',
+                          backgroundColor: 'var(--rk-surface-secondary)',
+                          borderColor: checked ? 'var(--rk-accent)' : 'var(--rk-border-subtle)',
                         }}
                       >
-                        {checked ? <Check size={12} /> : null}
-                      </div>
-                    </button>
-                  );
-                })}
+                        <div className="flex items-center gap-2.5">
+                          <RocketAvatar uid={uid} name={f.displayName} size={32} online={f.online} />
+                          <div className="text-left">
+                            <div className="text-xs font-bold" style={{ color: 'var(--rk-text)' }}>
+                              {f.displayName}
+                            </div>
+                            <div className="text-[11px]" style={{ color: 'var(--rk-text-muted)' }}>
+                              @{f.username}
+                            </div>
+                          </div>
+                        </div>
+                        <div
+                          className="w-5 h-5 rounded-md border flex items-center justify-center"
+                          style={{
+                            backgroundColor: checked ? 'var(--rk-accent)' : 'transparent',
+                            borderColor: checked ? 'var(--rk-accent)' : 'var(--rk-border)',
+                            color: '#FFFFFF',
+                          }}
+                        >
+                          {checked ? <Check size={12} /> : null}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
               </div>
             </div>
 
@@ -906,6 +920,19 @@ export function TogetherScreen() {
       </header>
 
       <div className="p-4 space-y-6">
+        {connectionError ? (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <span className="text-xs text-amber-200">{connectionError}</span>
+            <button
+              type="button"
+              onClick={retryConnection}
+              className="px-3 py-1 rounded-full text-[11px] font-bold text-white bg-amber-500/80 cursor-pointer shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        ) : null}
+
         {/* Hero + Join by Room Code */}
         <section
           className="rounded-2xl border p-4 space-y-3"
@@ -950,14 +977,14 @@ export function TogetherScreen() {
                 type="text"
                 value={joinCodeInput}
                 onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase().slice(0, 8))}
-                placeholder="Enter room code (e.g. ORBIT1)"
+                placeholder="Enter 6-character room code"
                 className="flex-1 bg-transparent text-xs font-mono font-bold uppercase outline-none"
                 style={{ color: 'var(--rk-text)' }}
               />
             </div>
             <button
               type="submit"
-              disabled={!joinCodeInput.trim() || !connected}
+              disabled={!joinCodeInput.trim()}
               className="px-4 h-10 rounded-full text-xs font-bold text-white cursor-pointer disabled:opacity-40"
               style={{ backgroundColor: 'var(--rk-accent)' }}
             >
@@ -1308,33 +1335,39 @@ export function TogetherScreen() {
               <Users size={13} /> INVITE FRIENDS ({selectedFriends.length})
             </label>
             <div className="flex flex-wrap gap-2">
-              {friendIds.map((uid) => {
-                const f = users[uid];
-                if (!f) return null;
-                const active = selectedFriends.includes(uid);
-                return (
-                  <button
-                    key={uid}
-                    type="button"
-                    onClick={() =>
-                      setSelectedFriends((prev) =>
-                        prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid],
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border cursor-pointer"
-                    style={{
-                      backgroundColor: active
-                        ? 'var(--rk-accent-subtle)'
-                        : 'var(--rk-surface-secondary)',
-                      borderColor: active ? 'var(--rk-accent)' : 'var(--rk-border-subtle)',
-                      color: active ? 'var(--rk-text)' : 'var(--rk-text-secondary)',
-                    }}
-                  >
-                    {active ? <Check size={12} style={{ color: 'var(--rk-accent)' }} /> : null}
-                    {f.displayName.split(' ')[0]}
-                  </button>
-                );
-              })}
+              {friendIds.length === 0 ? (
+                <p className="text-xs" style={{ color: 'var(--rk-text-muted)' }}>
+                  You can share the room code or link after launching.
+                </p>
+              ) : (
+                friendIds.map((uid) => {
+                  const f = users[uid];
+                  if (!f) return null;
+                  const active = selectedFriends.includes(uid);
+                  return (
+                    <button
+                      key={uid}
+                      type="button"
+                      onClick={() =>
+                        setSelectedFriends((prev) =>
+                          prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid],
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border cursor-pointer"
+                      style={{
+                        backgroundColor: active
+                          ? 'var(--rk-accent-subtle)'
+                          : 'var(--rk-surface-secondary)',
+                        borderColor: active ? 'var(--rk-accent)' : 'var(--rk-border-subtle)',
+                        color: active ? 'var(--rk-text)' : 'var(--rk-text-secondary)',
+                      }}
+                    >
+                      {active ? <Check size={12} style={{ color: 'var(--rk-accent)' }} /> : null}
+                      {f.displayName.split(' ')[0]}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
 

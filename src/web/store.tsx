@@ -1,14 +1,52 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  deleteUser,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+  updateProfile as updateFirebaseAuthProfile,
+  User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  isValidUsernameFormat,
+  normalizeUsername,
+  OperationType,
+  usernameToAuthEmail,
+} from './firebase';
 import {
   AccountPrivacy,
   ChatAttachment,
   ChatMessage,
   ChatPref,
-  ControllerMode,
   Conversation,
   formatPlaybackTime,
   GroupChat,
   Post,
+  PostComment,
   ReplyPreview,
   Story,
   StoryTheme,
@@ -16,13 +54,127 @@ import {
   UserProfile,
   WatchInviteMeta,
   WatchRoom,
-  WatchSourceType,
 } from './types';
 
-const STORAGE_KEY = 'rocket_orbit_web_state_v1';
+interface PendingAuthUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoUrl: string;
+}
 
-interface RocketState {
+interface PrivateInfoState {
+  email: string;
+  theme: 'dark' | 'light';
+  saveMediaToDevice: boolean;
+  savedPostIds: string[];
+  closeFriendIds: string[];
+  viewedStoryIds: string[];
+  chatPrefs: Record<string, ChatPref>;
+}
+
+interface FriendshipDoc {
+  id: string;
+  participants: string[];
+  requesterUid: string;
+  recipientUid: string;
+  status: 'pending' | 'accepted';
+}
+
+interface RawPostDoc {
+  postId: string;
+  authorUid: string;
+  text: string;
+  imageUrl: string | null;
+  likeCount: number;
+  createdAt: number;
+}
+
+interface RawConversationDoc {
+  id: string;
+  otherUid: string;
+  lastMessage: string;
+  lastMessageAt: number;
+  lastSenderUid: string;
+}
+
+interface RawGroupDoc {
+  id: string;
+  name: string;
+  description: string;
+  memberIds: string[];
+  adminId: string;
+  lastMessage: string;
+  lastMessageAt: number;
+}
+
+const EMPTY_USER: UserProfile = {
+  uid: '',
+  displayName: '',
+  username: '',
+  email: '',
+  bio: '',
+  photoUrl: null,
+  online: false,
+  accountPrivacy: 'public',
+};
+
+const DEFAULT_PRIVATE_INFO: PrivateInfoState = {
+  email: '',
+  theme: 'dark',
+  saveMediaToDevice: false,
+  savedPostIds: [],
+  closeFriendIds: [],
+  viewedStoryIds: [],
+  chatPrefs: {},
+};
+
+function tsToMillis(val: unknown): number {
+  if (!val) return Date.now();
+  if (val instanceof Timestamp) return val.toMillis();
+  if (typeof val === 'object' && val !== null && 'toMillis' in val && typeof (val as { toMillis: unknown }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  return Date.now();
+}
+
+function makeFriendshipId(uidA: string, uidB: string): string {
+  return [uidA, uidB].sort().join('__');
+}
+
+function makeConversationId(uidA: string, uidB: string): string {
+  return `dm_${[uidA, uidB].sort().join('__')}`;
+}
+
+function makeDocId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now()}_${rand}`;
+}
+
+function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessage {
+  return {
+    id: typeof data.id === 'string' ? data.id : id,
+    senderId: typeof data.senderId === 'string' ? data.senderId : '',
+    text: typeof data.text === 'string' ? data.text : '',
+    imageUrl: typeof data.imageUrl === 'string' && data.imageUrl ? data.imageUrl : null,
+    attachment: (data.attachment as ChatAttachment | null | undefined) ?? null,
+    watchInvite: (data.watchInvite as WatchInviteMeta | null | undefined) ?? null,
+    replyTo: (data.replyTo as ReplyPreview | null | undefined) ?? null,
+    reactions:
+      data.reactions && typeof data.reactions === 'object'
+        ? (data.reactions as Record<string, string>)
+        : {},
+    deleted: Boolean(data.deleted),
+    createdAt: tsToMillis(data.createdAt),
+  };
+}
+
+interface RocketContextValue {
+  authReady: boolean;
   signedIn: boolean;
+  needsProfileSetup: boolean;
+  pendingAuthUser: PendingAuthUser | null;
   theme: 'dark' | 'light';
   saveMediaToDevice: boolean;
   currentUser: UserProfile;
@@ -38,367 +190,28 @@ interface RocketState {
   groups: GroupChat[];
   chatPrefs: Record<string, ChatPref>;
   watchRooms: WatchRoom[];
-}
-
-const now = Date.now();
-const mins = (m: number) => now - m * 60_000;
-const hrs = (h: number) => now - h * 3_600_000;
-
-function createInitialState(): RocketState {
-  const me: UserProfile = {
-    uid: 'user-me',
-    displayName: 'Kowshik Reddy',
-    username: 'kowshik',
-    email: 'kowshik@rocket.app',
-    bio: 'Building Rocket Orbit · Private circles, real-time chats & movie nights.',
-    online: true,
-    accountPrivacy: 'private',
-  };
-
-  const users: Record<string, UserProfile> = {
-    [me.uid]: me,
-    'user-ananya': {
-      uid: 'user-ananya',
-      displayName: 'Ananya Sharma',
-      username: 'ananya.s',
-      email: 'ananya@rocket.app',
-      bio: 'Coffee, film photography & late night playlists.',
-      online: true,
-      accountPrivacy: 'private',
-    },
-    'user-dev': {
-      uid: 'user-dev',
-      displayName: 'Dev Patel',
-      username: 'devp',
-      email: 'dev@rocket.app',
-      bio: 'Weekend hiker & sci-fi enthusiast.',
-      online: true,
-      accountPrivacy: 'public',
-    },
-    'user-maya': {
-      uid: 'user-maya',
-      displayName: 'Maya Lin',
-      username: 'mayalin',
-      email: 'maya@rocket.app',
-      bio: 'Design systems, bouldering, and ramen spots.',
-      online: false,
-      accountPrivacy: 'public',
-    },
-    'user-rohan': {
-      uid: 'user-rohan',
-      displayName: 'Rohan Verma',
-      username: 'rohan.v',
-      email: 'rohan@rocket.app',
-      bio: 'Music producer & formula 1 watcher.',
-      online: true,
-      accountPrivacy: 'public',
-    },
-    'user-zara': {
-      uid: 'user-zara',
-      displayName: 'Zara Khan',
-      username: 'zarak',
-      email: 'zara@rocket.app',
-      bio: 'Book club organizer & rooftop stargazer.',
-      online: false,
-      accountPrivacy: 'private',
-    },
-    'user-kabir': {
-      uid: 'user-kabir',
-      displayName: 'Kabir Nair',
-      username: 'kabir.n',
-      email: 'kabir@rocket.app',
-      bio: 'Street photography, espresso shots & indie cinema.',
-      online: true,
-      accountPrivacy: 'public',
-    },
-  };
-
-  return {
-    signedIn: true,
-    theme: 'dark',
-    saveMediaToDevice: false,
-    currentUser: me,
-    users,
-    friendIds: ['user-ananya', 'user-dev', 'user-maya'],
-    incomingRequestIds: ['user-rohan'],
-    outgoingRequestIds: [],
-    closeFriendIds: ['user-ananya', 'user-dev'],
-    savedPostIds: ['post-2'],
-    posts: [
-      {
-        postId: 'post-1',
-        authorUid: 'user-ananya',
-        text: 'Golden hour hit differently from the terrace today. Quiet skies and fresh filter coffee before tonight’s watch party.',
-        imageUrl: null,
-        createdAt: mins(24),
-        likeCount: 6,
-        likedByViewer: true,
-        comments: [
-          {
-            commentId: 'c-1',
-            authorUid: 'user-dev',
-            text: 'Count me in for the movie night at 9!',
-            createdAt: mins(12),
-          },
-        ],
-      },
-      {
-        postId: 'post-2',
-        authorUid: 'user-dev',
-        text: 'Just finished a 12km trail loop before noon. Honestly nothing beats unplugging and catching up only with close friends afterward.',
-        imageUrl: null,
-        createdAt: hrs(3),
-        likeCount: 11,
-        likedByViewer: false,
-        comments: [],
-      },
-      {
-        postId: 'post-3',
-        authorUid: 'user-me',
-        text: 'Rocket is now live on the web! Drop into Rocket Together if you want to test synchronized watch rooms.',
-        imageUrl: null,
-        createdAt: hrs(7),
-        likeCount: 9,
-        likedByViewer: false,
-        comments: [
-          {
-            commentId: 'c-2',
-            authorUid: 'user-maya',
-            text: 'Love the deep navy orbit palette on desktop too.',
-            createdAt: hrs(5),
-          },
-        ],
-      },
-    ],
-    stories: [
-      {
-        id: 'story-1',
-        authorUid: 'user-ananya',
-        type: 'text',
-        tier: 'closeFriends',
-        text: 'Who is joining the Interstellar soundtrack listening session tonight? 🌌',
-        mediaUrl: null,
-        theme: 'neon',
-        createdAt: mins(42),
-        viewedByMe: false,
-      },
-      {
-        id: 'story-2',
-        authorUid: 'user-dev',
-        type: 'text',
-        tier: 'friends',
-        text: 'Summit coffee tastes 10x better at 6:30 AM ☕️⛰️',
-        mediaUrl: null,
-        theme: 'classic',
-        createdAt: hrs(2),
-        viewedByMe: false,
-      },
-      {
-        id: 'story-3',
-        authorUid: 'user-maya',
-        type: 'text',
-        tier: 'friends',
-        text: 'Sketching new icon concepts for the weekend hackathon ✦',
-        mediaUrl: null,
-        theme: 'modern',
-        createdAt: hrs(4),
-        viewedByMe: true,
-      },
-      {
-        id: 'story-4',
-        authorUid: 'user-rohan',
-        type: 'text',
-        tier: 'friends',
-        text: 'Mixing a new synthwave beat before F1 qualifying tonight 🎧🏎️',
-        mediaUrl: null,
-        theme: 'neon',
-        createdAt: mins(55),
-        viewedByMe: false,
-      },
-    ],
-    conversations: [
-      {
-        id: 'conv-ananya',
-        otherUid: 'user-ananya',
-        lastMessage: 'Drop the YouTube link in Together whenever you’re ready!',
-        lastMessageAt: mins(8),
-        unreadCount: 1,
-        messages: [
-          {
-            id: 'm-1',
-            senderId: 'user-ananya',
-            text: 'Hey! Are we still on for the watch party tonight?',
-            createdAt: mins(35),
-          },
-          {
-            id: 'm-2',
-            senderId: 'user-me',
-            text: 'Yep! Setting up the room in Rocket Together right now.',
-            createdAt: mins(20),
-          },
-          {
-            id: 'm-3',
-            senderId: 'user-ananya',
-            text: 'Drop the YouTube link in Together whenever you’re ready!',
-            createdAt: mins(8),
-            reactions: { 'user-me': '🚀' },
-          },
-        ],
-      },
-      {
-        id: 'conv-dev',
-        otherUid: 'user-dev',
-        lastMessage: 'See you in the room in 10 mins.',
-        lastMessageAt: hrs(1),
-        unreadCount: 0,
-        messages: [
-          {
-            id: 'm-4',
-            senderId: 'user-dev',
-            text: 'Just got back from the hike. Sending photos soon.',
-            createdAt: hrs(2),
-          },
-          {
-            id: 'm-5',
-            senderId: 'user-dev',
-            text: 'See you in the room in 10 mins.',
-            createdAt: hrs(1),
-          },
-        ],
-      },
-      {
-        id: 'conv-maya',
-        otherUid: 'user-maya',
-        lastMessage: 'The new dark tokens look super crisp.',
-        lastMessageAt: hrs(18),
-        unreadCount: 0,
-        messages: [
-          {
-            id: 'm-6',
-            senderId: 'user-maya',
-            text: 'The new dark tokens look super crisp.',
-            createdAt: hrs(18),
-          },
-        ],
-      },
-    ],
-    groups: [
-      {
-        id: 'group-orbit',
-        name: 'Orbit Crew 🚀',
-        description: 'Weekend plans, movie nights, and random sparks.',
-        memberIds: ['user-me', 'user-ananya', 'user-dev', 'user-maya'],
-        adminId: 'user-me',
-        lastMessage: 'Dev: Popcorn is ready 🍿',
-        lastMessageAt: mins(19),
-        messages: [
-          {
-            id: 'gm-1',
-            senderId: 'user-ananya',
-            text: 'Vote for tonight: sci-fi documentary or lo-fi chill stream?',
-            createdAt: mins(50),
-          },
-          {
-            id: 'gm-2',
-            senderId: 'user-dev',
-            text: 'Popcorn is ready 🍿',
-            createdAt: mins(19),
-          },
-        ],
-      },
-    ],
-    chatPrefs: {
-      'conv-ananya': { pinned: true },
-    },
-    watchRooms: [
-      {
-        id: 'room-lofi',
-        title: 'Late Night Orbit Beats 🍿',
-        hostUid: 'user-ananya',
-        sourceType: 'youtube',
-        mediaUrl: 'https://www.youtube.com/watch?v=jfKfPfyJRdk',
-        mediaTitle: 'Lofi Hip Hop Radio',
-        controllerMode: 'everyone',
-        isPlaying: true,
-        currentTime: 0,
-        participantUids: ['user-ananya', 'user-dev', 'user-me'],
-        invitedUids: ['user-me', 'user-dev'],
-        createdAt: mins(15),
-        messages: [
-          {
-            id: 'wm-1',
-            senderUid: 'user-ananya',
-            senderName: 'Ananya Sharma',
-            type: 'system',
-            text: 'Started the YouTube watch party',
-            createdAt: mins(15),
-          },
-          {
-            id: 'wm-2',
-            senderUid: 'user-dev',
-            senderName: 'Dev Patel',
-            type: 'text',
-            text: 'Audio is super clean! Ready when everyone joins.',
-            createdAt: mins(6),
-          },
-        ],
-      },
-    ],
-  };
-}
-
-function loadState(): RocketState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createInitialState();
-    const parsed = JSON.parse(raw) as Partial<RocketState>;
-    const fallback = createInitialState();
-    const existingStories = Array.isArray(parsed.stories) ? parsed.stories : fallback.stories;
-    const rohanSeed = fallback.stories.find((s) => s.id === 'story-4');
-    const mergedStories =
-      rohanSeed && !existingStories.some((s) => s.authorUid === 'user-rohan')
-        ? [...existingStories, rohanSeed]
-        : existingStories;
-    const mergedUsers: Record<string, UserProfile> = { ...fallback.users };
-    if (parsed.users) {
-      for (const [uid, u] of Object.entries(parsed.users)) {
-        mergedUsers[uid] = {
-          ...(fallback.users[uid] || {}),
-          ...u,
-          accountPrivacy: u.accountPrivacy || fallback.users[uid]?.accountPrivacy || 'public',
-        };
-      }
-    }
-    const mergedCurrentUser: UserProfile = {
-      ...fallback.currentUser,
-      ...(parsed.currentUser || {}),
-      accountPrivacy: parsed.currentUser?.accountPrivacy || fallback.currentUser.accountPrivacy || 'private',
-    };
-    mergedUsers[mergedCurrentUser.uid] = mergedCurrentUser;
-
-    return {
-      ...fallback,
-      ...parsed,
-      currentUser: mergedCurrentUser,
-      users: mergedUsers,
-      outgoingRequestIds: Array.isArray(parsed.outgoingRequestIds) ? parsed.outgoingRequestIds : [],
-      stories: mergedStories,
-    };
-  } catch {
-    return createInitialState();
-  }
-}
-
-interface RocketContextValue extends RocketState {
   toastMessage: string | null;
   showToast: (msg: string) => void;
+  setActiveChatTarget: (target: { id: string; isGroup: boolean } | null) => void;
   setTheme: (theme: 'dark' | 'light') => void;
   setSaveMediaToDevice: (enabled: boolean) => void;
   saveMediaFileToDevice: (url: string, filename: string) => void;
   setAccountPrivacy: (privacy: AccountPrivacy) => void;
-  signIn: (emailOrUsername: string, displayName?: string) => void;
-  signOut: () => void;
-  updateProfile: (displayName: string, username: string, bio: string) => void;
+  signInWithCredentials: (identifier: string, password: string) => Promise<void>;
+  signUpWithCredentials: (input: {
+    displayName: string;
+    username: string;
+    password: string;
+    accountPrivacy: AccountPrivacy;
+  }) => Promise<void>;
+  signInWithGoogle: () => Promise<void>;
+  completeProfileSetup: (input: {
+    displayName: string;
+    username: string;
+    accountPrivacy: AccountPrivacy;
+  }) => Promise<void>;
+  signOut: () => Promise<void>;
+  updateProfile: (displayName: string, username: string, bio: string) => Promise<void>;
   createPost: (text: string, imageUrl: string | null) => void;
   deletePost: (postId: string) => void;
   toggleLikePost: (postId: string) => void;
@@ -437,52 +250,66 @@ interface RocketContextValue extends RocketState {
   cancelFriendRequest: (uid: string) => void;
   removeFriend: (uid: string) => void;
   toggleCloseFriend: (uid: string) => void;
-  createWatchRoom: (input: {
-    title: string;
-    sourceType: WatchSourceType;
-    mediaUrl: string;
-    mediaTitle: string;
-    controllerMode: ControllerMode;
-    invitedUids: string[];
-  }) => string;
-  sendWatchRoomMessage: (roomId: string, text: string) => void;
-  sendWatchRoomReaction: (roomId: string, reaction: string) => void;
-  toggleWatchRoomPlay: (roomId: string) => void;
-  leaveWatchRoom: (roomId: string) => void;
-  resetDemoData: () => void;
 }
 
 const RocketContext = createContext<RocketContextValue | null>(null);
 
 export function RocketProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<RocketState>(loadState);
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [needsProfileSetup, setNeedsProfileSetup] = useState(false);
+  const [currentUser, setCurrentUser] = useState<UserProfile>(EMPTY_USER);
+  const [privateInfo, setPrivateInfo] = useState<PrivateInfoState>(() => {
+    const savedTheme =
+      typeof localStorage !== 'undefined' && localStorage.getItem('rocket_theme') === 'light'
+        ? 'light'
+        : 'dark';
+    return { ...DEFAULT_PRIVATE_INFO, theme: savedTheme };
+  });
+
+  const [users, setUsers] = useState<Record<string, UserProfile>>({});
+  const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
+  const [rawPosts, setRawPosts] = useState<RawPostDoc[]>([]);
+  const [likedPostIds, setLikedPostIds] = useState<Record<string, boolean>>({});
+  const [commentsByPost, setCommentsByPost] = useState<Record<string, PostComment[]>>({});
+  const [rawStories, setRawStories] = useState<Story[]>([]);
+  const [rawConversations, setRawConversations] = useState<RawConversationDoc[]>([]);
+  const [rawGroups, setRawGroups] = useState<RawGroupDoc[]>([]);
+  const [messagesByChat, setMessagesByChat] = useState<Record<string, ChatMessage[]>>({});
+  const [activeChatTarget, setActiveChatTarget] = useState<{ id: string; isGroup: boolean } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const loadedPostMetaRef = useRef<Set<string>>(new Set());
+  const autoSavedMsgIdsRef = useRef<Set<string>>(new Set());
+  const saveMediaToDeviceRef = useRef<boolean>(false);
+  const signedInUid = firebaseUser && !needsProfileSetup && currentUser.uid ? currentUser.uid : null;
+
+  useEffect(() => {
+    saveMediaToDeviceRef.current = privateInfo.saveMediaToDevice;
+  }, [privateInfo.saveMediaToDevice]);
 
   useEffect(() => {
     const root = document.documentElement;
-    if (state.theme === 'light') {
+    if (privateInfo.theme === 'light') {
       root.classList.add('light');
       root.classList.remove('dark');
     } else {
       root.classList.add('dark');
       root.classList.remove('light');
     }
-  }, [state.theme]);
-
-  useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem('rocket_theme', privateInfo.theme);
     } catch {
-      // ignore storage quota issues when storing large data URLs
+      // ignore storage errors
     }
-  }, [state]);
+  }, [privateInfo.theme]);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     window.setTimeout(() => {
       setToastMessage((prev) => (prev === msg ? null : prev));
-    }, 3000);
-  };
+    }, 3200);
+  }, []);
 
   const triggerDeviceDownload = (url: string, filename: string) => {
     if (typeof document === 'undefined' || !url) return;
@@ -495,12 +322,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     document.body.removeChild(a);
   };
 
-  const maybeAutoSaveChatMedia = (
-    att: ChatAttachment | null,
-    imageUrl?: string | null,
-  ) => {
-    if (!state.saveMediaToDevice) return;
-    // Exclude voice notes from automatic saving
+  const maybeAutoSaveChatMedia = (att: ChatAttachment | null, imageUrl?: string | null) => {
+    if (!saveMediaToDeviceRef.current) return;
     if (att) {
       if (att.isVoiceNote) return;
       triggerDeviceDownload(att.downloadUrl || att.url, att.name);
@@ -513,338 +336,876 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  // Persist helper for owner-only private info document
+  const persistPrivateInfo = async (uid: string, next: PrivateInfoState) => {
+    const path = `users/${uid}/private/info`;
+    try {
+      await setDoc(doc(db, 'users', uid, 'private', 'info'), {
+        uid,
+        email: next.email.slice(0, 254),
+        theme: next.theme,
+        saveMediaToDevice: Boolean(next.saveMediaToDevice),
+        savedPostIds: next.savedPostIds.slice(0, 200),
+        closeFriendIds: next.closeFriendIds.slice(0, 200),
+        viewedStoryIds: next.viewedStoryIds.slice(0, 200),
+        chatPrefs: next.chatPrefs,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  };
+
+  // 1. Auth Readiness Gate
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setFirebaseUser(null);
+        setNeedsProfileSetup(false);
+        setCurrentUser(EMPTY_USER);
+        setUsers({});
+        setFriendships([]);
+        setRawPosts([]);
+        setLikedPostIds({});
+        setCommentsByPost({});
+        setRawStories([]);
+        setRawConversations([]);
+        setRawGroups([]);
+        setMessagesByChat({});
+        setActiveChatTarget(null);
+        loadedPostMetaRef.current.clear();
+        setAuthReady(true);
+        return;
+      }
+
+      setFirebaseUser(fbUser);
+      const userDocPath = `users/${fbUser.uid}`;
+      try {
+        const snap = await getDoc(doc(db, 'users', fbUser.uid));
+        if (!snap.exists()) {
+          setCurrentUser(EMPTY_USER);
+          setNeedsProfileSetup(true);
+          setAuthReady(true);
+          return;
+        }
+        const data = snap.data();
+        const profile: UserProfile = {
+          uid: fbUser.uid,
+          displayName: String(data.displayName || fbUser.displayName || 'Rocket User'),
+          username: String(data.username || ''),
+          email: fbUser.email || '',
+          bio: String(data.bio || ''),
+          photoUrl: typeof data.photoUrl === 'string' && data.photoUrl ? data.photoUrl : null,
+          online: true,
+          accountPrivacy: data.accountPrivacy === 'private' ? 'private' : 'public',
+        };
+        setCurrentUser(profile);
+        setNeedsProfileSetup(false);
+        setAuthReady(true);
+
+        // Mark online presence
+        void updateDoc(doc(db, 'users', fbUser.uid), {
+          online: true,
+          updatedAt: serverTimestamp(),
+        }).catch(() => undefined);
+      } catch (error) {
+        setAuthReady(true);
+        handleFirestoreError(error, OperationType.GET, userDocPath);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  // 2. Live Firestore subscriptions once signed in & profile exists
+  useEffect(() => {
+    if (!authReady || !signedInUid) return;
+
+    const uid = signedInUid;
+    const unsubs: Array<() => void> = [];
+
+    // Own private info (theme, saveMediaToDevice, savedPostIds, closeFriendIds, viewedStoryIds, chatPrefs)
+    const privatePath = `users/${uid}/private/info`;
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', uid, 'private', 'info'),
+        (snap) => {
+          if (!snap.exists()) return;
+          const d = snap.data();
+          setPrivateInfo({
+            email: typeof d.email === 'string' ? d.email : firebaseUser?.email || '',
+            theme: d.theme === 'light' ? 'light' : 'dark',
+            saveMediaToDevice: Boolean(d.saveMediaToDevice),
+            savedPostIds: Array.isArray(d.savedPostIds) ? (d.savedPostIds as string[]) : [],
+            closeFriendIds: Array.isArray(d.closeFriendIds) ? (d.closeFriendIds as string[]) : [],
+            viewedStoryIds: Array.isArray(d.viewedStoryIds) ? (d.viewedStoryIds as string[]) : [],
+            chatPrefs:
+              d.chatPrefs && typeof d.chatPrefs === 'object'
+                ? (d.chatPrefs as Record<string, ChatPref>)
+                : {},
+          });
+        },
+        (error) => handleFirestoreError(error, OperationType.GET, privatePath),
+      ),
+    );
+
+    // Public user profiles directory (bounded with limit & rule-aligned filter)
+    const usersQuery = query(
+      collection(db, 'users'),
+      where('accountPrivacy', 'in', ['public', 'private']),
+      limit(100),
+    );
+    unsubs.push(
+      onSnapshot(
+        usersQuery,
+        (snap) => {
+          const map: Record<string, UserProfile> = {};
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            const profile: UserProfile = {
+              uid: docSnap.id,
+              displayName: String(d.displayName || 'Rocket User'),
+              username: String(d.username || ''),
+              email: docSnap.id === uid ? firebaseUser?.email || '' : '',
+              bio: String(d.bio || ''),
+              photoUrl: typeof d.photoUrl === 'string' && d.photoUrl ? d.photoUrl : null,
+              online: Boolean(d.online),
+              accountPrivacy: d.accountPrivacy === 'private' ? 'private' : 'public',
+            };
+            map[docSnap.id] = profile;
+          });
+          setUsers(map);
+          if (map[uid]) {
+            setCurrentUser(map[uid]);
+          }
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'users'),
+      ),
+    );
+
+    // Friendships involving current user
+    const friendshipsQuery = query(
+      collection(db, 'friendships'),
+      where('participants', 'array-contains', uid),
+      limit(100),
+    );
+    unsubs.push(
+      onSnapshot(
+        friendshipsQuery,
+        (snap) => {
+          const list: FriendshipDoc[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            list.push({
+              id: docSnap.id,
+              participants: Array.isArray(d.participants) ? (d.participants as string[]) : [],
+              requesterUid: String(d.requesterUid || ''),
+              recipientUid: String(d.recipientUid || ''),
+              status: d.status === 'accepted' ? 'accepted' : 'pending',
+            });
+          });
+          setFriendships(list);
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'friendships'),
+      ),
+    );
+
+    // Posts feed (bounded with rule-aligned filter, sorted client-side to avoid composite index requirement)
+    const postsQuery = query(
+      collection(db, 'posts'),
+      where('visibility', 'in', ['public', 'friends']),
+      limit(50),
+    );
+    unsubs.push(
+      onSnapshot(
+        postsQuery,
+        (snap) => {
+          const list: RawPostDoc[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            list.push({
+              postId: docSnap.id,
+              authorUid: String(d.authorUid || ''),
+              text: String(d.text || ''),
+              imageUrl: typeof d.imageUrl === 'string' && d.imageUrl ? d.imageUrl : null,
+              likeCount: typeof d.likeCount === 'number' ? d.likeCount : 0,
+              createdAt: tsToMillis(d.createdAt),
+            });
+          });
+          list.sort((a, b) => b.createdAt - a.createdAt);
+          setRawPosts(list);
+
+          // One-time load of like status & comments for newly discovered posts
+          for (const p of list) {
+            if (loadedPostMetaRef.current.has(p.postId)) continue;
+            loadedPostMetaRef.current.add(p.postId);
+
+            void getDoc(doc(db, 'posts', p.postId, 'likes', uid))
+              .then((likeSnap) => {
+                setLikedPostIds((prev) => ({ ...prev, [p.postId]: likeSnap.exists() }));
+              })
+              .catch(() => undefined);
+
+            void getDocs(
+              query(
+                collection(db, 'posts', p.postId, 'comments'),
+                orderBy('createdAt', 'asc'),
+                limit(30),
+              ),
+            )
+              .then((commentsSnap) => {
+                const comments: PostComment[] = [];
+                commentsSnap.forEach((cDoc) => {
+                  const cd = cDoc.data();
+                  comments.push({
+                    commentId: cDoc.id,
+                    authorUid: String(cd.authorUid || ''),
+                    text: String(cd.text || ''),
+                    createdAt: tsToMillis(cd.createdAt),
+                  });
+                });
+                setCommentsByPost((prev) => ({ ...prev, [p.postId]: comments }));
+              })
+              .catch(() => undefined);
+          }
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'posts'),
+      ),
+    );
+
+    // Stories (bounded with rule-aligned filter, filtered to active 24h and sorted client-side)
+    const storiesQuery = query(
+      collection(db, 'stories'),
+      where('tier', 'in', ['friends', 'closeFriends']),
+      limit(60),
+    );
+    unsubs.push(
+      onSnapshot(
+        storiesQuery,
+        (snap) => {
+          const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+          const list: Story[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            const createdAt = tsToMillis(d.createdAt);
+            if (createdAt < cutoff) return;
+            list.push({
+              id: docSnap.id,
+              authorUid: String(d.authorUid || ''),
+              type: d.type === 'image' ? 'image' : 'text',
+              tier: d.tier === 'closeFriends' ? 'closeFriends' : 'friends',
+              text: typeof d.text === 'string' && d.text ? d.text : null,
+              mediaUrl: typeof d.mediaUrl === 'string' && d.mediaUrl ? d.mediaUrl : null,
+              theme: (['classic', 'modern', 'neon', 'mono'].includes(String(d.theme))
+                ? String(d.theme)
+                : 'neon') as StoryTheme,
+              createdAt,
+            });
+          });
+          list.sort((a, b) => b.createdAt - a.createdAt);
+          setRawStories(list);
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'stories'),
+      ),
+    );
+
+    // 1-on-1 Conversations involving current user
+    const convsQuery = query(
+      collection(db, 'conversations'),
+      where('participants', 'array-contains', uid),
+      limit(50),
+    );
+    unsubs.push(
+      onSnapshot(
+        convsQuery,
+        (snap) => {
+          const list: RawConversationDoc[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            const participants = Array.isArray(d.participants) ? (d.participants as string[]) : [];
+            const otherUid = participants.find((p) => p !== uid) || '';
+            if (!otherUid) return;
+            list.push({
+              id: docSnap.id,
+              otherUid,
+              lastMessage: String(d.lastMessage || ''),
+              lastMessageAt: tsToMillis(d.lastMessageAt),
+              lastSenderUid: String(d.lastSenderUid || ''),
+            });
+          });
+          list.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+          setRawConversations(list);
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'conversations'),
+      ),
+    );
+
+    // Group chats involving current user
+    const groupsQuery = query(
+      collection(db, 'groups'),
+      where('memberIds', 'array-contains', uid),
+      limit(50),
+    );
+    unsubs.push(
+      onSnapshot(
+        groupsQuery,
+        (snap) => {
+          const list: RawGroupDoc[] = [];
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            list.push({
+              id: docSnap.id,
+              name: String(d.name || 'Orbit Group'),
+              description: String(d.description || ''),
+              memberIds: Array.isArray(d.memberIds) ? (d.memberIds as string[]) : [],
+              adminId: String(d.adminId || ''),
+              lastMessage: String(d.lastMessage || ''),
+              lastMessageAt: tsToMillis(d.lastMessageAt),
+            });
+          });
+          list.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+          setRawGroups(list);
+        },
+        (error) => handleFirestoreError(error, OperationType.LIST, 'groups'),
+      ),
+    );
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [authReady, signedInUid, firebaseUser?.email]);
+
+  // 3. Live messages listener for the currently open chat
+  const activeChatId = activeChatTarget?.id ?? null;
+  const activeChatIsGroup = activeChatTarget?.isGroup ?? false;
+
+  useEffect(() => {
+    if (!authReady || !signedInUid || !activeChatId) return;
+    const parentCol = activeChatIsGroup ? 'groups' : 'conversations';
+    const chatKey = `${activeChatIsGroup ? 'g' : 'd'}:${activeChatId}`;
+    const msgsPath = `${parentCol}/${activeChatId}/messages`;
+    let initialLoadDone = false;
+
+    const msgsQuery = query(
+      collection(db, parentCol, activeChatId, 'messages'),
+      orderBy('createdAt', 'asc'),
+      limit(100),
+    );
+
+    const unsubscribe = onSnapshot(
+      msgsQuery,
+      (snap) => {
+        const list: ChatMessage[] = [];
+        snap.forEach((docSnap) => {
+          list.push(mapChatMessageDoc(docSnap.id, docSnap.data()));
+        });
+
+        if (initialLoadDone && saveMediaToDeviceRef.current) {
+          for (const msg of list) {
+            if (msg.senderId === signedInUid || msg.deleted) continue;
+            if (autoSavedMsgIdsRef.current.has(msg.id)) continue;
+            autoSavedMsgIdsRef.current.add(msg.id);
+            if (msg.attachment && !msg.attachment.isVoiceNote) {
+              triggerDeviceDownload(
+                msg.attachment.downloadUrl || msg.attachment.url,
+                msg.attachment.name,
+              );
+              showToast(`Saved "${msg.attachment.name}" to device`);
+            } else if (msg.imageUrl) {
+              triggerDeviceDownload(msg.imageUrl, `rocket-photo-${msg.id}.png`);
+              showToast('Saved photo to device');
+            }
+          }
+        } else {
+          for (const msg of list) {
+            autoSavedMsgIdsRef.current.add(msg.id);
+          }
+          initialLoadDone = true;
+        }
+
+        setMessagesByChat((prev) => ({ ...prev, [chatKey]: list }));
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, msgsPath),
+    );
+
+    return unsubscribe;
+  }, [authReady, signedInUid, activeChatId, activeChatIsGroup]);
+
+  // Derived friend relationships
+  const { friendIds, incomingRequestIds, outgoingRequestIds } = useMemo(() => {
+    const friends: string[] = [];
+    const incoming: string[] = [];
+    const outgoing: string[] = [];
+    if (!signedInUid) {
+      return { friendIds: friends, incomingRequestIds: incoming, outgoingRequestIds: outgoing };
+    }
+    for (const f of friendships) {
+      const other = f.participants.find((p) => p !== signedInUid);
+      if (!other) continue;
+      if (f.status === 'accepted') {
+        friends.push(other);
+      } else if (f.recipientUid === signedInUid) {
+        incoming.push(other);
+      } else if (f.requesterUid === signedInUid) {
+        outgoing.push(other);
+      }
+    }
+    return { friendIds: friends, incomingRequestIds: incoming, outgoingRequestIds: outgoing };
+  }, [friendships, signedInUid]);
+
+  // Merged posts with likes & comments
+  const posts = useMemo<Post[]>(
+    () =>
+      rawPosts.map((p) => ({
+        ...p,
+        likedByViewer: Boolean(likedPostIds[p.postId]),
+        comments: commentsByPost[p.postId] || [],
+      })),
+    [rawPosts, likedPostIds, commentsByPost],
+  );
+
+  // Merged stories with viewed status
+  const stories = useMemo<Story[]>(() => {
+    const viewedSet = new Set(privateInfo.viewedStoryIds);
+    return rawStories.map((s) => ({
+      ...s,
+      viewedByMe: viewedSet.has(s.id),
+    }));
+  }, [rawStories, privateInfo.viewedStoryIds]);
+
+  // Merged conversations with live messages
+  const conversations = useMemo<Conversation[]>(
+    () =>
+      rawConversations.map((c) => ({
+        id: c.id,
+        otherUid: c.otherUid,
+        lastMessage: c.lastMessage,
+        lastMessageAt: c.lastMessageAt,
+        unreadCount: 0,
+        messages: messagesByChat[`d:${c.id}`] || [],
+      })),
+    [rawConversations, messagesByChat],
+  );
+
+  // Merged groups with live messages
+  const groups = useMemo<GroupChat[]>(
+    () =>
+      rawGroups.map((g) => ({
+        ...g,
+        messages: messagesByChat[`g:${g.id}`] || [],
+      })),
+    [rawGroups, messagesByChat],
+  );
+
+  const pendingAuthUser = useMemo<PendingAuthUser | null>(() => {
+    if (!firebaseUser) return null;
+    return {
+      uid: firebaseUser.uid,
+      email: firebaseUser.email || '',
+      displayName: firebaseUser.displayName || '',
+      photoUrl: firebaseUser.photoURL || '',
+    };
+  }, [firebaseUser]);
+
+  // Helper to atomically claim username + create user profile + private info
+  const createUserDocuments = async (
+    fbUser: FirebaseUser,
+    input: {
+      displayName: string;
+      username: string;
+      accountPrivacy: AccountPrivacy;
+    },
+  ) => {
+    const cleanUsername = normalizeUsername(input.username);
+    if (!isValidUsernameFormat(cleanUsername)) {
+      throw new Error('Username must be 3–24 characters using lowercase letters, numbers, _ or .');
+    }
+
+    const unameRef = doc(db, 'usernames', cleanUsername);
+    const unameSnap = await getDoc(unameRef);
+    if (unameSnap.exists() && unameSnap.data().uid !== fbUser.uid) {
+      throw new Error(`@${cleanUsername} is already taken. Try another username.`);
+    }
+
+    const cleanName = input.displayName.trim().slice(0, 60) || cleanUsername;
+    const photoUrl = (fbUser.photoURL || '').slice(0, 1000);
+    const email = (fbUser.email || '').slice(0, 254);
+
+    const batch = writeBatch(db);
+    if (!unameSnap.exists()) {
+      batch.set(unameRef, {
+        uid: fbUser.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, 'users', fbUser.uid), {
+      uid: fbUser.uid,
+      displayName: cleanName,
+      username: cleanUsername,
+      bio: '',
+      photoUrl,
+      online: true,
+      accountPrivacy: input.accountPrivacy,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'users', fbUser.uid, 'private', 'info'), {
+      uid: fbUser.uid,
+      email,
+      theme: privateInfo.theme,
+      saveMediaToDevice: false,
+      savedPostIds: [],
+      closeFriendIds: [],
+      viewedStoryIds: [],
+      chatPrefs: {},
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    await updateFirebaseAuthProfile(fbUser, { displayName: cleanName }).catch(() => undefined);
+
+    setCurrentUser({
+      uid: fbUser.uid,
+      displayName: cleanName,
+      username: cleanUsername,
+      email,
+      bio: '',
+      photoUrl: photoUrl || null,
+      online: true,
+      accountPrivacy: input.accountPrivacy,
+    });
+    setNeedsProfileSetup(false);
+  };
+
   const value = useMemo<RocketContextValue>(
     () => ({
-      ...state,
+      authReady,
+      signedIn: Boolean(signedInUid),
+      needsProfileSetup,
+      pendingAuthUser,
+      theme: privateInfo.theme,
+      saveMediaToDevice: privateInfo.saveMediaToDevice,
+      currentUser,
+      users,
+      friendIds,
+      incomingRequestIds,
+      outgoingRequestIds,
+      closeFriendIds: privateInfo.closeFriendIds,
+      savedPostIds: privateInfo.savedPostIds,
+      posts,
+      stories,
+      conversations,
+      groups,
+      chatPrefs: privateInfo.chatPrefs,
+      watchRooms: [],
       toastMessage,
       showToast,
-      setTheme: (theme) => setState((s) => ({ ...s, theme })),
+      setActiveChatTarget,
+
+      setTheme: (theme) => {
+        const next: PrivateInfoState = { ...privateInfo, theme };
+        setPrivateInfo(next);
+        if (signedInUid) void persistPrivateInfo(signedInUid, next);
+      },
+
       setSaveMediaToDevice: (enabled) => {
-        setState((s) => ({ ...s, saveMediaToDevice: enabled }));
+        const next: PrivateInfoState = { ...privateInfo, saveMediaToDevice: enabled };
+        setPrivateInfo(next);
+        if (signedInUid) void persistPrivateInfo(signedInUid, next);
         showToast(
           enabled
             ? 'Auto-save media enabled (excludes voice notes)'
             : 'Auto-save media off — tap Save file in chat to download',
         );
       },
+
       saveMediaFileToDevice: (url, filename) => {
         triggerDeviceDownload(url, filename);
         showToast(`Saving "${filename}" to device`);
       },
+
       setAccountPrivacy: (privacy) => {
-        let autoApprovedCount = 0;
-        setState((s) => {
-          const updatedMe: UserProfile = {
-            ...s.currentUser,
-            accountPrivacy: privacy,
-          };
-          const pending = privacy === 'public' ? s.incomingRequestIds : [];
-          autoApprovedCount = pending.length;
-          return {
-            ...s,
-            currentUser: updatedMe,
-            users: { ...s.users, [updatedMe.uid]: updatedMe },
-            incomingRequestIds: privacy === 'public' ? [] : s.incomingRequestIds,
-            friendIds:
-              privacy === 'public'
-                ? Array.from(new Set([...s.friendIds, ...pending]))
-                : s.friendIds,
-          };
-        });
-        if (privacy === 'public') {
-          showToast(
-            autoApprovedCount > 0
-              ? `Account is now Public · ${autoApprovedCount} pending ${autoApprovedCount === 1 ? 'request' : 'requests'} added`
-              : 'Account is now Public — anyone can add you directly',
-          );
-        } else {
-          showToast('Account is now Private — new friends need your approval');
-        }
-      },
-      signIn: (emailOrUsername, displayName) => {
-        const clean = emailOrUsername.trim();
-        const username = clean.includes('@') ? clean.split('@')[0] : clean || 'orbit_user';
-        const nextName = displayName?.trim() || state.currentUser.displayName || username;
-        setState((s) => {
-          const updatedMe: UserProfile = {
-            ...s.currentUser,
-            displayName: nextName,
-            username: username.toLowerCase().replace(/[^a-z0-9_.]/g, '') || 'orbit_user',
-            email: clean.includes('@') ? clean : s.currentUser.email,
-          };
-          return {
-            ...s,
-            signedIn: true,
-            currentUser: updatedMe,
-            users: { ...s.users, [updatedMe.uid]: updatedMe },
-          };
-        });
-      },
-      signOut: () => setState((s) => ({ ...s, signedIn: false })),
-      updateProfile: (displayName, username, bio) => {
-        setState((s) => {
-          const updated: UserProfile = {
-            ...s.currentUser,
-            displayName: displayName.trim() || s.currentUser.displayName,
-            username: username.trim().toLowerCase().replace(/[^a-z0-9_.]/g, '') || s.currentUser.username,
-            bio: bio.trim().slice(0, 150),
-          };
-          return {
-            ...s,
-            currentUser: updated,
-            users: { ...s.users, [updated.uid]: updated },
-          };
-        });
-        showToast('Profile updated');
-      },
-      createPost: (text, imageUrl) => {
-        const cleanText = text.trim();
-        if (!cleanText && !imageUrl) return;
-        const post: Post = {
-          postId: `post-${Date.now()}`,
-          authorUid: state.currentUser.uid,
-          text: cleanText,
-          imageUrl,
-          createdAt: Date.now(),
-          likeCount: 0,
-          likedByViewer: false,
-          comments: [],
-        };
-        setState((s) => ({ ...s, posts: [post, ...s.posts] }));
-        showToast('Published to your orbit');
-      },
-      deletePost: (postId) => {
-        setState((s) => ({
-          ...s,
-          posts: s.posts.filter((p) => p.postId !== postId),
-          savedPostIds: s.savedPostIds.filter((id) => id !== postId),
-        }));
-        showToast('Post deleted');
-      },
-      toggleLikePost: (postId) => {
-        setState((s) => ({
-          ...s,
-          posts: s.posts.map((p) =>
-            p.postId === postId
-              ? {
-                  ...p,
-                  likedByViewer: !p.likedByViewer,
-                  likeCount: p.likedByViewer ? Math.max(0, p.likeCount - 1) : p.likeCount + 1,
-                }
-              : p,
-          ),
-        }));
-      },
-      addComment: (postId, text) => {
-        const clean = text.trim();
-        if (!clean) return;
-        setState((s) => ({
-          ...s,
-          posts: s.posts.map((p) =>
-            p.postId === postId
-              ? {
-                  ...p,
-                  comments: [
-                    ...p.comments,
-                    {
-                      commentId: `c-${Date.now()}`,
-                      authorUid: s.currentUser.uid,
-                      text: clean,
-                      createdAt: Date.now(),
-                    },
-                  ],
-                }
-              : p,
-          ),
-        }));
-      },
-      toggleSavePost: (postId) => {
-        setState((s) => {
-          const exists = s.savedPostIds.includes(postId);
-          return {
-            ...s,
-            savedPostIds: exists
-              ? s.savedPostIds.filter((id) => id !== postId)
-              : [postId, ...s.savedPostIds],
-          };
-        });
-      },
-      createStory: (text, theme, tier, mediaUrl = null) => {
-        const story: Story = {
-          id: `story-${Date.now()}`,
-          authorUid: state.currentUser.uid,
-          type: mediaUrl ? 'image' : 'text',
-          tier,
-          text: text.trim() || null,
-          mediaUrl,
-          theme,
-          createdAt: Date.now(),
-          viewedByMe: false,
-        };
-        setState((s) => ({ ...s, stories: [story, ...s.stories] }));
-        showToast('Story added to your orbit');
-      },
-      markStoryViewed: (storyId) => {
-        setState((s) => ({
-          ...s,
-          stories: s.stories.map((st) => (st.id === storyId ? { ...st, viewedByMe: true } : st)),
-        }));
-      },
-      sendDirectMessage: (conversationId, text, options) => {
-        const clean = text.trim();
-        if (!clean && !options?.imageUrl && !options?.attachment && !options?.watchInvite) return;
-        const att = options?.attachment ?? null;
-        const msg: ChatMessage = {
-          id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          senderId: state.currentUser.uid,
-          text: clean,
-          imageUrl: options?.imageUrl ?? null,
-          attachment: att,
-          watchInvite: options?.watchInvite ?? null,
-          replyTo: options?.replyTo ?? null,
-          createdAt: Date.now(),
-        };
-        const previewFallback = att
-          ? att.isVoiceNote
-            ? `🎤 Voice message (${formatPlaybackTime(att.durationSec || 0)})`
-            : att.kind === 'image'
-              ? `📷 ${att.name}`
-              : att.kind === 'video'
-                ? `🎥 ${att.name}`
-                : att.kind === 'audio'
-                  ? `🎵 ${att.name}`
-                  : `📎 ${att.name}`
-          : '📷 Photo';
-        setState((s) => ({
-          ...s,
-          conversations: s.conversations.map((c) =>
-            c.id === conversationId
-              ? {
-                  ...c,
-                  messages: [...c.messages, msg],
-                  lastMessage: clean || previewFallback,
-                  lastMessageAt: msg.createdAt,
-                  unreadCount: 0,
-                }
-              : c,
-          ),
-        }));
-        maybeAutoSaveChatMedia(att, options?.imageUrl);
-      },
-      reactToMessage: (chatId, isGroup, messageId, emoji) => {
-        const updater = (messages: ChatMessage[]) =>
-          messages.map((m) => {
-            if (m.id !== messageId) return m;
-            const current = { ...(m.reactions || {}) };
-            if (current[state.currentUser.uid] === emoji) {
-              delete current[state.currentUser.uid];
+        if (!signedInUid) return;
+        const uid = signedInUid;
+        setCurrentUser((prev) => ({ ...prev, accountPrivacy: privacy }));
+        void (async () => {
+          try {
+            await updateDoc(doc(db, 'users', uid), {
+              accountPrivacy: privacy,
+              updatedAt: serverTimestamp(),
+            });
+            if (privacy === 'public' && incomingRequestIds.length > 0) {
+              const batch = writeBatch(db);
+              for (const requesterUid of incomingRequestIds) {
+                const fid = makeFriendshipId(uid, requesterUid);
+                batch.update(doc(db, 'friendships', fid), {
+                  status: 'accepted',
+                  updatedAt: serverTimestamp(),
+                });
+              }
+              await batch.commit();
+              showToast(
+                `Account is now Public · ${incomingRequestIds.length} pending ${
+                  incomingRequestIds.length === 1 ? 'request' : 'requests'
+                } added`,
+              );
+            } else if (privacy === 'public') {
+              showToast('Account is now Public — anyone can add you directly');
             } else {
-              current[state.currentUser.uid] = emoji;
+              showToast('Account is now Private — new friends need your approval');
             }
-            return { ...m, reactions: current };
-          });
-
-        setState((s) =>
-          isGroup
-            ? {
-                ...s,
-                groups: s.groups.map((g) => (g.id === chatId ? { ...g, messages: updater(g.messages) } : g)),
-              }
-            : {
-                ...s,
-                conversations: s.conversations.map((c) =>
-                  c.id === chatId ? { ...c, messages: updater(c.messages) } : c,
-                ),
-              },
-        );
+          } catch (error) {
+            handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+          }
+        })();
       },
-      deleteMessage: (chatId, isGroup, messageId) => {
-        const updater = (messages: ChatMessage[]) =>
-          messages.map((m) =>
-            m.id === messageId
-              ? { ...m, deleted: true, text: 'This message was deleted', imageUrl: null, attachment: null }
-              : m,
-          );
 
-        setState((s) =>
-          isGroup
-            ? {
-                ...s,
-                groups: s.groups.map((g) => (g.id === chatId ? { ...g, messages: updater(g.messages) } : g)),
-              }
-            : {
-                ...s,
-                conversations: s.conversations.map((c) =>
-                  c.id === chatId ? { ...c, messages: updater(c.messages) } : c,
-                ),
-              },
-        );
+      signInWithCredentials: async (identifier, password) => {
+        const clean = identifier.trim();
+        const email = clean.includes('@') ? clean.toLowerCase() : usernameToAuthEmail(clean);
+        await signInWithEmailAndPassword(auth, email, password);
       },
-      openOrCreateConversation: (otherUid) => {
-        const existing = state.conversations.find((c) => c.otherUid === otherUid);
-        if (existing) {
-          setState((s) => ({
-            ...s,
-            chatPrefs: {
-              ...s.chatPrefs,
-              [existing.id]: { ...s.chatPrefs[existing.id], deleted: false, archived: false },
-            },
-            conversations: s.conversations.map((c) =>
-              c.id === existing.id ? { ...c, unreadCount: 0 } : c,
-            ),
-          }));
-          return existing.id;
+
+      signUpWithCredentials: async ({ displayName, username, password, accountPrivacy }) => {
+        const cleanUsername = normalizeUsername(username);
+        if (!isValidUsernameFormat(cleanUsername)) {
+          throw new Error('Username must be 3–24 characters using lowercase letters, numbers, _ or .');
         }
-        const id = `conv-${otherUid}-${Date.now()}`;
-        const created: Conversation = {
-          id,
-          otherUid,
-          messages: [],
-          lastMessage: '',
-          lastMessageAt: Date.now(),
-          unreadCount: 0,
-        };
-        setState((s) => ({ ...s, conversations: [created, ...s.conversations] }));
-        return id;
+        const authEmail = usernameToAuthEmail(cleanUsername);
+        const cred = await createUserWithEmailAndPassword(auth, authEmail, password);
+        try {
+          await createUserDocuments(cred.user, {
+            displayName,
+            username: cleanUsername,
+            accountPrivacy,
+          });
+        } catch (err) {
+          // Roll back auth user if username reservation failed
+          await deleteUser(cred.user).catch(() => undefined);
+          throw err;
+        }
       },
-      createGroup: (name, description, memberIds) => {
-        const id = `group-${Date.now()}`;
-        const members = Array.from(new Set([state.currentUser.uid, ...memberIds]));
-        const group: GroupChat = {
-          id,
-          name: name.trim(),
-          description: description.trim(),
-          memberIds: members,
-          adminId: state.currentUser.uid,
-          messages: [
-            {
-              id: `gm-${Date.now()}`,
-              senderId: state.currentUser.uid,
-              text: `Created group "${name.trim()}"`,
-              createdAt: Date.now(),
-            },
-          ],
-          lastMessage: `Group created`,
-          lastMessageAt: Date.now(),
-        };
-        setState((s) => ({ ...s, groups: [group, ...s.groups] }));
-        showToast(`Created ${group.name}`);
-        return id;
+
+      signInWithGoogle: async () => {
+        await signInWithPopup(auth, googleProvider);
       },
-      sendGroupMessage: (groupId, text, options) => {
-        const clean = text.trim();
-        if (!clean && !options?.imageUrl && !options?.attachment && !options?.watchInvite) return;
-        const att = options?.attachment ?? null;
-        const msg: ChatMessage = {
-          id: `gm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          senderId: state.currentUser.uid,
+
+      completeProfileSetup: async ({ displayName, username, accountPrivacy }) => {
+        if (!firebaseUser) throw new Error('Not signed in.');
+        await createUserDocuments(firebaseUser, { displayName, username, accountPrivacy });
+      },
+
+      signOut: async () => {
+        if (signedInUid) {
+          await updateDoc(doc(db, 'users', signedInUid), {
+            online: false,
+            updatedAt: serverTimestamp(),
+          }).catch(() => undefined);
+        }
+        await firebaseSignOut(auth);
+      },
+
+      updateProfile: async (displayName, username, bio) => {
+        if (!signedInUid) return;
+        const uid = signedInUid;
+        const cleanName = displayName.trim().slice(0, 60) || currentUser.displayName;
+        const cleanBio = bio.trim().slice(0, 150);
+        const cleanHandle = normalizeUsername(username);
+        const targetHandle = isValidUsernameFormat(cleanHandle) ? cleanHandle : currentUser.username;
+
+        try {
+          if (targetHandle !== currentUser.username) {
+            const nextRef = doc(db, 'usernames', targetHandle);
+            const snap = await getDoc(nextRef);
+            if (snap.exists() && snap.data().uid !== uid) {
+              showToast(`@${targetHandle} is already taken`);
+              return;
+            }
+            const batch = writeBatch(db);
+            batch.set(nextRef, { uid, createdAt: serverTimestamp() });
+            batch.update(doc(db, 'users', uid), {
+              displayName: cleanName,
+              username: targetHandle,
+              bio: cleanBio,
+              updatedAt: serverTimestamp(),
+            });
+            if (currentUser.username && isValidUsernameFormat(currentUser.username)) {
+              batch.delete(doc(db, 'usernames', currentUser.username));
+            }
+            await batch.commit();
+          } else {
+            await updateDoc(doc(db, 'users', uid), {
+              displayName: cleanName,
+              bio: cleanBio,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          showToast('Profile updated');
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+        }
+      },
+
+      createPost: (text, imageUrl) => {
+        if (!signedInUid) return;
+        const cleanText = text.trim().slice(0, 2000);
+        const cleanImageUrl = (imageUrl || '').trim().slice(0, 2000);
+        if (!cleanText && !cleanImageUrl) return;
+        const postId = makeDocId('post');
+        const visibility = currentUser.accountPrivacy === 'private' ? 'friends' : 'public';
+        void setDoc(doc(db, 'posts', postId), {
+          postId,
+          authorUid: signedInUid,
+          text: cleanText,
+          imageUrl: cleanImageUrl,
+          visibility,
+          likeCount: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+          .then(() => showToast('Published to your orbit'))
+          .catch((error) => handleFirestoreError(error, OperationType.CREATE, `posts/${postId}`));
+      },
+
+      deletePost: (postId) => {
+        if (!signedInUid) return;
+        void deleteDoc(doc(db, 'posts', postId))
+          .then(() => showToast('Post deleted'))
+          .catch((error) => handleFirestoreError(error, OperationType.DELETE, `posts/${postId}`));
+      },
+
+      toggleLikePost: (postId) => {
+        if (!signedInUid) return;
+        const uid = signedInUid;
+        const alreadyLiked = Boolean(likedPostIds[postId]);
+        setLikedPostIds((prev) => ({ ...prev, [postId]: !alreadyLiked }));
+
+        const batch = writeBatch(db);
+        const likeRef = doc(db, 'posts', postId, 'likes', uid);
+        const postRef = doc(db, 'posts', postId);
+        if (alreadyLiked) {
+          batch.delete(likeRef);
+          batch.update(postRef, { likeCount: increment(-1), updatedAt: serverTimestamp() });
+        } else {
+          batch.set(likeRef, { uid, createdAt: serverTimestamp() });
+          batch.update(postRef, { likeCount: increment(1), updatedAt: serverTimestamp() });
+        }
+        void batch.commit().catch((error) => {
+          setLikedPostIds((prev) => ({ ...prev, [postId]: alreadyLiked }));
+          handleFirestoreError(error, OperationType.UPDATE, `posts/${postId}`);
+        });
+      },
+
+      addComment: (postId, text) => {
+        if (!signedInUid) return;
+        const clean = text.trim().slice(0, 500);
+        if (!clean) return;
+        const commentId = makeDocId('c');
+        const optimistic: PostComment = {
+          commentId,
+          authorUid: signedInUid,
           text: clean,
-          imageUrl: options?.imageUrl ?? null,
-          attachment: att,
-          watchInvite: options?.watchInvite ?? null,
-          replyTo: options?.replyTo ?? null,
           createdAt: Date.now(),
         };
+        setCommentsByPost((prev) => ({
+          ...prev,
+          [postId]: [...(prev[postId] || []), optimistic],
+        }));
+        void setDoc(doc(db, 'posts', postId, 'comments', commentId), {
+          commentId,
+          authorUid: signedInUid,
+          text: clean,
+          createdAt: serverTimestamp(),
+        }).catch((error) =>
+          handleFirestoreError(error, OperationType.CREATE, `posts/${postId}/comments/${commentId}`),
+        );
+      },
+
+      toggleSavePost: (postId) => {
+        if (!signedInUid) return;
+        const exists = privateInfo.savedPostIds.includes(postId);
+        const nextSaved = exists
+          ? privateInfo.savedPostIds.filter((id) => id !== postId)
+          : [postId, ...privateInfo.savedPostIds].slice(0, 200);
+        const next: PrivateInfoState = { ...privateInfo, savedPostIds: nextSaved };
+        setPrivateInfo(next);
+        void persistPrivateInfo(signedInUid, next);
+      },
+
+      createStory: (text, theme, tier, mediaUrl = null) => {
+        if (!signedInUid) return;
+        const cleanText = text.trim().slice(0, 400);
+        const cleanMedia = (mediaUrl || '').trim().slice(0, 2000);
+        if (!cleanText && !cleanMedia) return;
+        const id = makeDocId('story');
+        void setDoc(doc(db, 'stories', id), {
+          id,
+          authorUid: signedInUid,
+          type: cleanMedia ? 'image' : 'text',
+          tier,
+          text: cleanText,
+          mediaUrl: cleanMedia,
+          theme,
+          createdAt: serverTimestamp(),
+        })
+          .then(() => showToast('Story added to your orbit'))
+          .catch((error) => handleFirestoreError(error, OperationType.CREATE, `stories/${id}`));
+      },
+
+      markStoryViewed: (storyId) => {
+        if (!signedInUid) return;
+        if (privateInfo.viewedStoryIds.includes(storyId)) return;
+        const nextViewed = [storyId, ...privateInfo.viewedStoryIds].slice(0, 200);
+        const next: PrivateInfoState = { ...privateInfo, viewedStoryIds: nextViewed };
+        setPrivateInfo(next);
+        void persistPrivateInfo(signedInUid, next);
+      },
+
+      openOrCreateConversation: (otherUid) => {
+        if (!signedInUid) return '';
+        const convId = makeConversationId(signedInUid, otherUid);
+        const existing = rawConversations.find((c) => c.id === convId);
+
+        if (privateInfo.chatPrefs[convId]?.deleted || privateInfo.chatPrefs[convId]?.archived) {
+          const nextPrefs = {
+            ...privateInfo.chatPrefs,
+            [convId]: { ...(privateInfo.chatPrefs[convId] || {}), deleted: false, archived: false },
+          };
+          const next = { ...privateInfo, chatPrefs: nextPrefs };
+          setPrivateInfo(next);
+          void persistPrivateInfo(signedInUid, next);
+        }
+
+        if (!existing) {
+          const participants = [signedInUid, otherUid].sort();
+          void getDoc(doc(db, 'conversations', convId))
+            .then((snap) => {
+              if (snap.exists()) return;
+              return setDoc(doc(db, 'conversations', convId), {
+                id: convId,
+                participants,
+                lastMessage: '',
+                lastSenderUid: signedInUid,
+                lastMessageAt: serverTimestamp(),
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            })
+            .catch((error) =>
+              handleFirestoreError(error, OperationType.CREATE, `conversations/${convId}`),
+            );
+        }
+
+        return convId;
+      },
+
+      sendDirectMessage: (conversationId, text, options) => {
+        if (!signedInUid) return;
+        const clean = text.trim().slice(0, 2000);
+        const att = options?.attachment ?? null;
+        const imgUrl = (options?.imageUrl || '').trim().slice(0, 2000);
+        if (!clean && !imgUrl && !att && !options?.watchInvite) return;
+
+        const msgId = makeDocId('msg');
         const previewFallback = att
           ? att.isVoiceNote
             ? `🎤 Voice message (${formatPlaybackTime(att.durationSec || 0)})`
@@ -855,197 +1216,353 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
                 : att.kind === 'audio'
                   ? `🎵 ${att.name}`
                   : `📎 ${att.name}`
-          : '📷 Photo';
-        setState((s) => ({
-          ...s,
-          groups: s.groups.map((g) =>
-            g.id === groupId
-              ? {
-                  ...g,
-                  messages: [...g.messages, msg],
-                  lastMessage: `${s.currentUser.displayName.split(' ')[0]}: ${clean || previewFallback}`,
-                  lastMessageAt: msg.createdAt,
-                }
-              : g,
-          ),
-        }));
-        maybeAutoSaveChatMedia(att, options?.imageUrl);
-      },
-      updateChatPref: (chatId, patch) => {
-        setState((s) => ({
-          ...s,
-          chatPrefs: {
-            ...s.chatPrefs,
-            [chatId]: { ...(s.chatPrefs[chatId] || {}), ...patch },
-          },
-        }));
-      },
-      acceptFriendRequest: (uid) => {
-        setState((s) => ({
-          ...s,
-          incomingRequestIds: s.incomingRequestIds.filter((id) => id !== uid),
-          outgoingRequestIds: s.outgoingRequestIds.filter((id) => id !== uid),
-          friendIds: Array.from(new Set([...s.friendIds, uid])),
-        }));
-        showToast('Friend request accepted');
-      },
-      declineFriendRequest: (uid) => {
-        setState((s) => ({
-          ...s,
-          incomingRequestIds: s.incomingRequestIds.filter((id) => id !== uid),
-        }));
-      },
-      addFriend: (uid) => {
-        const target = state.users[uid];
-        const isTargetPrivate = target?.accountPrivacy === 'private';
-        const alreadyRequestedMe = state.incomingRequestIds.includes(uid);
+          : options?.watchInvite
+            ? `🎬 Watch Party: ${options.watchInvite.title}`
+            : '📷 Photo';
+        const preview = (clean || previewFallback).slice(0, 500);
 
-        if (isTargetPrivate && !alreadyRequestedMe) {
-          setState((s) => ({
-            ...s,
-            outgoingRequestIds: Array.from(new Set([...s.outgoingRequestIds, uid])),
-          }));
-          showToast(`Friend request sent to ${target?.displayName || 'user'}`);
+        void (async () => {
+          try {
+            // Ensure parent conversation exists before writing subcollection message (Master Gate)
+            const convRef = doc(db, 'conversations', conversationId);
+            const convSnap = await getDoc(convRef);
+            if (!convSnap.exists()) {
+              const parts = conversationId.replace(/^dm_/, '').split('__');
+              if (parts.length === 2) {
+                await setDoc(convRef, {
+                  id: conversationId,
+                  participants: parts.sort(),
+                  lastMessage: preview,
+                  lastSenderUid: signedInUid,
+                  lastMessageAt: serverTimestamp(),
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            }
+
+            await setDoc(doc(db, 'conversations', conversationId, 'messages', msgId), {
+              id: msgId,
+              senderId: signedInUid,
+              text: clean,
+              imageUrl: imgUrl,
+              attachment: att,
+              watchInvite: options?.watchInvite ?? null,
+              replyTo: options?.replyTo ?? null,
+              deleted: false,
+              reactions: {},
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            await updateDoc(convRef, {
+              lastMessage: preview,
+              lastSenderUid: signedInUid,
+              lastMessageAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (error) {
+            handleFirestoreError(
+              error,
+              OperationType.CREATE,
+              `conversations/${conversationId}/messages/${msgId}`,
+            );
+          }
+        })();
+
+        maybeAutoSaveChatMedia(att, imgUrl || null);
+      },
+
+      createGroup: (name, description, memberIds) => {
+        if (!signedInUid) return '';
+        const groupId = makeDocId('group');
+        const cleanName = name.trim().slice(0, 80);
+        const cleanDesc = description.trim().slice(0, 240);
+        const members = Array.from(new Set([signedInUid, ...memberIds])).slice(0, 50);
+
+        void (async () => {
+          try {
+            await setDoc(doc(db, 'groups', groupId), {
+              id: groupId,
+              name: cleanName,
+              description: cleanDesc,
+              adminId: signedInUid,
+              memberIds: members,
+              lastMessage: `Created group "${cleanName}"`.slice(0, 500),
+              lastMessageAt: serverTimestamp(),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            const initMsgId = makeDocId('gm');
+            await setDoc(doc(db, 'groups', groupId, 'messages', initMsgId), {
+              id: initMsgId,
+              senderId: signedInUid,
+              text: `Created group "${cleanName}"`,
+              imageUrl: '',
+              attachment: null,
+              watchInvite: null,
+              replyTo: null,
+              deleted: false,
+              reactions: {},
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            showToast(`Created ${cleanName}`);
+          } catch (error) {
+            handleFirestoreError(error, OperationType.CREATE, `groups/${groupId}`);
+          }
+        })();
+
+        return groupId;
+      },
+
+      sendGroupMessage: (groupId, text, options) => {
+        if (!signedInUid) return;
+        const clean = text.trim().slice(0, 2000);
+        const att = options?.attachment ?? null;
+        const imgUrl = (options?.imageUrl || '').trim().slice(0, 2000);
+        if (!clean && !imgUrl && !att && !options?.watchInvite) return;
+
+        const msgId = makeDocId('gm');
+        const previewFallback = att
+          ? att.isVoiceNote
+            ? `🎤 Voice message (${formatPlaybackTime(att.durationSec || 0)})`
+            : att.kind === 'image'
+              ? `📷 ${att.name}`
+              : att.kind === 'video'
+                ? `🎥 ${att.name}`
+                : att.kind === 'audio'
+                  ? `🎵 ${att.name}`
+                  : `📎 ${att.name}`
+          : options?.watchInvite
+            ? `🎬 Watch Party: ${options.watchInvite.title}`
+            : '📷 Photo';
+        const firstName = currentUser.displayName.split(' ')[0] || currentUser.username;
+        const preview = `${firstName}: ${clean || previewFallback}`.slice(0, 500);
+
+        void (async () => {
+          try {
+            await setDoc(doc(db, 'groups', groupId, 'messages', msgId), {
+              id: msgId,
+              senderId: signedInUid,
+              text: clean,
+              imageUrl: imgUrl,
+              attachment: att,
+              watchInvite: options?.watchInvite ?? null,
+              replyTo: options?.replyTo ?? null,
+              deleted: false,
+              reactions: {},
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            await updateDoc(doc(db, 'groups', groupId), {
+              lastMessage: preview,
+              lastMessageAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (error) {
+            handleFirestoreError(
+              error,
+              OperationType.CREATE,
+              `groups/${groupId}/messages/${msgId}`,
+            );
+          }
+        })();
+
+        maybeAutoSaveChatMedia(att, imgUrl || null);
+      },
+
+      reactToMessage: (chatId, isGroup, messageId, emoji) => {
+        if (!signedInUid) return;
+        const chatKey = `${isGroup ? 'g' : 'd'}:${chatId}`;
+        const list = messagesByChat[chatKey] || [];
+        const target = list.find((m) => m.id === messageId);
+        if (!target) return;
+
+        const nextReactions = { ...(target.reactions || {}) };
+        if (nextReactions[signedInUid] === emoji) {
+          delete nextReactions[signedInUid];
+        } else {
+          nextReactions[signedInUid] = emoji;
+        }
+
+        const parentCol = isGroup ? 'groups' : 'conversations';
+        void updateDoc(doc(db, parentCol, chatId, 'messages', messageId), {
+          reactions: nextReactions,
+          updatedAt: serverTimestamp(),
+        }).catch((error) =>
+          handleFirestoreError(
+            error,
+            OperationType.UPDATE,
+            `${parentCol}/${chatId}/messages/${messageId}`,
+          ),
+        );
+      },
+
+      deleteMessage: (chatId, isGroup, messageId) => {
+        if (!signedInUid) return;
+        const parentCol = isGroup ? 'groups' : 'conversations';
+        void updateDoc(doc(db, parentCol, chatId, 'messages', messageId), {
+          deleted: true,
+          text: 'This message was deleted',
+          imageUrl: '',
+          attachment: null,
+          updatedAt: serverTimestamp(),
+        }).catch((error) =>
+          handleFirestoreError(
+            error,
+            OperationType.UPDATE,
+            `${parentCol}/${chatId}/messages/${messageId}`,
+          ),
+        );
+      },
+
+      updateChatPref: (chatId, patch) => {
+        if (!signedInUid) return;
+        const nextPrefs = {
+          ...privateInfo.chatPrefs,
+          [chatId]: { ...(privateInfo.chatPrefs[chatId] || {}), ...patch },
+        };
+        const next: PrivateInfoState = { ...privateInfo, chatPrefs: nextPrefs };
+        setPrivateInfo(next);
+        void persistPrivateInfo(signedInUid, next);
+      },
+
+      acceptFriendRequest: (otherUid) => {
+        if (!signedInUid) return;
+        const fid = makeFriendshipId(signedInUid, otherUid);
+        void updateDoc(doc(db, 'friendships', fid), {
+          status: 'accepted',
+          updatedAt: serverTimestamp(),
+        })
+          .then(() => showToast('Friend request accepted'))
+          .catch((error) =>
+            handleFirestoreError(error, OperationType.UPDATE, `friendships/${fid}`),
+          );
+      },
+
+      declineFriendRequest: (otherUid) => {
+        if (!signedInUid) return;
+        const fid = makeFriendshipId(signedInUid, otherUid);
+        void deleteDoc(doc(db, 'friendships', fid))
+          .then(() => showToast('Friend request declined'))
+          .catch((error) =>
+            handleFirestoreError(error, OperationType.DELETE, `friendships/${fid}`),
+          );
+      },
+
+      addFriend: (targetUid) => {
+        if (!signedInUid || targetUid === signedInUid) return;
+        const target = users[targetUid];
+        const fid = makeFriendshipId(signedInUid, targetUid);
+
+        // If target already sent us an incoming request, accept it directly
+        if (incomingRequestIds.includes(targetUid)) {
+          void updateDoc(doc(db, 'friendships', fid), {
+            status: 'accepted',
+            updatedAt: serverTimestamp(),
+          })
+            .then(() =>
+              showToast(
+                target
+                  ? `You and ${target.displayName} are now friends!`
+                  : 'Friend request accepted',
+              ),
+            )
+            .catch((error) =>
+              handleFirestoreError(error, OperationType.UPDATE, `friendships/${fid}`),
+            );
           return;
         }
 
-        setState((s) => ({
-          ...s,
-          friendIds: Array.from(new Set([...s.friendIds, uid])),
-          incomingRequestIds: s.incomingRequestIds.filter((id) => id !== uid),
-          outgoingRequestIds: s.outgoingRequestIds.filter((id) => id !== uid),
-        }));
-        showToast(
-          target
-            ? `You and ${target.displayName} are now friends!`
-            : 'Added to your orbit',
-        );
+        const isTargetPrivate = target?.accountPrivacy === 'private';
+        const status: 'pending' | 'accepted' = isTargetPrivate ? 'pending' : 'accepted';
+
+        void setDoc(doc(db, 'friendships', fid), {
+          id: fid,
+          participants: [signedInUid, targetUid].sort(),
+          requesterUid: signedInUid,
+          recipientUid: targetUid,
+          status,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+          .then(() => {
+            if (isTargetPrivate) {
+              showToast(`Friend request sent to ${target?.displayName || 'user'}`);
+            } else {
+              showToast(
+                target ? `You and ${target.displayName} are now friends!` : 'Added to your orbit',
+              );
+            }
+          })
+          .catch((error) =>
+            handleFirestoreError(error, OperationType.CREATE, `friendships/${fid}`),
+          );
       },
-      cancelFriendRequest: (uid) => {
-        setState((s) => ({
-          ...s,
-          outgoingRequestIds: s.outgoingRequestIds.filter((id) => id !== uid),
-        }));
-        showToast('Friend request cancelled');
+
+      cancelFriendRequest: (otherUid) => {
+        if (!signedInUid) return;
+        const fid = makeFriendshipId(signedInUid, otherUid);
+        void deleteDoc(doc(db, 'friendships', fid))
+          .then(() => showToast('Friend request cancelled'))
+          .catch((error) =>
+            handleFirestoreError(error, OperationType.DELETE, `friendships/${fid}`),
+          );
       },
-      removeFriend: (uid) => {
-        setState((s) => ({
-          ...s,
-          friendIds: s.friendIds.filter((id) => id !== uid),
-          closeFriendIds: s.closeFriendIds.filter((id) => id !== uid),
-          outgoingRequestIds: s.outgoingRequestIds.filter((id) => id !== uid),
-        }));
-        showToast('Removed from friends');
+
+      removeFriend: (otherUid) => {
+        if (!signedInUid) return;
+        const fid = makeFriendshipId(signedInUid, otherUid);
+        void deleteDoc(doc(db, 'friendships', fid))
+          .then(() => {
+            if (privateInfo.closeFriendIds.includes(otherUid)) {
+              const next: PrivateInfoState = {
+                ...privateInfo,
+                closeFriendIds: privateInfo.closeFriendIds.filter((id) => id !== otherUid),
+              };
+              setPrivateInfo(next);
+              void persistPrivateInfo(signedInUid, next);
+            }
+            showToast('Removed from friends');
+          })
+          .catch((error) =>
+            handleFirestoreError(error, OperationType.DELETE, `friendships/${fid}`),
+          );
       },
-      toggleCloseFriend: (uid) => {
-        setState((s) => {
-          const exists = s.closeFriendIds.includes(uid);
-          return {
-            ...s,
-            closeFriendIds: exists
-              ? s.closeFriendIds.filter((id) => id !== uid)
-              : [...s.closeFriendIds, uid],
-          };
-        });
-      },
-      createWatchRoom: ({ title, sourceType, mediaUrl, mediaTitle, controllerMode, invitedUids }) => {
-        const id = `room-${Date.now()}`;
-        const room: WatchRoom = {
-          id,
-          title,
-          hostUid: state.currentUser.uid,
-          sourceType,
-          mediaUrl,
-          mediaTitle,
-          controllerMode,
-          isPlaying: true,
-          currentTime: 0,
-          participantUids: [state.currentUser.uid, ...invitedUids],
-          invitedUids,
-          createdAt: Date.now(),
-          messages: [
-            {
-              id: `wm-${Date.now()}`,
-              senderUid: state.currentUser.uid,
-              senderName: state.currentUser.displayName,
-              type: 'system',
-              text: `Started "${title}"`,
-              createdAt: Date.now(),
-            },
-          ],
-        };
-        setState((s) => ({ ...s, watchRooms: [room, ...s.watchRooms] }));
-        return id;
-      },
-      sendWatchRoomMessage: (roomId, text) => {
-        const clean = text.trim();
-        if (!clean) return;
-        setState((s) => ({
-          ...s,
-          watchRooms: s.watchRooms.map((r) =>
-            r.id === roomId
-              ? {
-                  ...r,
-                  messages: [
-                    ...r.messages,
-                    {
-                      id: `wm-${Date.now()}`,
-                      senderUid: s.currentUser.uid,
-                      senderName: s.currentUser.displayName,
-                      type: 'text',
-                      text: clean,
-                      createdAt: Date.now(),
-                    },
-                  ],
-                }
-              : r,
-          ),
-        }));
-      },
-      sendWatchRoomReaction: (roomId, reaction) => {
-        setState((s) => ({
-          ...s,
-          watchRooms: s.watchRooms.map((r) =>
-            r.id === roomId
-              ? {
-                  ...r,
-                  messages: [
-                    ...r.messages,
-                    {
-                      id: `wr-${Date.now()}`,
-                      senderUid: s.currentUser.uid,
-                      senderName: s.currentUser.displayName,
-                      type: 'reaction',
-                      reaction,
-                      createdAt: Date.now(),
-                    },
-                  ],
-                }
-              : r,
-          ),
-        }));
-      },
-      toggleWatchRoomPlay: (roomId) => {
-        setState((s) => ({
-          ...s,
-          watchRooms: s.watchRooms.map((r) =>
-            r.id === roomId ? { ...r, isPlaying: !r.isPlaying } : r,
-          ),
-        }));
-      },
-      leaveWatchRoom: (roomId) => {
-        setState((s) => ({
-          ...s,
-          watchRooms: s.watchRooms.filter((r) => r.id !== roomId || r.hostUid !== s.currentUser.uid),
-        }));
-      },
-      resetDemoData: () => {
-        localStorage.removeItem(STORAGE_KEY);
-        setState(createInitialState());
-        showToast('Orbit demo data reset');
+
+      toggleCloseFriend: (otherUid) => {
+        if (!signedInUid) return;
+        const exists = privateInfo.closeFriendIds.includes(otherUid);
+        const nextClose = exists
+          ? privateInfo.closeFriendIds.filter((id) => id !== otherUid)
+          : [...privateInfo.closeFriendIds, otherUid].slice(0, 200);
+        const next: PrivateInfoState = { ...privateInfo, closeFriendIds: nextClose };
+        setPrivateInfo(next);
+        void persistPrivateInfo(signedInUid, next);
       },
     }),
-    [state, toastMessage],
+    [
+      authReady,
+      signedInUid,
+      needsProfileSetup,
+      pendingAuthUser,
+      privateInfo,
+      currentUser,
+      users,
+      friendIds,
+      incomingRequestIds,
+      outgoingRequestIds,
+      posts,
+      stories,
+      conversations,
+      groups,
+      toastMessage,
+      firebaseUser,
+      likedPostIds,
+      rawConversations,
+      messagesByChat,
+    ],
   );
 
   return <RocketContext.Provider value={value}>{children}</RocketContext.Provider>;

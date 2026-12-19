@@ -72,7 +72,8 @@ interface WatchRoomServerState {
   invitedUids: string[];
   messages: RoomMessage[];
   createdAt: number;
-  isPersistentDemo?: boolean;
+  lastActivityAt: number;
+  emptySince: number | null;
 }
 
 interface ConnectedClient {
@@ -82,6 +83,18 @@ interface ConnectedClient {
   displayName: string;
   username: string;
   roomId: string | null;
+  authenticated: boolean;
+  isAlive: boolean;
+}
+
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string | null;
+  name: string | null;
+}
+
+interface AuthenticatedRequest extends express.Request {
+  authUser?: VerifiedFirebaseUser;
 }
 
 const PORT = 3000;
@@ -90,6 +103,288 @@ const MEDIA_DIR = path.resolve(os.tmpdir(), 'rocket-together-media');
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
 const CHAT_FILES_DIR = path.resolve(os.tmpdir(), 'rocket-chat-files');
 fs.mkdirSync(CHAT_FILES_DIR, { recursive: true });
+const CHAT_REGISTRY_PATH = path.join(CHAT_FILES_DIR, 'registry.json');
+const ROOMS_STATE_PATH = path.join(MEDIA_DIR, 'rooms.json');
+
+const EMPTY_ROOM_TTL_MS = 10 * 60_000;
+const INACTIVE_ROOM_TTL_MS = 6 * 60 * 60_000;
+const ROOM_SWEEP_INTERVAL_MS = 60_000;
+const WS_HEARTBEAT_INTERVAL_MS = 25_000;
+
+function loadFirebaseConfig(): { projectId: string; apiKey: string } {
+  let projectId = '';
+  let apiKey = '';
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        projectId?: unknown;
+        apiKey?: unknown;
+      };
+      if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
+        projectId = parsed.projectId.trim();
+      }
+      if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim()) {
+        apiKey = parsed.apiKey.trim();
+      }
+    }
+  } catch {
+    // ignore invalid config file
+  }
+  if (!projectId) {
+    projectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+  }
+  if (!apiKey) {
+    apiKey = (process.env.FIREBASE_API_KEY || '').trim();
+  }
+  return { projectId, apiKey };
+}
+
+const FIREBASE_CFG = loadFirebaseConfig();
+const FIREBASE_PROJECT_ID = FIREBASE_CFG.projectId;
+const FIREBASE_API_KEY = FIREBASE_CFG.apiKey;
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
+let cachedGoogleCerts: Record<string, string> = {};
+let cachedCertsExpiresAt = 0;
+let cachedCertsFetchedAt = 0;
+let certsFetchInFlight: Promise<Record<string, string>> | null = null;
+
+async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && Object.keys(cachedGoogleCerts).length > 0 && now < cachedCertsExpiresAt) {
+    return cachedGoogleCerts;
+  }
+  if (forceRefresh && now - cachedCertsFetchedAt < 60_000 && Object.keys(cachedGoogleCerts).length > 0) {
+    return cachedGoogleCerts;
+  }
+  if (certsFetchInFlight) return certsFetchInFlight;
+
+  certsFetchInFlight = (async () => {
+    const response = await fetch(GOOGLE_CERTS_URL);
+    if (!response.ok) {
+      throw new Error(`Failed to fetch Firebase public certificates (${response.status})`);
+    }
+    const json = (await response.json()) as Record<string, unknown>;
+    const nextCerts: Record<string, string> = {};
+    for (const [k, v] of Object.entries(json)) {
+      if (typeof v === 'string' && v.includes('BEGIN CERTIFICATE')) {
+        nextCerts[k] = v;
+      }
+    }
+    const cacheControl = response.headers.get('cache-control') || '';
+    const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
+    const maxAgeSec = maxAgeMatch ? Math.min(86_400, Math.max(60, parseInt(maxAgeMatch[1], 10))) : 3600;
+    cachedGoogleCerts = nextCerts;
+    cachedCertsFetchedAt = Date.now();
+    cachedCertsExpiresAt = cachedCertsFetchedAt + maxAgeSec * 1000;
+    return nextCerts;
+  })();
+
+  try {
+    return await certsFetchInFlight;
+  } finally {
+    certsFetchInFlight = null;
+  }
+}
+
+function decodeBase64UrlToBuffer(input: string): Buffer {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  return Buffer.from(padded, 'base64');
+}
+
+interface VerifyResult {
+  user: VerifiedFirebaseUser | null;
+  reason: string;
+}
+
+async function verifyViaIdentityToolkit(token: string): Promise<VerifyResult> {
+  if (!FIREBASE_API_KEY) return { user: null, reason: 'missing_api_key' };
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+      },
+    );
+    const data = (await resp.json().catch(() => ({}))) as {
+      error?: { message?: unknown };
+      users?: Array<{ localId?: unknown; email?: unknown; displayName?: unknown }>;
+    };
+    if (!resp.ok) {
+      const apiErr = typeof data.error?.message === 'string' ? data.error.message : `http_${resp.status}`;
+      return { user: null, reason: `toolkit_${apiErr}` };
+    }
+    const u = data.users?.[0];
+    if (!u || typeof u.localId !== 'string' || !/^[a-zA-Z0-9:_-]{1,128}$/.test(u.localId)) {
+      return { user: null, reason: 'toolkit_no_user' };
+    }
+    return {
+      user: {
+        uid: u.localId,
+        email: typeof u.email === 'string' ? u.email : null,
+        name: typeof u.displayName === 'string' ? u.displayName : null,
+      },
+      reason: 'ok',
+    };
+  } catch (err) {
+    return {
+      user: null,
+      reason: `toolkit_network_${err instanceof Error ? err.name : 'error'}`,
+    };
+  }
+}
+
+async function verifyFirebaseIdToken(token: string): Promise<VerifyResult> {
+  if (!FIREBASE_PROJECT_ID) {
+    console.warn('[Rocket Auth] Missing FIREBASE_PROJECT_ID');
+    return { user: null, reason: 'missing_project_id' };
+  }
+  const trimmed = token.trim();
+  if (!trimmed || trimmed.length > 8192) {
+    console.warn('[Rocket Auth] Token missing or exceeds max length');
+    return { user: null, reason: 'bad_token_length' };
+  }
+  const parts = trimmed.split('.');
+  if (parts.length !== 3) {
+    console.warn('[Rocket Auth] Invalid JWT segment count');
+    return { user: null, reason: 'bad_jwt_format' };
+  }
+  const [encodedHeader, encodedPayload, encodedSignature] = parts;
+
+  let header: { alg?: unknown; kid?: unknown };
+  let payload: {
+    aud?: unknown;
+    iss?: unknown;
+    sub?: unknown;
+    exp?: unknown;
+    iat?: unknown;
+    auth_time?: unknown;
+    email?: unknown;
+    name?: unknown;
+  };
+  try {
+    header = JSON.parse(decodeBase64UrlToBuffer(encodedHeader).toString('utf8')) as {
+      alg?: unknown;
+      kid?: unknown;
+    };
+    payload = JSON.parse(decodeBase64UrlToBuffer(encodedPayload).toString('utf8')) as typeof payload;
+  } catch {
+    console.warn('[Rocket Auth] Failed to decode JWT JSON');
+    return { user: null, reason: 'jwt_decode_failed' };
+  }
+
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    console.warn('[Rocket Auth] Unsupported alg or missing kid');
+    return { user: null, reason: 'bad_alg_or_kid' };
+  }
+
+  const expectedIss = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+  if (payload.aud !== FIREBASE_PROJECT_ID) {
+    console.warn(`[Rocket Auth] aud mismatch (expected ${FIREBASE_PROJECT_ID})`);
+    return { user: null, reason: 'project_mismatch' };
+  }
+  if (payload.iss !== expectedIss) {
+    console.warn('[Rocket Auth] iss mismatch');
+    return { user: null, reason: 'iss_mismatch' };
+  }
+  if (typeof payload.sub !== 'string' || !/^[a-zA-Z0-9:_-]{1,128}$/.test(payload.sub)) {
+    console.warn('[Rocket Auth] Invalid sub claim');
+    return { user: null, reason: 'bad_sub' };
+  }
+
+  // Try fast local X.509 RS256 verification first
+  let localReason = 'cert_unverified';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const CLOCK_SKEW_SEC = 300;
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec - CLOCK_SKEW_SEC) {
+    localReason = 'expired_local';
+  } else if (typeof payload.iat !== 'number' || payload.iat > nowSec + CLOCK_SKEW_SEC) {
+    localReason = 'iat_future_local';
+  } else if (typeof payload.auth_time === 'number' && payload.auth_time > nowSec + CLOCK_SKEW_SEC) {
+    localReason = 'auth_time_future_local';
+  } else {
+    try {
+      let certs = await getGooglePublicCerts(false);
+      if (!certs[header.kid]) {
+        certs = await getGooglePublicCerts(true);
+      }
+      const certPem = certs[header.kid];
+      if (!certPem) {
+        localReason = 'unknown_kid';
+      } else {
+        const verifier = crypto.createVerify('RSA-SHA256');
+        verifier.update(`${encodedHeader}.${encodedPayload}`);
+        verifier.end();
+        const sigBuf = decodeBase64UrlToBuffer(encodedSignature);
+        if (verifier.verify(certPem, sigBuf)) {
+          return {
+            user: {
+              uid: payload.sub,
+              email: typeof payload.email === 'string' ? payload.email : null,
+              name: typeof payload.name === 'string' ? payload.name : null,
+            },
+            reason: 'ok',
+          };
+        }
+        localReason = 'sig_mismatch';
+      }
+    } catch (err) {
+      localReason = `cert_fetch_${err instanceof Error ? err.name : 'error'}`;
+    }
+  }
+
+  // Fall back to Google Identity Toolkit verification (handles clock skew & cert rotation)
+  const toolkitResult = await verifyViaIdentityToolkit(trimmed);
+  if (toolkitResult.user) return toolkitResult;
+
+  const combinedReason = `${localReason}|${toolkitResult.reason}`;
+  console.warn('[Rocket Auth] Verification failed:', combinedReason);
+  return { user: null, reason: combinedReason };
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== 'string') return null;
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  return match ? match[1].trim() : null;
+}
+
+async function requireAuth(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction,
+): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.', reason: 'missing_token' });
+    return;
+  }
+  const result = await verifyFirebaseIdToken(token);
+  if (!result.user) {
+    res.status(401).json({
+      error: 'Invalid or expired session. Please sign in again.',
+      reason: result.reason,
+    });
+    return;
+  }
+  req.authUser = result.user;
+  next();
+}
+
+function writeJsonAtomic(filePath: string, data: unknown) {
+  try {
+    const tmpPath = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    console.error('[Rocket] Failed to persist state file:', filePath, err instanceof Error ? err.message : err);
+  }
+}
 
 interface StoredChatFileMeta {
   id: string;
@@ -97,9 +392,42 @@ interface StoredChatFileMeta {
   mimeType: string;
   size: number;
   kind: 'image' | 'video' | 'audio' | 'file';
+  uploaderUid?: string;
 }
 
 const chatFileRegistry = new Map<string, StoredChatFileMeta>();
+
+function loadChatFileRegistry() {
+  try {
+    if (!fs.existsSync(CHAT_REGISTRY_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(CHAT_REGISTRY_PATH, 'utf8')) as unknown;
+    if (!Array.isArray(raw)) return;
+    for (const entry of raw) {
+      if (!entry || typeof entry !== 'object') continue;
+      const meta = entry as StoredChatFileMeta;
+      if (typeof meta.id !== 'string' || !/^[a-f0-9-]{36}$/.test(meta.id)) continue;
+      const binPath = path.resolve(CHAT_FILES_DIR, `${meta.id}.bin`);
+      if (!binPath.startsWith(CHAT_FILES_DIR + path.sep) || !fs.existsSync(binPath)) continue;
+      chatFileRegistry.set(meta.id, {
+        id: meta.id,
+        originalName: typeof meta.originalName === 'string' ? meta.originalName : 'attachment',
+        mimeType: typeof meta.mimeType === 'string' ? meta.mimeType : 'application/octet-stream',
+        size: typeof meta.size === 'number' ? meta.size : 0,
+        kind:
+          meta.kind === 'image' || meta.kind === 'video' || meta.kind === 'audio' ? meta.kind : 'file',
+        uploaderUid: typeof meta.uploaderUid === 'string' ? meta.uploaderUid : undefined,
+      });
+    }
+  } catch {
+    // ignore corrupt registry file
+  }
+}
+
+function persistChatFileRegistry() {
+  writeJsonAtomic(CHAT_REGISTRY_PATH, Array.from(chatFileRegistry.values()));
+}
+
+loadChatFileRegistry();
 
 // Safe inline preview allowlists (SVG/HTML/XML intentionally excluded from inline preview to prevent script execution)
 const SAFE_INLINE_IMAGE_MIMES = new Set([
@@ -164,6 +492,8 @@ const VALID_SOURCES = new Set<WatchSourceType>([
   'screen_share',
 ]);
 
+const VALID_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'request_stream']);
+
 function isSafeMediaUrl(url: string, sourceType: WatchSourceType): boolean {
   if (sourceType === 'screen_share') return true;
   const trimmed = url.trim();
@@ -180,15 +510,6 @@ function isSafeMediaUrl(url: string, sourceType: WatchSourceType): boolean {
   }
 }
 
-function generateRoomCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let out = '';
-  for (let i = 0; i < 6; i += 1) {
-    out += chars[crypto.randomInt(0, chars.length)];
-  }
-  return out;
-}
-
 function computeAuthoritativeTime(playback: PlaybackState, nowMs = Date.now()): number {
   if (!playback.isPlaying) return Math.max(0, playback.currentTime);
   const elapsedSec = Math.max(0, (nowMs - playback.updatedAt) / 1000);
@@ -198,115 +519,117 @@ function computeAuthoritativeTime(playback: PlaybackState, nowMs = Date.now()): 
 const rooms = new Map<string, WatchRoomServerState>();
 const clients = new Map<string, ConnectedClient>();
 
-function seedDefaultRooms() {
-  const now = Date.now();
-  const lofiRoom: WatchRoomServerState = {
-    id: 'room-orbit-lofi',
-    code: 'ORBIT1',
-    title: 'Late Night Orbit Beats',
-    hostUid: 'user-ananya',
-    hostName: 'Ananya Sharma',
-    sourceType: 'youtube',
-    mediaUrl: 'https://www.youtube.com/watch?v=jfKfPfyJRdk',
-    mediaTitle: 'Lofi Hip Hop Radio',
-    controllerMode: 'everyone',
-    playback: {
-      isPlaying: true,
-      currentTime: 0,
-      playbackRate: 1,
-      updatedAt: now,
-      updatedBy: 'user-ananya',
-    },
-    queue: [
-      {
-        id: 'q-space',
-        title: 'Earth From Space 4K',
-        sourceType: 'youtube',
-        mediaUrl: 'https://www.youtube.com/watch?v=86YLFOog4GM',
-        addedByUid: 'user-dev',
-        addedByName: 'Dev Patel',
-      },
-    ],
-    participants: [],
-    invitedUids: ['user-me', 'user-dev', 'user-maya'],
-    messages: [
-      {
-        id: 'wm-seed-1',
-        senderUid: 'user-ananya',
-        senderName: 'Ananya Sharma',
-        type: 'system',
-        text: 'started the YouTube watch party',
-        createdAt: now - 12 * 60_000,
-      },
-      {
-        id: 'wm-seed-2',
-        senderUid: 'user-dev',
-        senderName: 'Dev Patel',
-        type: 'text',
-        text: 'Anyone can queue tracks or control playback in this room!',
-        createdAt: now - 5 * 60_000,
-      },
-    ],
-    createdAt: now - 15 * 60_000,
-    isPersistentDemo: true,
-  };
-
-  const cinemaRoom: WatchRoomServerState = {
-    id: 'room-orbit-cinema',
-    code: 'MOVIE2',
-    title: 'Orbit Open Cinema — Big Buck Bunny',
-    hostUid: 'user-dev',
-    hostName: 'Dev Patel',
-    sourceType: 'video_url',
-    mediaUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-    mediaTitle: 'Big Buck Bunny (HD)',
-    controllerMode: 'everyone',
-    playback: {
-      isPlaying: false,
-      currentTime: 0,
-      playbackRate: 1,
-      updatedAt: now,
-      updatedBy: 'user-dev',
-    },
-    queue: [
-      {
-        id: 'q-sintel',
-        title: 'Sintel Open Movie',
-        sourceType: 'video_url',
-        mediaUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4',
-        addedByUid: 'user-ananya',
-        addedByName: 'Ananya Sharma',
-      },
-      {
-        id: 'q-tears',
-        title: 'Tears of Steel',
-        sourceType: 'video_url',
-        mediaUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
-        addedByUid: 'user-maya',
-        addedByName: 'Maya Lin',
-      },
-    ],
-    participants: [],
-    invitedUids: ['user-me', 'user-ananya'],
-    messages: [
-      {
-        id: 'wm-seed-3',
-        senderUid: 'user-dev',
-        senderName: 'Dev Patel',
-        type: 'system',
-        text: 'opened Orbit Open Cinema — press Play to sync with everyone',
-        createdAt: now - 8 * 60_000,
-      },
-    ],
-    createdAt: now - 10 * 60_000,
-    isPersistentDemo: true,
-  };
-
-  rooms.set(lofiRoom.id, lofiRoom);
-  rooms.set(cinemaRoom.id, cinemaRoom);
+function generateRoomCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const existingCodes = new Set(Array.from(rooms.values()).map((r) => r.code.toUpperCase()));
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    let out = '';
+    for (let i = 0; i < 6; i += 1) {
+      out += chars[crypto.randomInt(0, chars.length)];
+    }
+    if (!existingCodes.has(out)) return out;
+  }
+  return crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 8);
 }
 
-seedDefaultRooms();
+function cleanupOrphanedRoomMedia(mediaUrl: string) {
+  if (!mediaUrl.startsWith('/api/together/media/')) return;
+  const filename = mediaUrl.slice('/api/together/media/'.length);
+  if (!/^[a-f0-9-]+\.(mp4|webm|ogg|mov)$/.test(filename)) return;
+  const stillUsed = Array.from(rooms.values()).some(
+    (r) => r.mediaUrl === mediaUrl || r.queue.some((q) => q.mediaUrl === mediaUrl),
+  );
+  if (stillUsed) return;
+  const targetPath = path.resolve(MEDIA_DIR, filename);
+  if (targetPath.startsWith(MEDIA_DIR + path.sep)) {
+    fs.unlink(targetPath, () => undefined);
+  }
+}
+
+let saveRoomsTimer: NodeJS.Timeout | null = null;
+function schedulePersistRooms() {
+  if (saveRoomsTimer) return;
+  saveRoomsTimer = setTimeout(() => {
+    saveRoomsTimer = null;
+    const serializable = Array.from(rooms.values()).map((r) => ({
+      ...r,
+      participants: [],
+      emptySince: r.participants.length === 0 ? r.emptySince ?? Date.now() : Date.now(),
+    }));
+    writeJsonAtomic(ROOMS_STATE_PATH, serializable);
+  }, 500);
+}
+
+function loadPersistedRooms() {
+  try {
+    if (!fs.existsSync(ROOMS_STATE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(ROOMS_STATE_PATH, 'utf8')) as unknown;
+    if (!Array.isArray(raw)) return;
+    const now = Date.now();
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const room = item as Partial<WatchRoomServerState>;
+      if (
+        typeof room.id !== 'string' ||
+        typeof room.code !== 'string' ||
+        typeof room.hostUid !== 'string' ||
+        typeof room.sourceType !== 'string' ||
+        !VALID_SOURCES.has(room.sourceType as WatchSourceType)
+      ) {
+        continue;
+      }
+      const lastActivityAt = typeof room.lastActivityAt === 'number' ? room.lastActivityAt : now;
+      if (now - lastActivityAt > INACTIVE_ROOM_TTL_MS) continue;
+      if (typeof room.mediaUrl === 'string' && room.mediaUrl.startsWith('/api/together/media/')) {
+        const filename = room.mediaUrl.slice('/api/together/media/'.length);
+        const targetPath = path.resolve(MEDIA_DIR, filename);
+        if (!targetPath.startsWith(MEDIA_DIR + path.sep) || !fs.existsSync(targetPath)) {
+          continue;
+        }
+      }
+      rooms.set(room.id, {
+        id: room.id,
+        code: room.code.toUpperCase(),
+        title: typeof room.title === 'string' ? room.title : 'Rocket Watch Party',
+        hostUid: room.hostUid,
+        hostName: typeof room.hostName === 'string' ? room.hostName : 'Host',
+        sourceType: room.sourceType as WatchSourceType,
+        mediaUrl: typeof room.mediaUrl === 'string' ? room.mediaUrl : '',
+        mediaTitle: typeof room.mediaTitle === 'string' ? room.mediaTitle : 'Shared Video',
+        controllerMode: room.controllerMode === 'everyone' ? 'everyone' : 'host_only',
+        playback:
+          room.playback && typeof room.playback === 'object'
+            ? {
+                isPlaying: Boolean(room.playback.isPlaying),
+                currentTime:
+                  typeof room.playback.currentTime === 'number' && Number.isFinite(room.playback.currentTime)
+                    ? Math.max(0, room.playback.currentTime)
+                    : 0,
+                playbackRate:
+                  typeof room.playback.playbackRate === 'number' &&
+                  room.playback.playbackRate >= 0.5 &&
+                  room.playback.playbackRate <= 2
+                    ? room.playback.playbackRate
+                    : 1,
+                updatedAt: typeof room.playback.updatedAt === 'number' ? room.playback.updatedAt : now,
+                updatedBy: typeof room.playback.updatedBy === 'string' ? room.playback.updatedBy : room.hostUid,
+              }
+            : { isPlaying: false, currentTime: 0, playbackRate: 1, updatedAt: now, updatedBy: room.hostUid },
+        queue: Array.isArray(room.queue) ? room.queue.slice(0, 25) : [],
+        participants: [],
+        invitedUids: Array.isArray(room.invitedUids) ? room.invitedUids.slice(0, 50) : [],
+        messages: Array.isArray(room.messages) ? room.messages.slice(-150) : [],
+        createdAt: typeof room.createdAt === 'number' ? room.createdAt : now,
+        lastActivityAt,
+        emptySince: now,
+      });
+    }
+  } catch {
+    // ignore corrupt rooms file
+  }
+}
+
+loadPersistedRooms();
 
 function serializeRoomSummary(room: WatchRoomServerState) {
   return {
@@ -331,12 +654,25 @@ function serializeRoomSummary(room: WatchRoomServerState) {
 function serializeRoomFull(room: WatchRoomServerState) {
   const now = Date.now();
   return {
-    ...room,
+    id: room.id,
+    code: room.code,
+    title: room.title,
+    hostUid: room.hostUid,
+    hostName: room.hostName,
+    sourceType: room.sourceType,
+    mediaUrl: room.mediaUrl,
+    mediaTitle: room.mediaTitle,
+    controllerMode: room.controllerMode,
     playback: {
       ...room.playback,
       currentTime: computeAuthoritativeTime(room.playback, now),
       updatedAt: now,
     },
+    queue: room.queue,
+    participants: room.participants,
+    invitedUids: room.invitedUids,
+    messages: room.messages,
+    createdAt: room.createdAt,
   };
 }
 
@@ -346,13 +682,18 @@ function sendJson(ws: WebSocket, data: unknown) {
   }
 }
 
-function broadcastRoomsList() {
-  const list = Array.from(rooms.values())
+function getSortedRoomSummaries() {
+  return Array.from(rooms.values())
     .sort((a, b) => b.createdAt - a.createdAt)
     .map(serializeRoomSummary);
-  const payload = { type: 'rooms:list', rooms: list, serverTime: Date.now() };
+}
+
+function broadcastRoomsList() {
+  const payload = { type: 'rooms:list', rooms: getSortedRoomSummaries(), serverTime: Date.now() };
   for (const client of clients.values()) {
-    sendJson(client.ws, payload);
+    if (client.authenticated) {
+      sendJson(client.ws, payload);
+    }
   }
 }
 
@@ -362,7 +703,7 @@ function broadcastToRoom(roomId: string, data: unknown, excludeSocketId?: string
   for (const p of room.participants) {
     if (excludeSocketId && p.socketId === excludeSocketId) continue;
     const client = clients.get(p.socketId);
-    if (client) sendJson(client.ws, data);
+    if (client && client.authenticated) sendJson(client.ws, data);
   }
 }
 
@@ -388,7 +729,19 @@ function canControlRoom(room: WatchRoomServerState, client: ConnectedClient): bo
   const inRoom = room.participants.some((p) => p.socketId === client.socketId);
   if (!inRoom) return false;
   if (room.controllerMode === 'everyone') return true;
-  return room.hostUid === client.uid || room.participants.some((p) => p.socketId === client.socketId && p.isHost);
+  return (
+    room.hostUid === client.uid ||
+    room.participants.some((p) => p.socketId === client.socketId && p.isHost)
+  );
+}
+
+function destroyRoomAndMedia(room: WatchRoomServerState) {
+  const mediaUrls = new Set<string>([room.mediaUrl, ...room.queue.map((q) => q.mediaUrl)]);
+  rooms.delete(room.id);
+  for (const url of mediaUrls) {
+    cleanupOrphanedRoomMedia(url);
+  }
+  schedulePersistRooms();
 }
 
 function removeClientFromCurrentRoom(client: ConnectedClient) {
@@ -402,23 +755,62 @@ function removeClientFromCurrentRoom(client: ConnectedClient) {
   room.participants = room.participants.filter((p) => p.socketId !== client.socketId);
   if (room.participants.length === prevLen) return;
 
+  const now = Date.now();
+  room.lastActivityAt = now;
   appendRoomMessage(room, {
-    id: `sys-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    id: `sys-${now}-${crypto.randomBytes(3).toString('hex')}`,
     senderUid: client.uid,
     senderName: client.displayName,
     type: 'system',
     text: 'left the watch party',
-    createdAt: Date.now(),
+    createdAt: now,
   });
 
-  if (room.participants.length > 0 && !room.participants.some((p) => p.isHost)) {
+  if (room.participants.length === 0) {
+    room.emptySince = now;
+    room.playback = {
+      ...room.playback,
+      currentTime: computeAuthoritativeTime(room.playback, now),
+      isPlaying: false,
+      updatedAt: now,
+    };
+  } else if (!room.participants.some((p) => p.isHost)) {
     room.participants[0].isHost = true;
     room.hostUid = room.participants[0].uid;
     room.hostName = room.participants[0].displayName;
   }
 
+  schedulePersistRooms();
   broadcastRoomState(oldRoomId);
   broadcastRoomsList();
+}
+
+function sweepExpiredRooms() {
+  const now = Date.now();
+  let removedAny = false;
+  for (const room of Array.from(rooms.values())) {
+    const expiredEmpty =
+      room.participants.length === 0 && room.emptySince !== null && now - room.emptySince > EMPTY_ROOM_TTL_MS;
+    const expiredInactive = now - room.lastActivityAt > INACTIVE_ROOM_TTL_MS;
+    if (expiredEmpty || expiredInactive) {
+      if (room.participants.length > 0) {
+        broadcastToRoom(room.id, {
+          type: 'room:ended',
+          roomId: room.id,
+          reason: 'Watch party expired due to inactivity.',
+        });
+        for (const p of room.participants) {
+          const c = clients.get(p.socketId);
+          if (c && c.roomId === room.id) c.roomId = null;
+        }
+      }
+      destroyRoomAndMedia(room);
+      removedAny = true;
+    }
+  }
+  if (removedAny) {
+    broadcastRoomsList();
+  }
 }
 
 async function startServer() {
@@ -428,11 +820,12 @@ async function startServer() {
   // Upload local video for synchronized streaming to all friends in a watch room
   app.post(
     '/api/together/upload',
+    requireAuth,
     express.raw({
       type: ['video/mp4', 'video/webm', 'video/ogg', 'video/quicktime'],
       limit: '80mb',
     }),
-    (req, res) => {
+    (req: AuthenticatedRequest, res) => {
       const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
       const rawExt = ALLOWED_VIDEO_MIMES[contentType] || null;
       if (!rawExt) {
@@ -532,18 +925,165 @@ async function startServer() {
     fs.createReadStream(filePath).pipe(res);
   });
 
-  app.get('/api/together/rooms', (_req, res) => {
-    const list = Array.from(rooms.values())
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .map(serializeRoomSummary);
-    res.json({ rooms: list, serverTime: Date.now() });
+  app.get('/api/together/health', (_req, res) => {
+    res.json({
+      ok: true,
+      activeRooms: rooms.size,
+      projectIdConfigured: Boolean(FIREBASE_PROJECT_ID),
+      serverTime: Date.now(),
+    });
   });
 
-  // Upload any chat attachment (PDF, DOCX, ZIP, audio, video, image, code, etc.) up to 50MB
+  app.get('/api/together/auth-check', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({
+      ok: true,
+      uid: req.authUser?.uid || null,
+      serverTime: Date.now(),
+    });
+  });
+
+  app.get('/api/together/rooms', requireAuth, (_req, res) => {
+    res.json({ rooms: getSortedRoomSummaries(), serverTime: Date.now() });
+  });
+
+  app.post('/api/together/rooms', requireAuth, (req: AuthenticatedRequest, res) => {
+    if (rooms.size >= 100) {
+      res.status(429).json({ error: 'Too many active watch parties right now. Please try again shortly.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const sourceType = body.sourceType as WatchSourceType;
+    if (!VALID_SOURCES.has(sourceType)) {
+      res.status(400).json({ error: 'Invalid watch source.' });
+      return;
+    }
+    const mediaUrl = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim() : '';
+    if (!isSafeMediaUrl(mediaUrl, sourceType)) {
+      res.status(400).json({ error: 'Please provide a valid http(s) media link.' });
+      return;
+    }
+    const title =
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 80)
+        : 'Rocket Watch Party';
+    const mediaTitle =
+      typeof body.mediaTitle === 'string' && body.mediaTitle.trim()
+        ? body.mediaTitle.trim().slice(0, 80)
+        : title;
+    const controllerMode: ControllerMode =
+      body.controllerMode === 'everyone' ? 'everyone' : 'host_only';
+    const invitedUids = Array.isArray(body.invitedUids)
+      ? Array.from(
+          new Set(
+            body.invitedUids
+              .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+              .map((u) => u.trim().slice(0, 128)),
+          ),
+        ).slice(0, 30)
+      : [];
+    const hostUid = req.authUser?.uid || '';
+    const hostName =
+      typeof body.hostName === 'string' && body.hostName.trim()
+        ? body.hostName.trim().slice(0, 60)
+        : req.authUser?.name || 'Host';
+
+    const now = Date.now();
+    const roomId = `room-${crypto.randomUUID().slice(0, 8)}`;
+    const code = generateRoomCode();
+    const room: WatchRoomServerState = {
+      id: roomId,
+      code,
+      title,
+      hostUid,
+      hostName,
+      sourceType,
+      mediaUrl,
+      mediaTitle,
+      controllerMode,
+      playback: {
+        isPlaying: sourceType !== 'screen_share',
+        currentTime: 0,
+        playbackRate: 1,
+        updatedAt: now,
+        updatedBy: hostUid,
+      },
+      queue: [],
+      participants: [],
+      invitedUids,
+      messages: [
+        {
+          id: `sys-${now}`,
+          senderUid: hostUid,
+          senderName: hostName,
+          type: 'system',
+          text: `started "${title}" · Code ${code}`,
+          createdAt: now,
+        },
+      ],
+      createdAt: now,
+      lastActivityAt: now,
+      emptySince: now,
+    };
+
+    rooms.set(roomId, room);
+    schedulePersistRooms();
+    broadcastRoomsList();
+
+    if (invitedUids.length > 0) {
+      for (const target of clients.values()) {
+        if (target.authenticated && target.uid !== hostUid && invitedUids.includes(target.uid)) {
+          sendJson(target.ws, {
+            type: 'invite:received',
+            roomId: room.id,
+            code: room.code,
+            title: room.title,
+            hostName,
+            sourceType: room.sourceType,
+          });
+        }
+      }
+    }
+
+    res.status(201).json({ room: serializeRoomFull(room), serverTime: Date.now() });
+  });
+
+  app.post('/api/together/rooms/join', requireAuth, (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const roomIdParam = typeof body.roomId === 'string' ? body.roomId.trim() : '';
+    const codeParam = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+    let room = roomIdParam ? rooms.get(roomIdParam) : undefined;
+    if (!room && codeParam) {
+      room = Array.from(rooms.values()).find((r) => r.code.toUpperCase() === codeParam);
+    }
+    if (!room) {
+      res.status(404).json({ error: 'Watch party not found. Check the room code and try again.' });
+      return;
+    }
+    res.json({ room: serializeRoomFull(room), serverTime: Date.now() });
+  });
+
+  app.get('/api/together/rooms/:codeOrId', requireAuth, (req, res) => {
+    const key = String(req.params.codeOrId || '').trim();
+    if (!key) {
+      res.status(400).json({ error: 'Room code or ID is required.' });
+      return;
+    }
+    const upper = key.toUpperCase();
+    const room =
+      rooms.get(key) || Array.from(rooms.values()).find((r) => r.code.toUpperCase() === upper);
+    if (!room) {
+      res.status(404).json({ error: 'Watch party not found.' });
+      return;
+    }
+    res.json({ room: serializeRoomSummary(room), serverTime: Date.now() });
+  });
+
+  // Upload any chat attachment or post image up to 50MB
   app.post(
     '/api/chats/upload',
+    requireAuth,
     express.raw({ type: '*/*', limit: '50mb' }),
-    (req, res) => {
+    (req: AuthenticatedRequest, res) => {
       const body = req.body;
       if (!Buffer.isBuffer(body) || body.length === 0) {
         res.status(400).json({ error: 'Empty file upload.' });
@@ -577,8 +1117,10 @@ async function startServer() {
           mimeType,
           size: body.length,
           kind,
+          uploaderUid: req.authUser?.uid,
         };
         chatFileRegistry.set(id, meta);
+        persistChatFileRegistry();
         res.json({
           id,
           name: originalName,
@@ -661,9 +1203,94 @@ async function startServer() {
     fs.createReadStream(filePath).pipe(res);
   });
 
+  // Consistent JSON error responses for body-size/parse errors on API routes
+  app.use(
+    (
+      err: { type?: string; status?: number; statusCode?: number; message?: string },
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (!req.path.startsWith('/api/')) {
+        next(err);
+        return;
+      }
+      if (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413) {
+        res.status(413).json({ error: 'Uploaded file is too large.' });
+        return;
+      }
+      if (err instanceof SyntaxError || err.status === 400 || err.statusCode === 400) {
+        res.status(400).json({ error: 'Invalid request payload.' });
+        return;
+      }
+      res.status(500).json({ error: 'Server error while processing request.' });
+    },
+  );
+
+  // Return JSON 404 for unknown /api/* routes instead of serving SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Mount Vite middleware in dev or static dist in production
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    // HMR is disabled in this environment; serve a lightweight /@vite/client
+    // module with CSS style-injection helpers so Vite never opens a doomed HMR WebSocket.
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript; charset=utf-8');
+      res.send(`
+const sheetsMap = new Map();
+if (typeof document !== 'undefined') {
+  document.querySelectorAll('style[data-vite-dev-id]').forEach((el) => {
+    sheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+}
+export function updateStyle(id, content) {
+  if (typeof document === 'undefined') return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style && style.parentNode) {
+    style.parentNode.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export class ErrorOverlay {}
+`);
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
@@ -685,15 +1312,39 @@ async function startServer() {
     maxPayload: 256 * 1024,
   });
 
+  const heartbeatInterval = setInterval(() => {
+    for (const [socketId, client] of clients.entries()) {
+      if (!client.isAlive) {
+        removeClientFromCurrentRoom(client);
+        clients.delete(socketId);
+        client.ws.terminate();
+        continue;
+      }
+      client.isAlive = false;
+      if (client.ws.readyState === WebSocket.OPEN) {
+        client.ws.ping();
+      }
+    }
+  }, WS_HEARTBEAT_INTERVAL_MS);
+
+  const sweepInterval = setInterval(sweepExpiredRooms, ROOM_SWEEP_INTERVAL_MS);
+
+  wss.on('close', () => {
+    clearInterval(heartbeatInterval);
+    clearInterval(sweepInterval);
+  });
+
   wss.on('connection', (ws) => {
     const socketId = crypto.randomUUID();
     const client: ConnectedClient = {
       socketId,
       ws,
-      uid: `guest-${socketId.slice(0, 6)}`,
-      displayName: 'Orbit Guest',
-      username: `guest_${socketId.slice(0, 4)}`,
+      uid: '',
+      displayName: 'User',
+      username: 'user',
       roomId: null,
+      authenticated: false,
+      isAlive: true,
     };
     clients.set(socketId, client);
 
@@ -701,12 +1352,14 @@ async function startServer() {
       type: 'connected',
       socketId,
       serverTime: Date.now(),
-      rooms: Array.from(rooms.values())
-        .sort((a, b) => b.createdAt - a.createdAt)
-        .map(serializeRoomSummary),
     });
 
-    ws.on('message', (raw) => {
+    ws.on('pong', () => {
+      client.isAlive = true;
+    });
+
+    ws.on('message', async (raw) => {
+      try {
       let data: Record<string, unknown>;
       try {
         data = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -717,28 +1370,78 @@ async function startServer() {
       const type = typeof data.type === 'string' ? data.type : '';
 
       if (type === 'auth:hello') {
-        if (typeof data.uid === 'string' && data.uid.trim()) {
-          client.uid = data.uid.trim().slice(0, 64);
+        const token = typeof data.token === 'string' ? data.token : '';
+        if (!token) {
+          client.authenticated = false;
+          sendJson(ws, {
+            type: 'auth:error',
+            reason: 'missing_token',
+            message: 'Please refresh the page to connect to Rocket Together.',
+          });
+          return;
         }
+        const authResult = await verifyFirebaseIdToken(token);
+        if (!authResult.user) {
+          client.authenticated = false;
+          sendJson(ws, {
+            type: 'auth:error',
+            reason: authResult.reason,
+            message: 'Session could not be verified. Please sign out and sign in again.',
+          });
+          return;
+        }
+        const verified = authResult.user;
+
+        client.authenticated = true;
+        client.uid = verified.uid;
         if (typeof data.displayName === 'string' && data.displayName.trim()) {
           client.displayName = data.displayName.trim().slice(0, 60);
+        } else if (verified.name) {
+          client.displayName = verified.name.trim().slice(0, 60);
         }
         if (typeof data.username === 'string' && data.username.trim()) {
           client.username = data.username.trim().slice(0, 40);
         }
+
+        // Refresh participant profile display if already inside a room
+        if (client.roomId) {
+          const room = rooms.get(client.roomId);
+          const participant = room?.participants.find((p) => p.socketId === client.socketId);
+          if (room && participant) {
+            participant.uid = client.uid;
+            participant.displayName = client.displayName;
+            participant.username = client.username;
+            broadcastRoomState(room.id);
+          }
+        }
+
+        sendJson(ws, {
+          type: 'auth:ok',
+          uid: verified.uid,
+          serverTime: Date.now(),
+        });
         sendJson(ws, {
           type: 'rooms:list',
-          rooms: Array.from(rooms.values())
-            .sort((a, b) => b.createdAt - a.createdAt)
-            .map(serializeRoomSummary),
+          rooms: getSortedRoomSummaries(),
           serverTime: Date.now(),
+        });
+        return;
+      }
+
+      if (!client.authenticated) {
+        sendJson(ws, {
+          type: 'error',
+          message: 'Please sign in to use Rocket Together.',
         });
         return;
       }
 
       if (type === 'room:create') {
         if (rooms.size >= 100) {
-          sendJson(ws, { type: 'error', message: 'Too many active watch parties right now. Please try again shortly.' });
+          sendJson(ws, {
+            type: 'error',
+            message: 'Too many active watch parties right now. Please try again shortly.',
+          });
           return;
         }
         const sourceType = data.sourceType as WatchSourceType;
@@ -762,7 +1465,13 @@ async function startServer() {
         const controllerMode: ControllerMode =
           data.controllerMode === 'everyone' ? 'everyone' : 'host_only';
         const invitedUids = Array.isArray(data.invitedUids)
-          ? data.invitedUids.filter((u): u is string => typeof u === 'string').slice(0, 30)
+          ? Array.from(
+              new Set(
+                data.invitedUids
+                  .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+                  .map((u) => u.trim().slice(0, 128)),
+              ),
+            ).slice(0, 30)
           : [];
 
         removeClientFromCurrentRoom(client);
@@ -812,10 +1521,13 @@ async function startServer() {
             },
           ],
           createdAt: now,
+          lastActivityAt: now,
+          emptySince: null,
         };
 
         rooms.set(roomId, room);
         client.roomId = roomId;
+        schedulePersistRooms();
 
         sendJson(ws, {
           type: 'room:created',
@@ -827,7 +1539,11 @@ async function startServer() {
         // Notify connected invited friends in real time
         if (invitedUids.length > 0) {
           for (const target of clients.values()) {
-            if (target.socketId !== client.socketId && invitedUids.includes(target.uid)) {
+            if (
+              target.authenticated &&
+              target.socketId !== client.socketId &&
+              invitedUids.includes(target.uid)
+            ) {
               sendJson(target.ws, {
                 type: 'invite:received',
                 roomId: room.id,
@@ -850,7 +1566,10 @@ async function startServer() {
           room = Array.from(rooms.values()).find((r) => r.code.toUpperCase() === codeParam);
         }
         if (!room) {
-          sendJson(ws, { type: 'error', message: 'Watch party not found. Check the room code and try again.' });
+          sendJson(ws, {
+            type: 'error',
+            message: 'Watch party not found. Check the room code and try again.',
+          });
           return;
         }
 
@@ -858,11 +1577,14 @@ async function startServer() {
           removeClientFromCurrentRoom(client);
         }
 
+        const now = Date.now();
         client.roomId = room.id;
+        room.emptySince = null;
+        room.lastActivityAt = now;
         const alreadyIn = room.participants.find((p) => p.socketId === client.socketId);
         if (!alreadyIn) {
           const isHost = room.participants.length === 0 || room.hostUid === client.uid;
-          if (isHost && room.participants.length === 0 && !room.isPersistentDemo) {
+          if (isHost && room.participants.length === 0) {
             room.hostUid = client.uid;
             room.hostName = client.displayName;
           }
@@ -874,18 +1596,19 @@ async function startServer() {
             isHost,
             isSharingScreen: false,
             isMicOn: false,
-            joinedAt: Date.now(),
+            joinedAt: now,
           });
           appendRoomMessage(room, {
-            id: `sys-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+            id: `sys-${now}-${crypto.randomBytes(3).toString('hex')}`,
             senderUid: client.uid,
             senderName: client.displayName,
             type: 'system',
             text: 'joined the watch party',
-            createdAt: Date.now(),
+            createdAt: now,
           });
         }
 
+        schedulePersistRooms();
         broadcastRoomState(room.id);
         broadcastRoomsList();
         return;
@@ -901,28 +1624,23 @@ async function startServer() {
         if (!roomId) return;
         const room = rooms.get(roomId);
         if (!room) return;
-        const isHost = room.hostUid === client.uid || room.participants.some((p) => p.socketId === client.socketId && p.isHost);
-        if (!isHost || room.isPersistentDemo) {
+        const isHost =
+          room.hostUid === client.uid ||
+          room.participants.some((p) => p.socketId === client.socketId && p.isHost);
+        if (!isHost) {
           removeClientFromCurrentRoom(client);
           return;
         }
-        broadcastToRoom(roomId, { type: 'room:ended', roomId, reason: `${client.displayName} ended the watch party.` });
+        broadcastToRoom(roomId, {
+          type: 'room:ended',
+          roomId,
+          reason: `${client.displayName} ended the watch party.`,
+        });
         for (const p of room.participants) {
           const c = clients.get(p.socketId);
           if (c && c.roomId === roomId) c.roomId = null;
         }
-        rooms.delete(roomId);
-        // Clean up any local uploaded media owned only by the ended room
-        if (room.mediaUrl.startsWith('/api/together/media/')) {
-          const filename = room.mediaUrl.slice('/api/together/media/'.length);
-          const stillUsed = Array.from(rooms.values()).some((r) => r.mediaUrl === room.mediaUrl);
-          if (!stillUsed && /^[a-f0-9-]+\.(mp4|webm|ogg|mov)$/.test(filename)) {
-            const targetPath = path.resolve(MEDIA_DIR, filename);
-            if (targetPath.startsWith(MEDIA_DIR + path.sep)) {
-              fs.unlink(targetPath, () => undefined);
-            }
-          }
-        }
+        destroyRoomAndMedia(room);
         broadcastRoomsList();
         return;
       }
@@ -986,7 +1704,10 @@ async function startServer() {
           };
         } else if (action === 'rate') {
           const rate =
-            typeof data.playbackRate === 'number' && data.playbackRate >= 0.5 && data.playbackRate <= 2
+            typeof data.playbackRate === 'number' &&
+            Number.isFinite(data.playbackRate) &&
+            data.playbackRate >= 0.5 &&
+            data.playbackRate <= 2
               ? data.playbackRate
               : 1;
           room.playback = {
@@ -1000,6 +1721,8 @@ async function startServer() {
           return;
         }
 
+        room.lastActivityAt = now;
+        schedulePersistRooms();
         broadcastToRoom(roomId, {
           type: 'room:playback',
           roomId,
@@ -1017,15 +1740,19 @@ async function startServer() {
         if (!roomId) return;
         const room = rooms.get(roomId);
         if (!room) return;
-        const isHost = room.hostUid === client.uid || room.participants.some((p) => p.socketId === client.socketId && p.isHost);
+        const isHost =
+          room.hostUid === client.uid ||
+          room.participants.some((p) => p.socketId === client.socketId && p.isHost);
         if (!isHost) {
           sendJson(ws, { type: 'error', message: 'Only the host can change room controls.' });
           return;
         }
         if (data.controllerMode === 'host_only' || data.controllerMode === 'everyone') {
+          const now = Date.now();
           room.controllerMode = data.controllerMode;
+          room.lastActivityAt = now;
           appendRoomMessage(room, {
-            id: `sys-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+            id: `sys-${now}-${crypto.randomBytes(3).toString('hex')}`,
             senderUid: client.uid,
             senderName: client.displayName,
             type: 'system',
@@ -1033,8 +1760,9 @@ async function startServer() {
               room.controllerMode === 'everyone'
                 ? 'enabled playback controls for everyone'
                 : 'restricted playback controls to host only',
-            createdAt: Date.now(),
+            createdAt: now,
           });
+          schedulePersistRooms();
         }
         broadcastRoomState(roomId);
         broadcastRoomsList();
@@ -1058,24 +1786,31 @@ async function startServer() {
             ? data.mediaTitle.trim().slice(0, 80)
             : 'Shared Video';
 
+        const prevUrl = room.mediaUrl;
+        const now = Date.now();
         room.sourceType = sourceType;
         room.mediaUrl = mediaUrl;
         room.mediaTitle = mediaTitle;
+        room.lastActivityAt = now;
         room.playback = {
           isPlaying: sourceType !== 'screen_share',
           currentTime: 0,
           playbackRate: 1,
-          updatedAt: Date.now(),
+          updatedAt: now,
           updatedBy: client.uid,
         };
         appendRoomMessage(room, {
-          id: `sys-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          id: `sys-${now}-${crypto.randomBytes(3).toString('hex')}`,
           senderUid: client.uid,
           senderName: client.displayName,
           type: 'system',
           text: `switched playback to "${mediaTitle}"`,
-          createdAt: Date.now(),
+          createdAt: now,
         });
+        if (prevUrl !== mediaUrl) {
+          cleanupOrphanedRoomMedia(prevUrl);
+        }
+        schedulePersistRooms();
         broadcastRoomState(roomId);
         broadcastRoomsList();
         return;
@@ -1103,6 +1838,8 @@ async function startServer() {
           return;
         }
 
+        const now = Date.now();
+        room.lastActivityAt = now;
         room.queue.push({
           id: `q-${crypto.randomUUID().slice(0, 8)}`,
           title,
@@ -1112,13 +1849,14 @@ async function startServer() {
           addedByName: client.displayName,
         });
         appendRoomMessage(room, {
-          id: `sys-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          id: `sys-${now}-${crypto.randomBytes(3).toString('hex')}`,
           senderUid: client.uid,
           senderName: client.displayName,
           type: 'system',
           text: `added "${title}" to the queue`,
-          createdAt: Date.now(),
+          createdAt: now,
         });
+        schedulePersistRooms();
         broadcastRoomState(roomId);
         return;
       }
@@ -1132,25 +1870,32 @@ async function startServer() {
 
         const idx = room.queue.findIndex((q) => q.id === itemId);
         if (idx === -1) return;
+        const prevUrl = room.mediaUrl;
         const [item] = room.queue.splice(idx, 1);
+        const now = Date.now();
         room.sourceType = item.sourceType;
         room.mediaUrl = item.mediaUrl;
         room.mediaTitle = item.title;
+        room.lastActivityAt = now;
         room.playback = {
           isPlaying: true,
           currentTime: 0,
           playbackRate: 1,
-          updatedAt: Date.now(),
+          updatedAt: now,
           updatedBy: client.uid,
         };
         appendRoomMessage(room, {
-          id: `sys-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          id: `sys-${now}-${crypto.randomBytes(3).toString('hex')}`,
           senderUid: client.uid,
           senderName: client.displayName,
           type: 'system',
           text: `started playing "${item.title}"`,
-          createdAt: Date.now(),
+          createdAt: now,
         });
+        if (prevUrl !== item.mediaUrl) {
+          cleanupOrphanedRoomMedia(prevUrl);
+        }
+        schedulePersistRooms();
         broadcastRoomState(roomId);
         broadcastRoomsList();
         return;
@@ -1162,7 +1907,11 @@ async function startServer() {
         if (!roomId || !itemId) return;
         const room = rooms.get(roomId);
         if (!room || !canControlRoom(room, client)) return;
+        const removed = room.queue.find((q) => q.id === itemId);
         room.queue = room.queue.filter((q) => q.id !== itemId);
+        room.lastActivityAt = Date.now();
+        if (removed) cleanupOrphanedRoomMedia(removed.mediaUrl);
+        schedulePersistRooms();
         broadcastRoomState(roomId);
         return;
       }
@@ -1174,15 +1923,18 @@ async function startServer() {
         const room = rooms.get(roomId);
         if (!room || !room.participants.some((p) => p.socketId === client.socketId)) return;
 
+        const now = Date.now();
+        room.lastActivityAt = now;
         const msg: RoomMessage = {
-          id: `msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          id: `msg-${now}-${crypto.randomBytes(3).toString('hex')}`,
           senderUid: client.uid,
           senderName: client.displayName,
           type: 'text',
           text,
-          createdAt: Date.now(),
+          createdAt: now,
         };
         appendRoomMessage(room, msg);
+        schedulePersistRooms();
         broadcastToRoom(roomId, { type: 'room:message', roomId, message: msg });
         return;
       }
@@ -1194,13 +1946,15 @@ async function startServer() {
         const room = rooms.get(roomId);
         if (!room || !room.participants.some((p) => p.socketId === client.socketId)) return;
 
+        const now = Date.now();
+        room.lastActivityAt = now;
         const msg: RoomMessage = {
-          id: `rx-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          id: `rx-${now}-${crypto.randomBytes(3).toString('hex')}`,
           senderUid: client.uid,
           senderName: client.displayName,
           type: 'reaction',
           reaction,
-          createdAt: Date.now(),
+          createdAt: now,
         };
         appendRoomMessage(room, msg);
         broadcastToRoom(roomId, { type: 'room:reaction', roomId, message: msg });
@@ -1210,15 +1964,26 @@ async function startServer() {
       if (type === 'room:invite') {
         const roomId = typeof data.roomId === 'string' ? data.roomId : client.roomId;
         const targetUids = Array.isArray(data.targetUids)
-          ? data.targetUids.filter((u): u is string => typeof u === 'string').slice(0, 20)
+          ? Array.from(
+              new Set(
+                data.targetUids
+                  .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+                  .map((u) => u.trim().slice(0, 128)),
+              ),
+            ).slice(0, 20)
           : [];
         if (!roomId || targetUids.length === 0) return;
         const room = rooms.get(roomId);
         if (!room || !room.participants.some((p) => p.socketId === client.socketId)) return;
 
-        room.invitedUids = Array.from(new Set([...room.invitedUids, ...targetUids]));
+        room.lastActivityAt = Date.now();
+        room.invitedUids = Array.from(new Set([...room.invitedUids, ...targetUids])).slice(0, 50);
         for (const target of clients.values()) {
-          if (target.socketId !== client.socketId && targetUids.includes(target.uid)) {
+          if (
+            target.authenticated &&
+            target.socketId !== client.socketId &&
+            targetUids.includes(target.uid)
+          ) {
             sendJson(target.ws, {
               type: 'invite:received',
               roomId: room.id,
@@ -1229,6 +1994,7 @@ async function startServer() {
             });
           }
         }
+        schedulePersistRooms();
         broadcastRoomState(roomId);
         return;
       }
@@ -1246,6 +2012,7 @@ async function startServer() {
         if (typeof data.isMicOn === 'boolean') {
           participant.isMicOn = data.isMicOn;
         }
+        room.lastActivityAt = Date.now();
         broadcastRoomState(roomId);
         return;
       }
@@ -1253,7 +2020,8 @@ async function startServer() {
       if (type === 'webrtc:signal') {
         const roomId = typeof data.roomId === 'string' ? data.roomId : client.roomId;
         const targetSocketId = typeof data.targetSocketId === 'string' ? data.targetSocketId : '';
-        if (!roomId || !targetSocketId) return;
+        const signalType = typeof data.signalType === 'string' ? data.signalType : '';
+        if (!roomId || !targetSocketId || !VALID_SIGNAL_TYPES.has(signalType)) return;
         const room = rooms.get(roomId);
         if (!room) return;
         const senderInRoom = room.participants.some((p) => p.socketId === client.socketId);
@@ -1261,17 +2029,21 @@ async function startServer() {
         if (!senderInRoom || !targetInRoom) return;
 
         const targetClient = clients.get(targetSocketId);
-        if (!targetClient) return;
+        if (!targetClient || !targetClient.authenticated) return;
         sendJson(targetClient.ws, {
           type: 'webrtc:signal',
           roomId,
           fromSocketId: client.socketId,
           fromUid: client.uid,
           fromName: client.displayName,
-          signalType: data.signalType,
+          signalType,
           kind: data.kind === 'audio' ? 'audio' : 'screen',
           payload: data.payload,
         });
+      }
+      } catch (err) {
+        console.error('[Rocket WS] Message handler error:', err instanceof Error ? err.message : err);
+        sendJson(ws, { type: 'error', message: 'Something went wrong in the watch party.' });
       }
     });
 

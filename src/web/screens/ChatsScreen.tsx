@@ -28,6 +28,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import { getIdTokenOrNull } from '../firebase';
 import { useRocket } from '../store';
 import {
   ChatAttachment,
@@ -72,10 +73,18 @@ function getFileBadgeVisual(name: string, mimeType: string) {
   return { icon: FileIcon, color: '#38BDF8' };
 }
 
-function uploadChatFile(file: File, onProgress?: (pct: number) => void): Promise<ChatAttachment> {
+async function uploadChatFile(
+  file: File,
+  onProgress?: (pct: number) => void,
+): Promise<ChatAttachment> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Please sign in to upload files.');
+  }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/chats/upload');
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
     xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'attachment'));
     xhr.upload.onprogress = (e) => {
@@ -136,6 +145,7 @@ export function ChatsScreen({
     createGroup,
     updateChatPref,
     saveMediaFileToDevice,
+    setActiveChatTarget,
     showToast,
   } = useRocket();
 
@@ -146,6 +156,11 @@ export function ChatsScreen({
     initialActiveChat,
   );
   const [menuChatId, setMenuChatId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActiveChatTarget(activeChat);
+    return () => setActiveChatTarget(null);
+  }, [activeChat, setActiveChatTarget]);
 
   // Create group modal
   const [createGroupOpen, setCreateGroupOpen] = useState(false);

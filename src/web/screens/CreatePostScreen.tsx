@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { ImagePlus, Link2, Trash2, Users, X } from 'lucide-react';
+import { getIdTokenOrNull } from '../firebase';
 import { useRocket } from '../store';
 import { RocketAvatar } from '../components/ui';
 
@@ -12,23 +13,51 @@ export function CreatePostScreen({ onDone }: { onDone: () => void }) {
   const [error, setError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const canPublish = text.trim().length > 0 || imageUrl !== null;
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const canPublish = (text.trim().length > 0 || imageUrl !== null) && !uploadingPhoto;
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (!file.type.startsWith('image/')) {
       setError('Please select a valid image file.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImageUrl(reader.result);
-        setError('');
+    setUploadingPhoto(true);
+    setError('');
+    try {
+      const token = await getIdTokenOrNull();
+      if (!token) {
+        throw new Error('Please sign in to upload photos.');
       }
-    };
-    reader.readAsDataURL(file);
+      const res = await fetch('/api/chats/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': file.type || 'application/octet-stream',
+          'X-File-Name': encodeURIComponent(file.name),
+        },
+        body: file,
+      });
+      if (!res.ok) {
+        let msg = 'Failed to upload image.';
+        try {
+          const errBody = (await res.json()) as { error?: string };
+          if (errBody.error) msg = errBody.error;
+        } catch {
+          // ignore non-JSON error
+        }
+        throw new Error(msg);
+      }
+      const data = (await res.json()) as { url?: string };
+      if (!data.url) throw new Error('Invalid upload response.');
+      setImageUrl(data.url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to upload image.');
+    } finally {
+      setUploadingPhoto(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
   };
 
   const handleApplyUrl = () => {

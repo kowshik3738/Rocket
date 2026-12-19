@@ -198,7 +198,6 @@ export interface ServerWatchRoom {
   invitedUids: string[];
   messages: WatchRoomMessage[];
   createdAt: number;
-  isPersistentDemo?: boolean;
 }
 
 export interface IncomingWatchInvite {

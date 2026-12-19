@@ -11,9 +11,11 @@ import { ProfileScreen } from './screens/ProfileScreen';
 import { FriendsScreen } from './screens/FriendsScreen';
 import { UserProfileScreen } from './screens/UserProfileScreen';
 import { AuthScreen } from './screens/AuthScreen';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { RocketBrand } from './components/ui';
 
 function RocketShell() {
-  const { currentUser, signedIn, toastMessage, openOrCreateConversation } = useRocket();
+  const { authReady, currentUser, signedIn, toastMessage, openOrCreateConversation } = useRocket();
   const { activeRoom, incomingInvite, joinRoom, dismissInvite } = useTogether();
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [showFriends, setShowFriends] = useState(false);
@@ -28,6 +30,20 @@ function RocketShell() {
       setActiveTab('together');
     }
   }, [activeRoom]);
+
+  if (!authReady) {
+    return (
+      <div
+        className="min-h-screen w-full flex flex-col items-center justify-center gap-4"
+        style={{ backgroundColor: 'var(--rk-bg)' }}
+      >
+        <RocketBrand showSpark />
+        <p className="text-xs font-semibold animate-pulse" style={{ color: 'var(--rk-text-secondary)' }}>
+          Connecting to your orbit...
+        </p>
+      </div>
+    );
+  }
 
   if (!signedIn) {
     return <AuthScreen />;
@@ -234,10 +250,12 @@ function RocketShell() {
 
 export default function App() {
   return (
-    <RocketProvider>
-      <TogetherProvider>
-        <RocketShell />
-      </TogetherProvider>
-    </RocketProvider>
+    <ErrorBoundary>
+      <RocketProvider>
+        <TogetherProvider>
+          <RocketShell />
+        </TogetherProvider>
+      </RocketProvider>
+    </ErrorBoundary>
   );
 }

@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { getIdTokenOrNull } from './firebase';
 import { useRocket } from './store';
 import {
   ControllerMode,
@@ -18,6 +19,8 @@ export interface FloatingReaction {
 
 interface TogetherContextValue {
   connected: boolean;
+  connectionError: string | null;
+  retryConnection: () => void;
   socketId: string | null;
   rooms: ServerWatchRoomSummary[];
   activeRoom: ServerWatchRoom | null;
@@ -63,9 +66,11 @@ const RTC_CONFIG: RTCConfiguration = {
 };
 
 export function TogetherProvider({ children }: { children: React.ReactNode }) {
-  const { currentUser, showToast, openOrCreateConversation, sendDirectMessage } = useRocket();
+  const { currentUser, signedIn, showToast, openOrCreateConversation, sendDirectMessage } = useRocket();
 
   const [connected, setConnected] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [reconnectNonce, setReconnectNonce] = useState(0);
   const [socketId, setSocketId] = useState<string | null>(null);
   const [rooms, setRooms] = useState<ServerWatchRoomSummary[]>([]);
   const [activeRoom, setActiveRoom] = useState<ServerWatchRoom | null>(null);
@@ -83,7 +88,10 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   >([]);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const wsAuthedRef = useRef(false);
+  const authRetriedRef = useRef(false);
   const activeRoomIdRef = useRef<string | null>(null);
+  const activeRoomRef = useRef<ServerWatchRoom | null>(null);
   const socketIdRef = useRef<string | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
   const localMicStreamRef = useRef<MediaStream | null>(null);
@@ -93,11 +101,30 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const currentUserRef = useRef(currentUser);
   const openOrCreateConversationRef = useRef(openOrCreateConversation);
   const sendDirectMessageRef = useRef(sendDirectMessage);
+  const showToastRef = useRef(showToast);
+  const cleanupAllPeersRef = useRef<() => void>(() => undefined);
+  const createScreenSenderPeerRef = useRef<
+    (roomId: string, targetSocketId: string, stream: MediaStream) => Promise<void>
+  >(async () => undefined);
+  const createAudioSenderPeerRef = useRef<
+    (roomId: string, targetSocketId: string, stream: MediaStream) => Promise<void>
+  >(async () => undefined);
+  const handleWebRtcSignalRef = useRef<
+    (msg: {
+      roomId: string;
+      fromSocketId: string;
+      kind: 'screen' | 'audio';
+      signalType: string;
+      payload: unknown;
+    }) => Promise<void>
+  >(async () => undefined);
 
   currentUserRef.current = currentUser;
   openOrCreateConversationRef.current = openOrCreateConversation;
   sendDirectMessageRef.current = sendDirectMessage;
+  showToastRef.current = showToast;
   activeRoomIdRef.current = activeRoom?.id ?? null;
+  activeRoomRef.current = activeRoom;
 
   // Read optional ?room=CODE deep link on initial mount
   useEffect(() => {
@@ -303,11 +330,83 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     [createAudioSenderPeer, createScreenSenderPeer, sendWs],
   );
 
-  // Connect WebSocket with automatic reconnection
+  cleanupAllPeersRef.current = cleanupAllPeers;
+  createScreenSenderPeerRef.current = createScreenSenderPeer;
+  createAudioSenderPeerRef.current = createAudioSenderPeer;
+  handleWebRtcSignalRef.current = handleWebRtcSignal;
+
+  // Connect WebSocket only while signed in, with automatic reconnection.
+  // Intentionally depends only on signedIn + currentUser.uid so unrelated UI/toast
+  // updates never tear down an active watch-party socket.
   useEffect(() => {
+    if (!signedIn || !currentUser.uid) {
+      wsAuthedRef.current = false;
+      authRetriedRef.current = false;
+      setConnected(false);
+      setConnectionError(null);
+      setSocketId(null);
+      socketIdRef.current = null;
+      setRooms([]);
+      setActiveRoom(null);
+      setIncomingInvite(null);
+      cleanupAllPeersRef.current();
+      return;
+    }
+
     let disposed = false;
     let reconnectTimer: number | null = null;
     let attempt = 0;
+
+    // Immediately load live rooms via HTTP so the lobby is responsive before WS finishes connecting
+    void (async () => {
+      const token = await getIdTokenOrNull(false);
+      if (disposed || !token) return;
+      try {
+        const res = await fetch('/api/together/rooms', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok && !disposed) {
+          const data = (await res.json()) as {
+            rooms?: ServerWatchRoomSummary[];
+            serverTime?: number;
+          };
+          if (Array.isArray(data.rooms) && !wsAuthedRef.current) {
+            setRooms(data.rooms);
+          }
+          if (typeof data.serverTime === 'number') {
+            setServerOffsetMs(data.serverTime - Date.now());
+          }
+        }
+      } catch {
+        // WS will retry and populate rooms
+      }
+    })();
+
+    const sendAuthHello = async (ws: WebSocket, forceRefresh = false) => {
+      const token = await getIdTokenOrNull(forceRefresh);
+      if (disposed || ws.readyState !== WebSocket.OPEN) return;
+      if (!token) {
+        if (!forceRefresh) {
+          window.setTimeout(() => {
+            if (!disposed && ws.readyState === WebSocket.OPEN) {
+              void sendAuthHello(ws, true);
+            }
+          }, 800);
+        } else {
+          setConnectionError('Could not verify your sign-in session. Please sign in again.');
+        }
+        return;
+      }
+      const u = currentUserRef.current;
+      ws.send(
+        JSON.stringify({
+          type: 'auth:hello',
+          token,
+          displayName: u.displayName,
+          username: u.username,
+        }),
+      );
+    };
 
     const connect = () => {
       if (disposed) return;
@@ -316,21 +415,20 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (disposed) {
+          ws.close();
+          return;
+        }
         attempt = 0;
-        setConnected(true);
-        const u = currentUserRef.current;
-        sendWs({
-          type: 'auth:hello',
-          uid: u.uid,
-          displayName: u.displayName,
-          username: u.username,
-        });
-        if (activeRoomIdRef.current) {
-          sendWs({ type: 'room:join', roomId: activeRoomIdRef.current });
-        } else if (pendingUrlCodeRef.current) {
-          const code = pendingUrlCodeRef.current;
-          pendingUrlCodeRef.current = null;
-          sendWs({ type: 'room:join', code });
+        wsAuthedRef.current = false;
+        authRetriedRef.current = false;
+        setConnected(false);
+        void sendAuthHello(ws, false);
+      };
+
+      ws.onerror = () => {
+        if (!disposed && !wsAuthedRef.current && attempt >= 1) {
+          setConnectionError('Real-time connection interrupted. Retrying automatically...');
         }
       };
 
@@ -351,8 +449,40 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           const sid = typeof msg.socketId === 'string' ? msg.socketId : null;
           socketIdRef.current = sid;
           setSocketId(sid);
-          if (Array.isArray(msg.rooms)) {
-            setRooms(msg.rooms as ServerWatchRoomSummary[]);
+          return;
+        }
+
+        if (type === 'auth:ok') {
+          const wasAuthed = wsAuthedRef.current;
+          wsAuthedRef.current = true;
+          authRetriedRef.current = false;
+          setConnected(true);
+          setConnectionError(null);
+          if (!wasAuthed) {
+            if (activeRoomIdRef.current) {
+              sendWs({ type: 'room:join', roomId: activeRoomIdRef.current });
+            } else if (pendingUrlCodeRef.current) {
+              const code = pendingUrlCodeRef.current;
+              pendingUrlCodeRef.current = null;
+              sendWs({ type: 'room:join', code });
+            }
+          }
+          return;
+        }
+
+        if (type === 'auth:error') {
+          wsAuthedRef.current = false;
+          setConnected(false);
+          if (!authRetriedRef.current) {
+            authRetriedRef.current = true;
+            void sendAuthHello(ws, true);
+          } else {
+            const errMsg =
+              typeof msg.message === 'string'
+                ? msg.message
+                : 'Session could not be verified. Please refresh or sign in again.';
+            setConnectionError(errMsg);
+            showToastRef.current(errMsg);
           }
           return;
         }
@@ -365,6 +495,25 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         if ((type === 'room:created' || type === 'room:state') && msg.room) {
           const room = msg.room as ServerWatchRoom;
           setActiveRoom(room);
+
+          // Prune WebRTC peers for participants who have left or disconnected
+          const activeSocketIds = new Set(room.participants.map((p) => p.socketId));
+          for (const [sid, pc] of screenPeersRef.current.entries()) {
+            if (!activeSocketIds.has(sid)) {
+              pc.close();
+              screenPeersRef.current.delete(sid);
+            }
+          }
+          for (const [sid, pc] of audioPeersRef.current.entries()) {
+            if (!activeSocketIds.has(sid)) {
+              pc.close();
+              audioPeersRef.current.delete(sid);
+            }
+          }
+          setRemoteAudioStreams((prev) => {
+            const next = prev.filter((item) => activeSocketIds.has(item.socketId));
+            return next.length === prev.length ? prev : next;
+          });
 
           if (type === 'room:created' && room.invitedUids.length > 0) {
             for (const uid of room.invitedUids) {
@@ -402,7 +551,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           if (localScreenStreamRef.current) {
             for (const p of room.participants) {
               if (p.socketId !== socketIdRef.current && !screenPeersRef.current.has(p.socketId)) {
-                void createScreenSenderPeer(room.id, p.socketId, localScreenStreamRef.current);
+                void createScreenSenderPeerRef.current(
+                  room.id,
+                  p.socketId,
+                  localScreenStreamRef.current,
+                );
               }
             }
           }
@@ -411,7 +564,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           if (localMicStreamRef.current) {
             for (const p of room.participants) {
               if (p.socketId !== socketIdRef.current && !audioPeersRef.current.has(p.socketId)) {
-                void createAudioSenderPeer(room.id, p.socketId, localMicStreamRef.current);
+                void createAudioSenderPeerRef.current(
+                  room.id,
+                  p.socketId,
+                  localMicStreamRef.current,
+                );
               }
             }
           }
@@ -453,9 +610,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (type === 'room:ended') {
-          cleanupAllPeers();
+          cleanupAllPeersRef.current();
           setActiveRoom(null);
-          showToast(typeof msg.reason === 'string' ? msg.reason : 'Watch party ended');
+          showToastRef.current(typeof msg.reason === 'string' ? msg.reason : 'Watch party ended');
           return;
         }
 
@@ -472,7 +629,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (type === 'webrtc:signal') {
-          void handleWebRtcSignal({
+          void handleWebRtcSignalRef.current({
             roomId: String(msg.roomId || ''),
             fromSocketId: String(msg.fromSocketId || ''),
             kind: msg.kind === 'audio' ? 'audio' : 'screen',
@@ -483,15 +640,20 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (type === 'error' && typeof msg.message === 'string') {
-          showToast(msg.message);
+          showToastRef.current(msg.message);
         }
       };
 
       ws.onclose = () => {
+        if (wsRef.current !== ws) return;
+        wsAuthedRef.current = false;
         setConnected(false);
         if (!disposed) {
-          const delay = Math.min(8000, 1000 * 2 ** attempt);
           attempt += 1;
+          if (attempt >= 2) {
+            setConnectionError('Trying to reconnect to Rocket Together...');
+          }
+          const delay = Math.min(8000, 1000 * 2 ** Math.min(attempt - 1, 3));
           reconnectTimer = window.setTimeout(connect, delay);
         }
       };
@@ -500,23 +662,35 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     connect();
     return () => {
       disposed = true;
+      wsAuthedRef.current = false;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      cleanupAllPeers();
-      wsRef.current?.close();
+      cleanupAllPeersRef.current();
+      if (wsRef.current) {
+        const old = wsRef.current;
+        wsRef.current = null;
+        old.close();
+      }
     };
-  }, [cleanupAllPeers, createAudioSenderPeer, createScreenSenderPeer, handleWebRtcSignal, sendWs, showToast, spawnFloatingReaction]);
+  }, [signedIn, currentUser.uid, reconnectNonce, sendWs]);
 
-  // Re-announce user identity whenever user switches profile / edits display name
+  // Re-announce updated display name / username when profile changes
   useEffect(() => {
-    if (connected) {
+    if (!connected || !signedIn || !currentUser.uid) return;
+    let cancelled = false;
+    void (async () => {
+      const token = await getIdTokenOrNull();
+      if (cancelled || !token) return;
       sendWs({
         type: 'auth:hello',
-        uid: currentUser.uid,
+        token,
         displayName: currentUser.displayName,
         username: currentUser.username,
       });
-    }
-  }, [connected, currentUser.uid, currentUser.displayName, currentUser.username, sendWs]);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, signedIn, currentUser.uid, currentUser.displayName, currentUser.username, sendWs]);
 
   const stopScreenShare = useCallback(() => {
     if (localScreenStreamRef.current) {
@@ -559,10 +733,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           roomId: activeRoomIdRef.current,
           isSharingScreen: true,
         });
-        if (activeRoom) {
-          for (const p of activeRoom.participants) {
+        const room = activeRoomRef.current;
+        if (room) {
+          for (const p of room.participants) {
             if (p.socketId !== socketIdRef.current) {
-              await createScreenSenderPeer(activeRoom.id, p.socketId, stream);
+              await createScreenSenderPeer(room.id, p.socketId, stream);
             }
           }
         }
@@ -573,7 +748,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       showToast('Screen share cancelled');
       return false;
     }
-  }, [activeRoom, createScreenSenderPeer, sendWs, showToast, stopScreenShare]);
+  }, [createScreenSenderPeer, sendWs, showToast, stopScreenShare]);
 
   const toggleMic = useCallback(async () => {
     if (localMicStreamRef.current) {
@@ -598,10 +773,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       setIsMicOn(true);
       if (activeRoomIdRef.current) {
         sendWs({ type: 'room:media_status', roomId: activeRoomIdRef.current, isMicOn: true });
-        if (activeRoom) {
-          for (const p of activeRoom.participants) {
+        const room = activeRoomRef.current;
+        if (room) {
+          for (const p of room.participants) {
             if (p.socketId !== socketIdRef.current) {
-              await createAudioSenderPeer(activeRoom.id, p.socketId, stream);
+              await createAudioSenderPeer(room.id, p.socketId, stream);
             }
           }
         }
@@ -610,13 +786,18 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     } catch {
       showToast('Microphone permission denied');
     }
-  }, [activeRoom, createAudioSenderPeer, sendWs, showToast]);
+  }, [createAudioSenderPeer, sendWs, showToast]);
 
   const uploadLocalVideo = useCallback(
-    (file: File, onProgress?: (pct: number) => void): Promise<string> => {
+    async (file: File, onProgress?: (pct: number) => void): Promise<string> => {
+      const token = await getIdTokenOrNull();
+      if (!token) {
+        throw new Error('Please sign in to upload a video.');
+      }
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/together/upload');
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
         const ext = file.name.split('.').pop()?.toLowerCase() || '';
         const inferredMime =
           file.type && file.type.startsWith('video/')
@@ -665,6 +846,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<TogetherContextValue>(
     () => ({
       connected,
+      connectionError,
+      retryConnection: () => {
+        setConnectionError(null);
+        setReconnectNonce((n) => n + 1);
+      },
       socketId,
       rooms,
       activeRoom,
@@ -678,11 +864,104 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       remoteAudioStreams,
       dismissInvite: () => setIncomingInvite(null),
       createRoom: (input) => {
-        sendWs({ type: 'room:create', ...input });
+        if (wsAuthedRef.current) {
+          sendWs({ type: 'room:create', ...input });
+          return;
+        }
+        void (async () => {
+          const token = await getIdTokenOrNull(false);
+          if (!token) {
+            showToastRef.current('Please sign in again to create a watch party.');
+            return;
+          }
+          try {
+            const res = await fetch('/api/together/rooms', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                ...input,
+                hostName: currentUserRef.current.displayName,
+              }),
+            });
+            const data = (await res.json()) as {
+              room?: ServerWatchRoom;
+              serverTime?: number;
+              error?: string;
+            };
+            if (!res.ok || !data.room) {
+              showToastRef.current(data.error || 'Could not create watch party.');
+              return;
+            }
+            if (typeof data.serverTime === 'number') {
+              setServerOffsetMs(data.serverTime - Date.now());
+            }
+            setActiveRoom(data.room);
+            if (data.room.invitedUids.length > 0) {
+              for (const uid of data.room.invitedUids) {
+                if (uid === currentUserRef.current.uid) continue;
+                const convId = openOrCreateConversationRef.current(uid);
+                sendDirectMessageRef.current(convId, `Join my Watch Party: ${data.room.title}`, {
+                  watchInvite: {
+                    roomId: data.room.id,
+                    code: data.room.code,
+                    title: data.room.title,
+                    sourceType: data.room.sourceType,
+                  },
+                });
+              }
+            }
+            if (wsAuthedRef.current) {
+              sendWs({ type: 'room:join', roomId: data.room.id });
+            }
+          } catch {
+            showToastRef.current('Network error while creating watch party.');
+          }
+        })();
       },
       joinRoom: (opts) => {
         setIncomingInvite(null);
-        sendWs({ type: 'room:join', ...opts });
+        if (wsAuthedRef.current) {
+          sendWs({ type: 'room:join', ...opts });
+          return;
+        }
+        void (async () => {
+          const token = await getIdTokenOrNull(false);
+          if (!token) {
+            showToastRef.current('Please sign in again to join a watch party.');
+            return;
+          }
+          try {
+            const res = await fetch('/api/together/rooms/join', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(opts),
+            });
+            const data = (await res.json()) as {
+              room?: ServerWatchRoom;
+              serverTime?: number;
+              error?: string;
+            };
+            if (!res.ok || !data.room) {
+              showToastRef.current(data.error || 'Watch party not found.');
+              return;
+            }
+            if (typeof data.serverTime === 'number') {
+              setServerOffsetMs(data.serverTime - Date.now());
+            }
+            setActiveRoom(data.room);
+            if (wsAuthedRef.current) {
+              sendWs({ type: 'room:join', roomId: data.room.id });
+            }
+          } catch {
+            showToastRef.current('Network error while joining watch party.');
+          }
+        })();
       },
       leaveRoom: () => {
         cleanupAllPeers();
@@ -773,6 +1052,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       connected,
+      connectionError,
       socketId,
       rooms,
       activeRoom,

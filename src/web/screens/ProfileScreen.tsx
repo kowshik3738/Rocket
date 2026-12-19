@@ -10,7 +10,6 @@ import {
   LogOut,
   MessageSquareText,
   Moon,
-  RotateCcw,
   Settings,
   Star,
   Sun,
@@ -44,7 +43,6 @@ export function ProfileScreen({
     updateProfile,
     toggleCloseFriend,
     signOut,
-    resetDemoData,
     showToast,
   } = useRocket();
 
@@ -614,24 +612,8 @@ export function ProfileScreen({
             <button
               type="button"
               onClick={() => {
-                resetDemoData();
                 setSettingsOpen(false);
-              }}
-              className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs font-bold border cursor-pointer"
-              style={{
-                backgroundColor: 'var(--rk-surface-secondary)',
-                borderColor: 'var(--rk-border-subtle)',
-                color: 'var(--rk-text)',
-              }}
-            >
-              <RotateCcw size={14} /> Reset local demo data
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSettingsOpen(false);
-                signOut();
+                void signOut();
               }}
               className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-xs font-bold text-red-400 border border-red-500/30 bg-red-500/10 cursor-pointer"
             >

@@ -15,12 +15,15 @@
     "ws": "^8.23.2"
   },
   "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@tailwindcss/vite": "^4.1.14",
     "@types/express": "^5.0.6",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^4.3.4",
+    "eslint": "^10.17.0",
+    "firebase": "^13.5.0",
     "lucide-react": "^0.546.0",
     "react": "19.2.3",
     "react-dom": "19.2.3",
