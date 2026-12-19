@@ -99,8 +99,23 @@ jobs:
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             mkdir -p ~/.android
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore
-            echo "Restored persistent signing keystore from GitHub secret."
+            node <<'EOF'
+          const fs = require('fs');
+          const os = require('os');
+          const path = require('path');
+          const raw = process.env.ANDROID_KEYSTORE_BASE64 || '';
+          const cleaned = raw.replace(/\s+/g, '');
+          const buf = Buffer.from(cleaned, 'base64');
+          if (!cleaned || buf.length < 200 || !/^[A-Za-z0-9+/=]+$/.test(cleaned)) {
+            console.error('ANDROID_KEYSTORE_BASE64 is not valid base64 (got ' + cleaned.length + ' chars). Re-run: base64 -i ~/rocket-debug.keystore | tr -d "\\n" | pbcopy');
+            process.exit(1);
+          }
+          const dest = path.join(os.homedir(), '.android', 'debug.keystore');
+          fs.writeFileSync(dest, buf);
+          console.log('Wrote persistent keystore (' + buf.length + ' bytes) to ' + dest);
+          EOF
+            keytool -list -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android > /dev/null
+            echo "Verified persistent signing keystore from GitHub secret."
           fi
 
       - name: Patch AndroidManifest.xml with native permissions
@@ -170,9 +185,20 @@ jobs:
 
       - name: Print APK SHA-1 fingerprint (for Firebase Google Sign-In)
         run: |
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          SHA1=$(keytool -printcert -jarfile "$APK" | awk '/SHA1:/ {print $2; exit}')
-          SHA256=$(keytool -printcert -jarfile "$APK" | awk '/SHA256:/ {print $2; exit}')
+          KEYSTORE="$HOME/.android/debug.keystore"
+          if [ -f "$KEYSTORE" ]; then
+            CERT_INFO=$(keytool -list -v -keystore "$KEYSTORE" -alias androiddebugkey -storepass android 2>/dev/null || true)
+            SHA1=$(echo "$CERT_INFO" | awk '/SHA1:/ {print $2; exit}')
+            SHA256=$(echo "$CERT_INFO" | awk '/SHA256:/ {print $2; exit}')
+          fi
+          if [ -z "$SHA1" ]; then
+            APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$APKSIGNER" ]; then
+              CERT_INFO=$("$APKSIGNER" verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk 2>/dev/null || true)
+              SHA1=$(echo "$CERT_INFO" | awk -F': ' '/SHA-1 digest:/ {print $2; exit}')
+              SHA256=$(echo "$CERT_INFO" | awk -F': ' '/SHA-256 digest:/ {print $2; exit}')
+            fi
+          fi
           echo "APK SHA-1:   $SHA1"
           echo "APK SHA-256: $SHA256"
           {
