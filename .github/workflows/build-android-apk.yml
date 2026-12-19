@@ -183,31 +183,30 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Print APK SHA-1 fingerprint (for Firebase Google Sign-In)
+      - name: Print APK SHA-1 fingerprint & Google Sign-In check
         run: |
-          KEYSTORE="$HOME/.android/debug.keystore"
-          if [ -f "$KEYSTORE" ]; then
-            CERT_INFO=$(keytool -list -v -keystore "$KEYSTORE" -alias androiddebugkey -storepass android 2>/dev/null || true)
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK" 2>/dev/null || true)
+            SHA1=$(echo "$CERT_INFO" | awk -F': ' '/SHA-1 digest:/ {print toupper($2); exit}' | sed 's/../&:/g;s/:$//')
+            SHA256=$(echo "$CERT_INFO" | awk -F': ' '/SHA-256 digest:/ {print toupper($2); exit}' | sed 's/../&:/g;s/:$//')
+          fi
+          if [ -z "$SHA1" ] && [ -f "$HOME/.android/debug.keystore" ]; then
+            CERT_INFO=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -alias androiddebugkey -storepass android 2>/dev/null || true)
             SHA1=$(echo "$CERT_INFO" | awk '/SHA1:/ {print $2; exit}')
             SHA256=$(echo "$CERT_INFO" | awk '/SHA256:/ {print $2; exit}')
           fi
-          if [ -z "$SHA1" ]; then
-            APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
-            if [ -n "$APKSIGNER" ]; then
-              CERT_INFO=$("$APKSIGNER" verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk 2>/dev/null || true)
-              SHA1=$(echo "$CERT_INFO" | awk -F': ' '/SHA-1 digest:/ {print $2; exit}')
-              SHA256=$(echo "$CERT_INFO" | awk -F': ' '/SHA-256 digest:/ {print $2; exit}')
-            fi
-          fi
+          WEB_CID=$(grep -roE 'name="default_web_client_id"[^>]*>[^<]+' android/app/build/generated/res/ 2>/dev/null | head -n 1 | sed 's/.*>//' || true)
           echo "APK SHA-1:   $SHA1"
           echo "APK SHA-256: $SHA256"
+          echo "default_web_client_id: ${WEB_CID:-MISSING}"
           {
             echo "### Rocket APK Signing Fingerprints"
             echo "- **Package name:** \`kowshik.rocket\`"
-            echo "- **SHA-1:** \`$SHA1\`"
-            echo "- **SHA-256:** \`$SHA256\`"
-            echo ""
-            echo "For native Google Sign-In, add this SHA-1 in **Firebase Console → Project settings → Android app (\`kowshik.rocket\`)**, download \`google-services.json\`, and add it to the repo root or as GitHub secret \`GOOGLE_SERVICES_JSON\`."
+            echo "- **APK SHA-1 (from apksigner):** \`$SHA1\`"
+            echo "- **APK SHA-256 (from apksigner):** \`$SHA256\`"
+            echo "- **Compiled \`default_web_client_id\`:** \`${WEB_CID:-MISSING}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Rocket APK artifact
