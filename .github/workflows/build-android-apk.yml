@@ -23,20 +23,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: '24'
 
       - name: Set up Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Accept Android SDK licenses & verify SDK
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDK_MANAGER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDK_MANAGER" ]; then
+            yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
+          fi
+
       - name: Install dependencies
-        run: npm ci
+        run: npm install --no-audit --no-fund
+
+      - name: Verify Node & Capacitor versions
+        run: |
+          node -v
+          npx cap --version
 
       - name: Build web app
         env:
@@ -51,45 +63,49 @@ jobs:
 
       - name: Patch AndroidManifest.xml with native permissions
         run: |
-          node -e '
-            const fs = require("fs");
-            const file = "android/app/src/main/AndroidManifest.xml";
-            let xml = fs.readFileSync(file, "utf8");
-            const perms = [
-              "android.permission.INTERNET",
-              "android.permission.CAMERA",
-              "android.permission.RECORD_AUDIO",
-              "android.permission.MODIFY_AUDIO_SETTINGS",
-              "android.permission.READ_MEDIA_IMAGES",
-              "android.permission.READ_MEDIA_VIDEO",
-              "android.permission.READ_MEDIA_AUDIO",
-              "android.permission.POST_NOTIFICATIONS",
-            ];
-            for (const p of perms) {
-              const tag = `<uses-permission android:name="${p}" />`;
-              if (!xml.includes(p)) {
-                xml = xml.replace("<application", `    ${tag}\n    <application`);
-              }
+          node <<'EOF'
+          const fs = require('fs');
+          const file = 'android/app/src/main/AndroidManifest.xml';
+          let xml = fs.readFileSync(file, 'utf8');
+          const perms = [
+            'android.permission.INTERNET',
+            'android.permission.CAMERA',
+            'android.permission.RECORD_AUDIO',
+            'android.permission.MODIFY_AUDIO_SETTINGS',
+            'android.permission.READ_MEDIA_IMAGES',
+            'android.permission.READ_MEDIA_VIDEO',
+            'android.permission.READ_MEDIA_AUDIO',
+            'android.permission.POST_NOTIFICATIONS',
+          ];
+          for (const p of perms) {
+            if (!xml.includes(p)) {
+              xml = xml.replace('<application', `    <uses-permission android:name="${p}" />\n    <application`);
             }
-            if (!xml.includes("android.hardware.camera")) {
-              xml = xml.replace(
-                "<application",
-                `    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n    <application`
-              );
-            }
-            xml = xml.replace(/android:windowSoftInputMode="[^"]*"/, `android:windowSoftInputMode="adjustResize"`);
-            if (!xml.includes("windowSoftInputMode")) {
-              xml = xml.replace(
-                "android:name=\".MainActivity\"",
-                `android:name=".MainActivity"\n            android:windowSoftInputMode="adjustResize"`
-              );
-            }
-            fs.writeFileSync(file, xml, "utf8");
-          '
+          }
+          if (!xml.includes('android.hardware.camera')) {
+            xml = xml.replace(
+              '<application',
+              '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n    <application'
+            );
+          }
+          if (xml.includes('android:windowSoftInputMode=')) {
+            xml = xml.replace(/android:windowSoftInputMode="[^"]*"/, 'android:windowSoftInputMode="adjustResize"');
+          } else {
+            xml = xml.replace(
+              'android:name=".MainActivity"',
+              'android:name=".MainActivity"\n            android:windowSoftInputMode="adjustResize"'
+            );
+          }
+          fs.writeFileSync(file, xml, 'utf8');
+          console.log('Patched AndroidManifest.xml successfully');
+          EOF
 
       - name: Copy Rocket app icon into Android mipmaps
         run: |
-          if command -v convert >/dev/null 2>&1 || (sudo apt-get update -y && sudo apt-get install -y imagemagick); then
+          if ! command -v convert >/dev/null 2>&1; then
+            sudo apt-get update -y && sudo apt-get install -y imagemagick || true
+          fi
+          if command -v convert >/dev/null 2>&1 && [ -f "public/pwa-512x512.png" ]; then
             SRC="public/pwa-512x512.png"
             for entry in "mdpi:48" "hdpi:72" "xhdpi:96" "xxhdpi:144" "xxxhdpi:192"; do
               DIR="android/app/src/main/res/mipmap-${entry%%:*}"
@@ -108,7 +124,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Upload Rocket APK artifact
         uses: actions/upload-artifact@v4
