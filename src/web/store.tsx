@@ -1,8 +1,12 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import {
   createUserWithEmailAndPassword,
   deleteUser,
+  GoogleAuthProvider,
   onAuthStateChanged,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseSignOut,
@@ -1388,6 +1392,18 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       },
 
       signInWithGoogle: async () => {
+        if (Capacitor.isNativePlatform()) {
+          const result = await FirebaseAuthentication.signInWithGoogle();
+          const idToken = result.credential?.idToken;
+          if (!idToken) {
+            throw new Error(
+              'Google Sign-In could not get a token. Make sure google-services.json and your APK SHA-1 fingerprint are added in Firebase Console.',
+            );
+          }
+          const credential = GoogleAuthProvider.credential(idToken);
+          await signInWithCredential(auth, credential);
+          return;
+        }
         await signInWithPopup(auth, googleProvider);
       },
 
@@ -1404,6 +1420,9 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
             lastSeen: serverTimestamp(),
             updatedAt: serverTimestamp(),
           }).catch(() => undefined);
+        }
+        if (Capacitor.isNativePlatform()) {
+          await FirebaseAuthentication.signOut().catch(() => undefined);
         }
         await firebaseSignOut(auth);
       },

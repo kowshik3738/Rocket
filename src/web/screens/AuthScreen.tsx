@@ -62,8 +62,17 @@ export function AuthScreen() {
       setError('That username is already taken. Try a different @username or sign in.');
     } else if (code === 'auth/weak-password') {
       setError('Password must be at least 6 characters long.');
-    } else if (code === 'auth/popup-closed-by-user') {
-      setError('Google sign-in popup was closed before finishing.');
+    } else if (code === 'auth/popup-closed-by-user' || msg.toLowerCase().includes('cancel')) {
+      setError('Google sign-in was closed before finishing.');
+    } else if (
+      msg.includes('google-services.json') ||
+      msg.includes('default_web_client_id') ||
+      msg.includes('No credentials available') ||
+      msg.includes('10:')
+    ) {
+      setError(
+        'Native Google Sign-In needs google-services.json and your APK SHA-1 added in Firebase Console for kowshik.rocket. You can sign in with username/password right now.',
+      );
     } else if (code === 'auth/too-many-requests') {
       setError('Too many attempts. Please wait a moment and try again.');
     } else {
