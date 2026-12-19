@@ -91,7 +91,7 @@ export function FriendsScreen({
           <ArrowLeft size={20} />
         </button>
         <h1 className="text-lg font-extrabold" style={{ color: 'var(--rk-text)' }}>
-          Friends & Orbit
+          Find Friends
         </h1>
       </header>
 
@@ -259,12 +259,25 @@ export function FriendsScreen({
           )}
         </section>
 
-        {/* Discover */}
-        {discover.length > 0 ? (
-          <section className="space-y-2.5">
-            <h2 className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rk-text-muted)' }}>
-              Discover Orbit
-            </h2>
+        {/* All Other People on Rocket */}
+        <section className="space-y-2.5">
+          <h2 className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rk-text-muted)' }}>
+            People on Rocket ({discover.length})
+          </h2>
+          {discover.length === 0 ? (
+            <div
+              className="rounded-2xl border p-5 text-center text-xs"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border-subtle)',
+                color: 'var(--rk-text-secondary)',
+              }}
+            >
+              {clean
+                ? `No people found matching "${query.trim()}".`
+                : 'No other people on Rocket yet — once others sign up, they will appear right here.'}
+            </div>
+          ) : (
             <div className="space-y-2">
               {discover.map((person) => {
                 const isPrivate = person.accountPrivacy === 'private';
@@ -311,7 +324,7 @@ export function FriendsScreen({
                           </span>
                         </div>
                         <div className="text-xs truncate" style={{ color: 'var(--rk-text-secondary)' }}>
-                          @{person.username} · {person.bio}
+                          @{person.username}{person.bio ? ` · ${person.bio}` : ''}
                         </div>
                       </div>
                     </button>
@@ -343,8 +356,8 @@ export function FriendsScreen({
                 );
               })}
             </div>
-          </section>
-        ) : null}
+          )}
+        </section>
       </div>
     </div>
   );

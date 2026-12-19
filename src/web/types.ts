@@ -57,6 +57,11 @@ export interface Story {
   viewedByMe?: boolean;
 }
 
+export interface StoryViewer {
+  viewerUid: string;
+  viewedAt: number;
+}
+
 export interface ReplyPreview {
   messageId: string;
   senderName: string;
@@ -317,6 +322,21 @@ export interface IncomingGameInvite {
   gameType: GameType;
   title: string;
   hostName: string;
+}
+
+export type DirectCallKind = 'voice' | 'video';
+export type DirectCallStatus = 'outgoing' | 'incoming' | 'connecting' | 'connected';
+
+export interface ActiveDirectCall {
+  callId: string;
+  kind: DirectCallKind;
+  status: DirectCallStatus;
+  peerUid: string;
+  peerName: string;
+  peerPhotoUrl: string | null;
+  isCaller: boolean;
+  startedAt: number;
+  connectedAt: number | null;
 }
 
 export interface GameMeta {

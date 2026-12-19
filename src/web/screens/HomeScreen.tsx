@@ -1,9 +1,21 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Heart, Plus, Send, Sparkles, Star } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  Heart,
+  MessageCircle,
+  Plus,
+  Send,
+  Sparkles,
+  Star,
+  Trash2,
+} from 'lucide-react';
 import { useRocket } from '../store';
-import { formatRelativeTime, Story, StoryTheme, StoryTier } from '../types';
+import { formatRelativeTime, Story, StoryTheme, StoryTier, StoryViewer } from '../types';
 import { PostCard } from '../components/PostCard';
 import { ModalShell, RocketAvatar, RocketBrand } from '../components/ui';
+import { PWAInstallButton } from '../components/PWAUI';
 
 const STORY_THEMES: Record<StoryTheme, { label: string; gradient: string }> = {
   classic: {
@@ -43,19 +55,55 @@ export function HomeScreen({
     posts,
     stories,
     createStory,
+    deleteStory,
     markStoryViewed,
+    subscribeStoryViewers,
     sendDirectMessage,
     openOrCreateConversation,
     showToast,
   } = useRocket();
 
   const topRef = useRef<HTMLDivElement>(null);
+  const storyDragStartYRef = useRef<number | null>(null);
+  const storyDragYRef = useRef(0);
+  const sheetDragStartYRef = useRef<number | null>(null);
+  const sheetDragYRef = useRef(0);
+  const viewersListRef = useRef<HTMLDivElement>(null);
   const [activeStory, setActiveStory] = useState<Story | null>(null);
+  const [confirmDeleteStory, setConfirmDeleteStory] = useState(false);
+  const [viewersOpen, setViewersOpen] = useState(false);
+  const [storyViewers, setStoryViewers] = useState<StoryViewer[]>([]);
+  const [viewersLoading, setViewersLoading] = useState(false);
+  const [storyDragY, setStoryDragY] = useState(0);
+  const [sheetDragY, setSheetDragY] = useState(0);
   const [storyReply, setStoryReply] = useState('');
   const [createStoryOpen, setCreateStoryOpen] = useState(false);
   const [storyText, setStoryText] = useState('');
   const [storyTheme, setStoryTheme] = useState<StoryTheme>('neon');
   const [storyTier, setStoryTier] = useState<StoryTier>('friends');
+
+  const isViewingOwnStory = Boolean(activeStory && activeStory.authorUid === currentUser.uid);
+  const activeStoryId = activeStory?.id || '';
+
+  useEffect(() => {
+    if (!activeStoryId || !isViewingOwnStory) {
+      setStoryViewers([]);
+      setViewersLoading(false);
+      return;
+    }
+    setViewersLoading(true);
+    const unsub = subscribeStoryViewers(
+      activeStoryId,
+      (list) => {
+        setStoryViewers(list);
+        setViewersLoading(false);
+      },
+      () => {
+        setViewersLoading(false);
+      },
+    );
+    return unsub;
+  }, [activeStoryId, isViewingOwnStory, subscribeStoryViewers]);
 
   const visibleAuthorUids = useMemo(
     () => new Set([currentUser.uid, ...friendIds]),
@@ -88,8 +136,91 @@ export function HomeScreen({
 
   const handleOpenStory = (story: Story) => {
     markStoryViewed(story.id);
+    setConfirmDeleteStory(false);
+    setViewersOpen(false);
+    setStoryDragY(0);
+    setSheetDragY(0);
     setActiveStory(story);
     setStoryReply('');
+  };
+
+  const closeStoryViewer = () => {
+    setConfirmDeleteStory(false);
+    setViewersOpen(false);
+    setStoryDragY(0);
+    setSheetDragY(0);
+    setActiveStory(null);
+  };
+
+  const handleConfirmDeleteStory = () => {
+    if (!activeStory || activeStory.authorUid !== currentUser.uid) return;
+    deleteStory(activeStory.id);
+    closeStoryViewer();
+  };
+
+  const handleStoryPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (viewersOpen) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, textarea, form, a')) return;
+    storyDragStartYRef.current = e.clientY;
+    storyDragYRef.current = 0;
+    setStoryDragY(0);
+  };
+
+  const handleStoryPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (storyDragStartYRef.current === null || viewersOpen) return;
+    const deltaY = e.clientY - storyDragStartYRef.current;
+    // Slight resistance for pulls so the interaction feels snappy and tactile
+    if (!isViewingOwnStory && deltaY < 0) {
+      storyDragYRef.current = 0;
+      setStoryDragY(0);
+      return;
+    }
+    const clamped = Math.max(-120, Math.min(180, deltaY));
+    storyDragYRef.current = clamped;
+    setStoryDragY(clamped);
+  };
+
+  const handleStoryPointerEnd = () => {
+    if (storyDragStartYRef.current === null) return;
+    const deltaY = storyDragYRef.current;
+    storyDragStartYRef.current = null;
+    storyDragYRef.current = 0;
+    setStoryDragY(0);
+    if (isViewingOwnStory && deltaY < -42) {
+      setViewersOpen(true);
+      setConfirmDeleteStory(false);
+    } else if (deltaY > 90) {
+      closeStoryViewer();
+    }
+  };
+
+  const handleSheetPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button')) return;
+    if (viewersListRef.current && viewersListRef.current.scrollTop > 0) return;
+    sheetDragStartYRef.current = e.clientY;
+    sheetDragYRef.current = 0;
+    setSheetDragY(0);
+  };
+
+  const handleSheetPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (sheetDragStartYRef.current === null) return;
+    const deltaY = e.clientY - sheetDragStartYRef.current;
+    const clamped = deltaY > 0 ? Math.min(260, deltaY) : 0;
+    sheetDragYRef.current = clamped;
+    setSheetDragY(clamped);
+  };
+
+  const handleSheetPointerEnd = () => {
+    if (sheetDragStartYRef.current === null) return;
+    const deltaY = sheetDragYRef.current;
+    sheetDragStartYRef.current = null;
+    sheetDragYRef.current = 0;
+    setSheetDragY(0);
+    if (deltaY > 48) {
+      setViewersOpen(false);
+    }
   };
 
   const handleCreateStory = (e: React.FormEvent) => {
@@ -131,6 +262,7 @@ export function HomeScreen({
         />
 
         <div className="flex items-center gap-2.5">
+          <PWAInstallButton compact />
           <button
             type="button"
             onClick={onOpenFriends}
@@ -288,30 +420,44 @@ export function HomeScreen({
       {activeStory ? (
         <div
           className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4"
-          onClick={() => setActiveStory(null)}
+          onClick={closeStoryViewer}
         >
           <div
-            className="w-full max-w-sm h-[640px] max-h-[86vh] rounded-3xl overflow-hidden flex flex-col justify-between p-5 relative shadow-2xl"
-            style={{ background: STORY_THEMES[activeStory.theme].gradient }}
+            className="w-full max-w-sm h-[640px] max-h-[86vh] rounded-3xl overflow-hidden flex flex-col justify-between p-5 relative shadow-2xl select-none"
+            style={{
+              background: STORY_THEMES[activeStory.theme].gradient,
+              transform:
+                storyDragY > 0
+                  ? `translateY(${storyDragY}px) scale(${Math.max(0.92, 1 - storyDragY / 1800)})`
+                  : storyDragY < 0
+                    ? `translateY(${storyDragY * 0.25}px)`
+                    : 'translateY(0)',
+              transition: storyDragStartYRef.current !== null ? 'none' : 'transform 220ms ease',
+              touchAction: viewersOpen ? 'auto' : 'none',
+            }}
             onClick={(e) => e.stopPropagation()}
+            onPointerDown={handleStoryPointerDown}
+            onPointerMove={handleStoryPointerMove}
+            onPointerUp={handleStoryPointerEnd}
+            onPointerCancel={handleStoryPointerEnd}
           >
             {/* Progress & Header */}
-            <div className="space-y-3">
+            <div className="space-y-3 relative z-10">
               <div className="h-1 w-full rounded-full bg-white/30 overflow-hidden">
                 <div className="h-full w-full bg-white rounded-full" />
               </div>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <RocketAvatar
                     uid={activeStory.authorUid}
                     name={users[activeStory.authorUid]?.displayName || 'Friend'}
                     size={36}
                   />
-                  <div>
-                    <div className="text-sm font-bold text-white flex items-center gap-1.5">
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-white flex items-center gap-1.5 truncate">
                       {users[activeStory.authorUid]?.displayName || 'Friend'}
                       {activeStory.tier === 'closeFriends' ? (
-                        <span className="inline-flex items-center gap-0.5 text-[10px] px-2 py-0.5 rounded-full bg-[#10B981] text-white font-bold">
+                        <span className="inline-flex items-center gap-0.5 text-[10px] px-2 py-0.5 rounded-full bg-[#10B981] text-white font-bold shrink-0">
                           <Star size={9} fill="currentColor" /> Close
                         </span>
                       ) : null}
@@ -321,28 +467,75 @@ export function HomeScreen({
                     </div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveStory(null)}
-                  className="w-8 h-8 rounded-full bg-black/30 text-white text-sm font-bold cursor-pointer"
-                >
-                  ✕
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {activeStory.authorUid === currentUser.uid ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteStory((prev) => !prev)}
+                      aria-label="Delete story"
+                      title="Delete story"
+                      className={`h-8 px-2.5 rounded-full text-xs font-semibold flex items-center gap-1 cursor-pointer transition ${
+                        confirmDeleteStory
+                          ? 'bg-[#EF4444] text-white'
+                          : 'bg-black/35 text-white hover:bg-[#EF4444]/85'
+                      }`}
+                    >
+                      <Trash2 size={14} />
+                      <span>Delete</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={closeStoryViewer}
+                    aria-label="Close story"
+                    className="w-8 h-8 rounded-full bg-black/30 text-white text-sm font-bold cursor-pointer flex items-center justify-center"
+                  >
+                    ✕
+                  </button>
+                </div>
               </div>
+              {confirmDeleteStory && activeStory.authorUid === currentUser.uid ? (
+                <div className="flex items-center justify-between gap-2 rounded-2xl bg-black/55 backdrop-blur-md border border-white/20 px-3 py-2">
+                  <span className="text-xs font-medium text-white">Delete this story?</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteStory(false)}
+                      className="px-2.5 py-1 rounded-full text-xs font-semibold text-white/85 bg-white/15 hover:bg-white/25 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmDeleteStory}
+                      className="px-3 py-1 rounded-full text-xs font-bold text-white bg-[#EF4444] hover:bg-[#DC2626] cursor-pointer"
+                    >
+                      Confirm
+                    </button>
+                  </div>
+                </div>
+              ) : null}
             </div>
 
             {/* Body */}
-            <div className="flex-1 flex items-center justify-center px-4 text-center">
+            <div className="flex-1 flex items-center justify-center px-4 text-center relative z-10">
               <p className="text-2xl font-extrabold text-white leading-snug drop-shadow">
                 {activeStory.text}
               </p>
             </div>
 
-            {/* Reply Input */}
+            {/* Reply Input or Owner Viewers Bar */}
             {activeStory.authorUid !== currentUser.uid ? (
-              <form onSubmit={handleSendStoryReply} className="flex items-center gap-2">
+              <form onSubmit={handleSendStoryReply} autoComplete="off" noValidate className="flex items-center gap-2 relative z-10">
                 <input
                   type="text"
+                  name="rocket_story_reply"
+                  autoComplete="off"
+                  aria-autocomplete="none"
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-form-type="other"
+                  enterKeyHint="send"
                   value={storyReply}
                   onChange={(e) => setStoryReply(e.target.value)}
                   placeholder={`Reply to ${users[activeStory.authorUid]?.displayName.split(' ')[0]}...`}
@@ -356,10 +549,166 @@ export function HomeScreen({
                 </button>
               </form>
             ) : (
-              <div className="text-center text-xs text-white/75">
-                Shared with {activeStory.tier === 'closeFriends' ? 'Close Friends' : 'Your Orbit'}
+              <div className="relative z-10 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setViewersOpen(true)}
+                  className="w-full rounded-2xl bg-black/35 hover:bg-black/50 backdrop-blur-md border border-white/20 px-3.5 py-2.5 flex items-center justify-between gap-2 text-white cursor-pointer transition"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {storyViewers.length > 0 ? (
+                      <div className="flex items-center -space-x-2 shrink-0">
+                        {storyViewers.slice(0, 3).map((v) => (
+                          <div
+                            key={v.viewerUid}
+                            className="rounded-full ring-2 ring-black/40"
+                          >
+                            <RocketAvatar
+                              uid={v.viewerUid}
+                              name={users[v.viewerUid]?.displayName || 'Friend'}
+                              size={24}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="w-7 h-7 rounded-full bg-white/15 flex items-center justify-center shrink-0">
+                        <Eye size={14} />
+                      </span>
+                    )}
+                    <div className="text-left min-w-0">
+                      <div className="text-xs font-bold leading-tight truncate">
+                        {viewersLoading
+                          ? 'Loading views...'
+                          : storyViewers.length === 0
+                            ? 'No views yet'
+                            : `Seen by ${storyViewers.length}`}
+                      </div>
+                      <div className="text-[10px] text-white/70 leading-tight">
+                        Swipe up or tap to view
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronUp size={18} className="text-white/85 shrink-0" />
+                </button>
+                <div className="text-center text-[11px] text-white/70">
+                  Shared with {activeStory.tier === 'closeFriends' ? 'Close Friends' : 'Your Orbit'}
+                </div>
               </div>
             )}
+
+            {/* Instagram-style Slide-Up Story Viewers Drawer */}
+            {isViewingOwnStory && viewersOpen ? (
+              <div
+                className="absolute inset-0 z-20 bg-black/45 flex flex-col justify-end"
+                onClick={() => setViewersOpen(false)}
+              >
+                <div
+                  className="bg-[#0F1320] text-white rounded-t-3xl border-t border-white/15 max-h-[68%] flex flex-col shadow-2xl"
+                  style={{
+                    transform: sheetDragY > 0 ? `translateY(${sheetDragY}px)` : 'translateY(0)',
+                    transition: sheetDragStartYRef.current !== null ? 'none' : 'transform 220ms ease',
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {/* Drag Handle + Header */}
+                  <div
+                    className="px-4 pt-2.5 pb-3 border-b border-white/10 shrink-0 cursor-grab active:cursor-grabbing"
+                    style={{ touchAction: 'none' }}
+                    onPointerDown={handleSheetPointerDown}
+                    onPointerMove={handleSheetPointerMove}
+                    onPointerUp={handleSheetPointerEnd}
+                    onPointerCancel={handleSheetPointerEnd}
+                  >
+                    <div className="w-10 h-1 rounded-full bg-white/30 mx-auto mb-3" />
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center">
+                          <Eye size={16} />
+                        </span>
+                        <div>
+                          <div className="text-sm font-bold leading-tight">
+                            {storyViewers.length}{' '}
+                            {storyViewers.length === 1 ? 'Viewer' : 'Viewers'}
+                          </div>
+                          <div className="text-[11px] text-white/60 leading-tight">
+                            Swipe down to close
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setViewersOpen(false)}
+                        aria-label="Close viewers"
+                        className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronDown size={16} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Viewer List */}
+                  <div
+                    ref={viewersListRef}
+                    className="overflow-y-auto px-4 py-3 space-y-2.5 min-h-[140px]"
+                    style={{ touchAction: 'pan-y' }}
+                  >
+                    {viewersLoading ? (
+                      <div className="py-8 text-center text-xs text-white/60">
+                        Loading viewers...
+                      </div>
+                    ) : storyViewers.length === 0 ? (
+                      <div className="py-8 text-center space-y-1.5">
+                        <div className="w-10 h-10 rounded-full bg-white/10 mx-auto flex items-center justify-center text-white/70">
+                          <Eye size={18} />
+                        </div>
+                        <div className="text-sm font-semibold text-white">No views yet</div>
+                        <div className="text-xs text-white/55">
+                          People who watch your story will appear here.
+                        </div>
+                      </div>
+                    ) : (
+                      storyViewers.map((viewer) => {
+                        const profile = users[viewer.viewerUid];
+                        const name = profile?.displayName || 'Rocket User';
+                        const username = profile?.username || '';
+                        return (
+                          <div
+                            key={viewer.viewerUid}
+                            className="flex items-center justify-between gap-3 py-1"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <RocketAvatar uid={viewer.viewerUid} name={name} size={40} />
+                              <div className="min-w-0">
+                                <div className="text-sm font-bold text-white truncate">
+                                  {name}
+                                </div>
+                                <div className="text-[11px] text-white/60 truncate">
+                                  {username ? `@${username} · ` : ''}
+                                  {formatRelativeTime(viewer.viewedAt)}
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                closeStoryViewer();
+                                onOpenDirectChat(viewer.viewerUid);
+                              }}
+                              aria-label={`Message ${name}`}
+                              title={`Message ${name}`}
+                              className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                            >
+                              <MessageCircle size={15} />
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}

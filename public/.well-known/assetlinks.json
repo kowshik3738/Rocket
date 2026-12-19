@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "kowshik.rocket",
+      "sha256_cert_fingerprints": [
+        "72:CB:12:A4:0D:CD:75:89:42:CD:01:DA:05:D6:99:CE:6B:1F:A3:8F:26:A3:29:93:F0:99:8D:1D:42:B5:F6:19"
+      ]
+    }
+  }
+]

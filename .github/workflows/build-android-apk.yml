@@ -1,0 +1,118 @@
+name: Build Rocket Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'Rocket backend URL for live calls, games & uploads (optional if VITE_SERVER_URL secret is set)'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'capacitor.config.ts'
+      - 'package.json'
+      - '.github/workflows/build-android-apk.yml'
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web app
+        env:
+          VITE_SERVER_URL: ${{ github.event.inputs.server_url || secrets.VITE_SERVER_URL || '' }}
+        run: npm run build
+
+      - name: Add Android platform if missing
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+
+      - name: Patch AndroidManifest.xml with native permissions
+        run: |
+          node -e '
+            const fs = require("fs");
+            const file = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(file, "utf8");
+            const perms = [
+              "android.permission.INTERNET",
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.READ_MEDIA_IMAGES",
+              "android.permission.READ_MEDIA_VIDEO",
+              "android.permission.READ_MEDIA_AUDIO",
+              "android.permission.POST_NOTIFICATIONS",
+            ];
+            for (const p of perms) {
+              const tag = `<uses-permission android:name="${p}" />`;
+              if (!xml.includes(p)) {
+                xml = xml.replace("<application", `    ${tag}\n    <application`);
+              }
+            }
+            if (!xml.includes("android.hardware.camera")) {
+              xml = xml.replace(
+                "<application",
+                `    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n    <application`
+              );
+            }
+            xml = xml.replace(/android:windowSoftInputMode="[^"]*"/, `android:windowSoftInputMode="adjustResize"`);
+            if (!xml.includes("windowSoftInputMode")) {
+              xml = xml.replace(
+                "android:name=\".MainActivity\"",
+                `android:name=".MainActivity"\n            android:windowSoftInputMode="adjustResize"`
+              );
+            }
+            fs.writeFileSync(file, xml, "utf8");
+          '
+
+      - name: Copy Rocket app icon into Android mipmaps
+        run: |
+          if command -v convert >/dev/null 2>&1 || (sudo apt-get update -y && sudo apt-get install -y imagemagick); then
+            SRC="public/pwa-512x512.png"
+            for entry in "mdpi:48" "hdpi:72" "xhdpi:96" "xxhdpi:144" "xxxhdpi:192"; do
+              DIR="android/app/src/main/res/mipmap-${entry%%:*}"
+              SIZE="${entry##*:}"
+              mkdir -p "$DIR"
+              convert "$SRC" -resize "${SIZE}x${SIZE}" "$DIR/ic_launcher.png"
+              convert "$SRC" -resize "${SIZE}x${SIZE}" "$DIR/ic_launcher_round.png"
+              convert "$SRC" -resize "${SIZE}x${SIZE}" "$DIR/ic_launcher_foreground.png"
+            done
+          fi
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Rocket APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rocket-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

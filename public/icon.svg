@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F1426" />
+      <stop offset="55%" stop-color="#080A11" />
+      <stop offset="100%" stop-color="#17102E" />
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7052FF" />
+      <stop offset="60%" stop-color="#8B5CF6" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="flame" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#F97316" />
+      <stop offset="100%" stop-color="#EC4899" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <circle cx="256" cy="256" r="176" fill="none" stroke="url(#accent)" stroke-width="10" stroke-opacity="0.28" />
+  <circle cx="384" cy="136" r="10" fill="#38BDF8" opacity="0.9" />
+  <circle cx="122" cy="166" r="7" fill="#A78BFA" opacity="0.7" />
+  <circle cx="390" cy="368" r="6" fill="#7052FF" opacity="0.8" />
+  <!-- Rocket tilted 45deg -->
+  <g transform="translate(256, 256) rotate(45) translate(0, -10)">
+    <!-- Flame -->
+    <path d="M-24 88 C-18 140, 0 162, 0 162 C0 162, 18 140, 24 88 Z" fill="url(#flame)" />
+    <path d="M-12 88 C-9 120, 0 134, 0 134 C0 134, 9 120, 12 88 Z" fill="#FEF08A" />
+    <!-- Fins -->
+    <path d="M-44 36 L-84 90 L-44 82 Z" fill="url(#accent)" />
+    <path d="M44 36 L84 90 L44 82 Z" fill="url(#accent)" />
+    <!-- Body -->
+    <path d="M0 -138 C52 -92, 54 -14, 46 84 L-46 84 C-54 -14, -52 -92, 0 -138 Z" fill="#F8FAFC" />
+    <!-- Nose tip -->
+    <path d="M0 -138 C28 -113, 39 -83, 44 -58 L-44 -58 C-39 -83, -28 -113, 0 -138 Z" fill="url(#accent)" />
+    <!-- Window -->
+    <circle cx="0" cy="-6" r="24" fill="#0F172A" />
+    <circle cx="0" cy="-6" r="17" fill="#38BDF8" />
+    <circle cx="-6" cy="-12" r="5" fill="#E0F2FE" />
+    <!-- Bottom nozzle -->
+    <rect x="-28" y="84" width="56" height="14" rx="5" fill="#334155" />
+  </g>
+</svg>

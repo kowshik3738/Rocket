@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Home, MessageCircle, PlayCircle, Plus, Sparkles, User } from 'lucide-react';
+import { Home, MessageCircle, PlayCircle, Plus, Sparkles, User, Users } from 'lucide-react';
 import { RocketProvider, useRocket } from './store';
 import { TogetherProvider, useTogether } from './together-client';
 import { TabId } from './types';
@@ -12,10 +12,19 @@ import { FriendsScreen } from './screens/FriendsScreen';
 import { UserProfileScreen } from './screens/UserProfileScreen';
 import { AuthScreen } from './screens/AuthScreen';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { CallOverlay } from './components/CallOverlay';
+import { OfflineIndicator } from './components/PWAUI';
 import { RocketBrand } from './components/ui';
 
 function RocketShell() {
-  const { authReady, currentUser, signedIn, toastMessage, openOrCreateConversation } = useRocket();
+  const {
+    authReady,
+    currentUser,
+    signedIn,
+    toastMessage,
+    incomingRequestIds,
+    openOrCreateConversation,
+  } = useRocket();
   const {
     activeRoom,
     incomingInvite,
@@ -30,6 +39,10 @@ function RocketShell() {
   const [showFriends, setShowFriends] = useState(false);
   const [viewingUserUid, setViewingUserUid] = useState<string | null>(null);
   const [pendingChat, setPendingChat] = useState<{ id: string; isGroup: boolean } | null>(null);
+  const [chatThreadOpen, setChatThreadOpen] = useState(false);
+
+  const hideBottomBar =
+    activeTab === 'chats' && !showFriends && !viewingUserUid && chatThreadOpen;
 
   // If a user joins a watch party or game via deep link or invite, open the Together tab automatically
   useEffect(() => {
@@ -93,6 +106,12 @@ function RocketShell() {
         className="w-full max-w-[540px] min-h-screen relative sm:border-x"
         style={{ borderColor: 'var(--rk-border-subtle)' }}
       >
+        {/* Live 1-on-1 Voice & Video Calls */}
+        <CallOverlay />
+
+        {/* Offline Connectivity Indicator */}
+        <OfflineIndicator />
+
         {/* Real-time Incoming Watch Party Invite Banner */}
         {incomingInvite ? (
           <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-[460px] rounded-2xl border p-3.5 shadow-2xl flex items-center justify-between gap-3 bg-[#111625] border-[#7052FF]/50">
@@ -185,6 +204,7 @@ function RocketShell() {
           <ChatsScreen
             initialActiveChat={pendingChat}
             onClearInitialChat={() => setPendingChat(null)}
+            onActiveChatChange={setChatThreadOpen}
             onOpenFriends={() => setShowFriends(true)}
             onOpenProfile={() => setActiveTab('profile')}
             onJoinWatchParty={handleJoinPartyFromChat}
@@ -203,10 +223,11 @@ function RocketShell() {
           </div>
         ) : null}
 
-        {/* Floating Bottom Tab Bar (matching src/components/app-tabs.tsx) */}
+        {/* Floating Bottom Tab Bar (hidden while inside a chat thread) */}
+        {!hideBottomBar ? (
         <nav
           aria-label="Primary navigation"
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-[92%] max-w-[480px] h-16 rounded-3xl border backdrop-blur-md flex items-center justify-around px-2 shadow-2xl"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-[94%] max-w-[500px] h-16 rounded-3xl border backdrop-blur-md flex items-center justify-around px-1.5 shadow-2xl"
           style={{
             backgroundColor: 'var(--rk-dock-bg)',
             borderColor: 'var(--rk-dock-border)',
@@ -217,12 +238,16 @@ function RocketShell() {
               { id: 'home', label: 'Home', icon: Home },
               { id: 'together', label: 'Together', icon: PlayCircle },
               { id: 'create', label: 'Post', icon: Plus, isCenter: true },
+              { id: 'friends', label: 'Find', icon: Users, isFriends: true },
               { id: 'chats', label: 'Chats', icon: MessageCircle },
               { id: 'profile', label: 'Profile', icon: User },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
-            const focused = !showFriends && !viewingUserUid && activeTab === item.id;
+            const isFriendsItem = 'isFriends' in item && item.isFriends;
+            const focused = isFriendsItem
+              ? showFriends && !viewingUserUid
+              : !showFriends && !viewingUserUid && activeTab === item.id;
 
             if ('isCenter' in item && item.isCenter) {
               return (
@@ -235,13 +260,13 @@ function RocketShell() {
                     setActiveTab('create');
                   }}
                   aria-label="Create Post"
-                  className="w-11 h-11 rounded-full flex items-center justify-center text-white border border-white/20 shadow-lg cursor-pointer transition-transform active:scale-90"
+                  className="w-11 h-11 rounded-full shrink-0 mx-0.5 flex items-center justify-center text-white border border-white/20 shadow-lg cursor-pointer transition-transform active:scale-90"
                   style={{
                     backgroundColor: 'var(--rk-accent)',
                     boxShadow: '0 4px 16px rgba(112, 82, 255, 0.45)',
                   }}
                 >
-                  <Icon size={24} strokeWidth={2.5} />
+                  <Icon size={23} strokeWidth={2.5} />
                 </button>
               );
             }
@@ -251,21 +276,35 @@ function RocketShell() {
                 key={item.id}
                 type="button"
                 onClick={() => {
-                  setShowFriends(false);
                   setViewingUserUid(null);
-                  setActiveTab(item.id);
+                  if (item.id === 'friends') {
+                    setShowFriends(true);
+                  } else {
+                    setShowFriends(false);
+                    setActiveTab(item.id);
+                  }
                 }}
-                aria-label={item.label}
-                className="flex-1 flex flex-col items-center justify-center h-full cursor-pointer transition-transform active:scale-90"
+                aria-label={isFriendsItem ? 'Find Friends' : item.label}
+                className="flex-1 min-w-0 flex flex-col items-center justify-center h-full cursor-pointer transition-transform active:scale-90"
               >
-                <Icon
-                  size={21}
-                  style={{
-                    color: focused ? 'var(--rk-accent)' : 'var(--rk-text-secondary)',
-                  }}
-                />
+                <span className="relative flex items-center justify-center">
+                  <Icon
+                    size={20}
+                    style={{
+                      color: focused ? 'var(--rk-accent)' : 'var(--rk-text-secondary)',
+                    }}
+                  />
+                  {isFriendsItem && incomingRequestIds.length > 0 ? (
+                    <span
+                      className="absolute -top-1 -right-2 min-w-[14px] h-[14px] px-1 rounded-full text-[9px] font-bold text-white flex items-center justify-center"
+                      style={{ backgroundColor: 'var(--rk-highlight)' }}
+                    >
+                      {incomingRequestIds.length}
+                    </span>
+                  ) : null}
+                </span>
                 <span
-                  className="text-[10px] mt-0.5"
+                  className="text-[10px] mt-0.5 truncate max-w-full"
                   style={{
                     color: focused ? 'var(--rk-accent)' : 'var(--rk-text-secondary)',
                     fontWeight: focused ? 700 : 500,
@@ -283,6 +322,7 @@ function RocketShell() {
             );
           })}
         </nav>
+        ) : null}
       </main>
     </div>
   );

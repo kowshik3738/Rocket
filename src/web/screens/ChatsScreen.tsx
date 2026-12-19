@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
@@ -28,8 +28,10 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import { apiUrl } from '../config';
 import { getIdTokenOrNull } from '../firebase';
 import { useRocket } from '../store';
+import { useTogether } from '../together-client';
 import {
   ChatAttachment,
   ChatMessage,
@@ -83,7 +85,7 @@ async function uploadChatFile(
   }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/chats/upload');
+    xhr.open('POST', apiUrl('/api/chats/upload'));
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
     xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'attachment'));
@@ -97,7 +99,14 @@ async function uploadChatFile(
         try {
           const parsed = JSON.parse(xhr.responseText) as ChatAttachment;
           if (parsed && parsed.url) {
-            resolve(parsed);
+            resolve({
+              ...parsed,
+              url: parsed.url.startsWith('/') ? apiUrl(parsed.url) : parsed.url,
+              downloadUrl:
+                parsed.downloadUrl && parsed.downloadUrl.startsWith('/')
+                  ? apiUrl(parsed.downloadUrl)
+                  : parsed.downloadUrl,
+            });
             return;
           }
         } catch {
@@ -121,12 +130,14 @@ async function uploadChatFile(
 export function ChatsScreen({
   initialActiveChat,
   onClearInitialChat,
+  onActiveChatChange,
   onOpenFriends,
   onOpenProfile,
   onJoinWatchParty,
 }: {
   initialActiveChat: { id: string; isGroup: boolean } | null;
   onClearInitialChat: () => void;
+  onActiveChatChange?: (open: boolean) => void;
   onOpenFriends: () => void;
   onOpenProfile: () => void;
   onJoinWatchParty?: (roomId: string, code: string) => void;
@@ -152,6 +163,7 @@ export function ChatsScreen({
   const [activeFilter, setActiveFilter] = useState<FilterType>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [showArchivedView, setShowArchivedView] = useState(false);
+  const { startCall } = useTogether();
   const [activeChat, setActiveChat] = useState<{ id: string; isGroup: boolean } | null>(
     initialActiveChat,
   );
@@ -159,8 +171,12 @@ export function ChatsScreen({
 
   useEffect(() => {
     setActiveChatTarget(activeChat);
-    return () => setActiveChatTarget(null);
-  }, [activeChat, setActiveChatTarget]);
+    onActiveChatChange?.(Boolean(activeChat));
+    return () => {
+      setActiveChatTarget(null);
+      onActiveChatChange?.(false);
+    };
+  }, [activeChat, setActiveChatTarget, onActiveChatChange]);
 
   // Create group modal
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
@@ -177,7 +193,134 @@ export function ChatsScreen({
   const [uploadProgress, setUploadProgress] = useState(0);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
+  const [viewportBox, setViewportBox] = useState<{ top: number; height: number; keyboardOpen: boolean }>(() => ({
+    top: 0,
+    height: typeof window !== 'undefined' ? window.innerHeight : 700,
+    keyboardOpen: false,
+  }));
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const messagesScrollRef = useRef<HTMLDivElement>(null);
+  const messagesContentRef = useRef<HTMLDivElement>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const forceScrollBottomRef = useRef(true);
+  const isNearBottomRef = useRef(true);
+
+  const scrollMessagesToBottom = (behavior: ScrollBehavior = 'auto') => {
+    const scroller = messagesScrollRef.current;
+    if (!scroller) return;
+    if (behavior === 'smooth') {
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+    } else {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  };
+
+  const keepComposerFocused = () => {
+    const el = composerRef.current;
+    if (!el || el.disabled) return;
+    el.focus({ preventScroll: true });
+    window.requestAnimationFrame(() => {
+      if (document.activeElement !== el && !el.disabled) {
+        el.focus({ preventScroll: true });
+      }
+    });
+  };
+
+  // Sync open chat layout to the visual viewport so mobile keyboard keeps header + latest messages + composer aligned (Instagram-style)
+  useEffect(() => {
+    if (!activeChat) return;
+
+    const prevOverflow = document.body.style.overflow;
+    const prevOverscroll = document.body.style.overscrollBehavior;
+    document.body.style.overflow = 'hidden';
+    document.body.style.overscrollBehavior = 'none';
+
+    const updateViewport = () => {
+      const vv = window.visualViewport;
+      const layoutHeight = window.innerHeight;
+      if (vv) {
+        const nextHeight = Math.round(vv.height);
+        const nextTop = Math.round(vv.offsetTop);
+        const keyboardOpen = layoutHeight - nextHeight > 110;
+        setViewportBox({ top: nextTop, height: nextHeight, keyboardOpen });
+      } else {
+        setViewportBox({ top: 0, height: layoutHeight, keyboardOpen: false });
+      }
+      window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
+    };
+
+    updateViewport();
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', updateViewport);
+    vv?.addEventListener('scroll', updateViewport);
+    window.addEventListener('resize', updateViewport);
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.body.style.overscrollBehavior = prevOverscroll;
+      vv?.removeEventListener('resize', updateViewport);
+      vv?.removeEventListener('scroll', updateViewport);
+      window.removeEventListener('resize', updateViewport);
+    };
+  }, [activeChat]);
+
+  const activeThreadMessages = useMemo(() => {
+    if (!activeChat) return [];
+    if (activeChat.isGroup) {
+      return groups.find((g) => g.id === activeChat.id)?.messages || [];
+    }
+    return conversations.find((c) => c.id === activeChat.id)?.messages || [];
+  }, [activeChat, groups, conversations]);
+
+  const activeLastMessage =
+    activeThreadMessages.length > 0
+      ? activeThreadMessages[activeThreadMessages.length - 1]
+      : null;
+  const activeLastMessageKey = activeLastMessage
+    ? `${activeThreadMessages.length}:${activeLastMessage.id}:${activeLastMessage.senderId}`
+    : `${activeThreadMessages.length}`;
+
+  useLayoutEffect(() => {
+    if (!activeChat) return;
+    forceScrollBottomRef.current = true;
+    isNearBottomRef.current = true;
+    scrollMessagesToBottom('auto');
+    const raf = window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeChat?.id, activeChat?.isGroup]);
+
+  useLayoutEffect(() => {
+    if (!activeChat || activeThreadMessages.length === 0) return;
+    const isFromMe = activeLastMessage?.senderId === currentUser.uid;
+    if (isFromMe || forceScrollBottomRef.current || isNearBottomRef.current) {
+      forceScrollBottomRef.current = false;
+      scrollMessagesToBottom('auto');
+      const raf = window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
+      const timer = window.setTimeout(() => scrollMessagesToBottom('auto'), 80);
+      return () => {
+        window.cancelAnimationFrame(raf);
+        window.clearTimeout(timer);
+      };
+    }
+  }, [activeChat?.id, activeLastMessageKey, activeLastMessage?.senderId, currentUser.uid]);
+
+  // Keep latest messages pinned above composer whenever images load, bubbles resize, or keyboard shrinks container
+  useEffect(() => {
+    if (!activeChat || typeof ResizeObserver === 'undefined') return;
+    const content = messagesContentRef.current;
+    const scroller = messagesScrollRef.current;
+    if (!content || !scroller) return;
+
+    const ro = new ResizeObserver(() => {
+      if (forceScrollBottomRef.current || isNearBottomRef.current) {
+        scrollMessagesToBottom('auto');
+      }
+    });
+    ro.observe(content);
+    ro.observe(scroller);
+    return () => ro.disconnect();
+  }, [activeChat?.id, activeChat?.isGroup]);
 
   // Voice note recorder state
   const [isRecording, setIsRecording] = useState(false);
@@ -360,8 +503,8 @@ export function ChatsScreen({
       }
     };
 
-    const handleSend = async (e: React.FormEvent) => {
-      e.preventDefault();
+    const handleSend = async (e?: React.FormEvent) => {
+      e?.preventDefault();
       if (uploadingFiles) return;
       const hasText = Boolean(draft.trim());
       const hasFiles = pendingFiles.length > 0;
@@ -370,9 +513,18 @@ export function ChatsScreen({
       const sendFn = activeChat.isGroup ? sendGroupMessage : sendDirectMessage;
 
       if (!hasFiles) {
+        forceScrollBottomRef.current = true;
+        isNearBottomRef.current = true;
         sendFn(activeChat.id, draft, { replyTo });
         setDraft('');
         setReplyTo(null);
+        if (composerRef.current) {
+          composerRef.current.style.height = '40px';
+        }
+        keepComposerFocused();
+        scrollMessagesToBottom('auto');
+        window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
+        window.setTimeout(() => scrollMessagesToBottom('auto'), 80);
         return;
       }
 
@@ -394,9 +546,18 @@ export function ChatsScreen({
             replyTo: i === 0 ? currentReply : null,
           });
         }
+        forceScrollBottomRef.current = true;
+        isNearBottomRef.current = true;
         setDraft('');
         setPendingFiles([]);
         setReplyTo(null);
+        if (composerRef.current) {
+          composerRef.current.style.height = '40px';
+        }
+        keepComposerFocused();
+        scrollMessagesToBottom('auto');
+        window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
+        window.setTimeout(() => scrollMessagesToBottom('auto'), 80);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to send file.');
       } finally {
@@ -613,7 +774,13 @@ export function ChatsScreen({
 
     return (
       <div
-        className="flex flex-col h-[calc(100vh-84px)] relative"
+        className="fixed left-1/2 -translate-x-1/2 w-full max-w-[540px] z-20 flex flex-col sm:border-x overflow-hidden"
+        style={{
+          top: `${viewportBox.top}px`,
+          height: `${viewportBox.height}px`,
+          backgroundColor: 'var(--rk-bg)',
+          borderColor: 'var(--rk-border-subtle)',
+        }}
         onDragOver={(e) => {
           e.preventDefault();
           if (!isDraggingFile) setIsDraggingFile(true);
@@ -686,9 +853,18 @@ export function ChatsScreen({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() =>
-                showToast('Voice calls require the Rocket native mobile app (WebRTC).')
-              }
+              onClick={() => {
+                if (grp || !otherUser) {
+                  showToast('Group calls are coming soon — open a direct chat to call.');
+                  return;
+                }
+                void startCall({
+                  peerUid: otherUser.uid,
+                  peerName: otherUser.displayName,
+                  peerPhotoUrl: otherUser.photoUrl,
+                  kind: 'voice',
+                });
+              }}
               className="w-9 h-9 rounded-full flex items-center justify-center cursor-pointer"
               style={{
                 backgroundColor: 'var(--rk-surface-secondary)',
@@ -700,9 +876,18 @@ export function ChatsScreen({
             </button>
             <button
               type="button"
-              onClick={() =>
-                showToast('Video calls require the Rocket native mobile app (WebRTC).')
-              }
+              onClick={() => {
+                if (grp || !otherUser) {
+                  showToast('Group calls are coming soon — open a direct chat to call.');
+                  return;
+                }
+                void startCall({
+                  peerUid: otherUser.uid,
+                  peerName: otherUser.displayName,
+                  peerPhotoUrl: otherUser.photoUrl,
+                  kind: 'video',
+                });
+              }}
               className="w-9 h-9 rounded-full flex items-center justify-center cursor-pointer"
               style={{
                 backgroundColor: 'var(--rk-surface-secondary)',
@@ -716,7 +901,16 @@ export function ChatsScreen({
         </header>
 
         {/* Messages */}
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3">
+        <div
+          ref={messagesScrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+            isNearBottomRef.current = distanceFromBottom < 180;
+          }}
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-4 pb-3"
+        >
+          <div ref={messagesContentRef} className="space-y-3">
           {messages.length === 0 ? (
             <div className="text-center py-16 text-sm" style={{ color: 'var(--rk-text-muted)' }}>
               Say hello to start your conversation with {title}.
@@ -1090,6 +1284,8 @@ export function ChatsScreen({
               );
             })
           )}
+          <div ref={messagesEndRef} />
+          </div>
         </div>
 
         {/* Reply Banner */}
@@ -1265,10 +1461,15 @@ export function ChatsScreen({
         ) : (
           <form
             onSubmit={(e) => void handleSend(e)}
-            className="flex items-center gap-2 px-3 py-3 border-t shrink-0"
+            autoComplete="off"
+            noValidate
+            className="flex items-end gap-2 px-3 pt-2.5 border-t shrink-0"
             style={{
               backgroundColor: 'var(--rk-surface)',
               borderColor: 'var(--rk-border-subtle)',
+              paddingBottom: viewportBox.keyboardOpen
+                ? '10px'
+                : 'max(10px, env(safe-area-inset-bottom))',
             }}
           >
             <input
@@ -1282,7 +1483,7 @@ export function ChatsScreen({
               type="button"
               disabled={uploadingFiles || sendingVoice}
               onClick={() => fileInputRef.current?.click()}
-              className="w-10 h-10 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-40"
+              className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--rk-surface-secondary)',
                 color: 'var(--rk-text-secondary)',
@@ -1293,31 +1494,66 @@ export function ChatsScreen({
               <Paperclip size={18} />
             </button>
 
-            <input
-              type="text"
+            <textarea
+              ref={composerRef}
+              rows={1}
+              name="rocket_chat_draft"
+              id="rocket_chat_draft"
+              autoComplete="off"
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              spellCheck={true}
+              aria-autocomplete="none"
+              enterKeyHint="send"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-form-type="other"
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                e.target.style.height = '40px';
+                e.target.style.height = `${Math.min(112, Math.max(40, e.target.scrollHeight))}px`;
+                if (isNearBottomRef.current) {
+                  window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
+                }
+              }}
+              onFocus={() => {
+                forceScrollBottomRef.current = true;
+                scrollMessagesToBottom('auto');
+                window.setTimeout(() => scrollMessagesToBottom('auto'), 100);
+                window.setTimeout(() => scrollMessagesToBottom('auto'), 280);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
               disabled={sendingVoice}
               placeholder={
                 sendingVoice
                   ? 'Sending voice message...'
                   : pendingFiles.length > 0
                     ? 'Add a caption (optional)...'
-                    : 'Message, attach file, or tap mic...'
+                    : 'Message...'
               }
-              className="flex-1 rounded-full px-4 py-2.5 text-sm border outline-none"
+              className="flex-1 min-h-[40px] max-h-[112px] rounded-2xl px-4 py-2 text-sm leading-5 border outline-none resize-none overflow-y-auto"
               style={{
                 backgroundColor: 'var(--rk-surface-secondary)',
                 borderColor: 'var(--rk-border)',
                 color: 'var(--rk-text)',
+                height: '40px',
               }}
             />
 
             {draft.trim() || pendingFiles.length > 0 ? (
               <button
-                type="submit"
+                type="button"
                 disabled={uploadingFiles || sendingVoice}
-                className="w-10 h-10 rounded-full flex items-center justify-center text-white cursor-pointer disabled:opacity-40"
+                onMouseDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => void handleSend()}
+                className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 text-white cursor-pointer disabled:opacity-40"
                 style={{ backgroundColor: 'var(--rk-accent)' }}
                 aria-label="Send"
               >
@@ -1328,7 +1564,7 @@ export function ChatsScreen({
                 type="button"
                 disabled={uploadingFiles || sendingVoice}
                 onClick={() => void startVoiceRecording()}
-                className="w-10 h-10 rounded-full flex items-center justify-center text-white cursor-pointer disabled:opacity-40 transition-transform active:scale-95"
+                className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 text-white cursor-pointer disabled:opacity-40 transition-transform active:scale-95"
                 style={{ backgroundColor: 'var(--rk-accent)' }}
                 title="Record voice message"
                 aria-label="Record voice message"
@@ -1449,7 +1685,13 @@ export function ChatsScreen({
         >
           <Search size={17} style={{ color: 'var(--rk-text-secondary)' }} />
           <input
-            type="text"
+            type="search"
+            name="rocket_search_chats"
+            autoComplete="off"
+            aria-autocomplete="none"
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-form-type="other"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search conversations..."

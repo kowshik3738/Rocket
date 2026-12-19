@@ -1,8 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { apiUrl, wsUrl } from './config';
 import { getIdTokenOrNull } from './firebase';
 import { useRocket } from './store';
 import {
+  ActiveDirectCall,
   ControllerMode,
+  DirectCallKind,
   GAME_CONFIG,
   GameRoomSummary,
   GameState,
@@ -74,12 +77,27 @@ interface TogetherContextValue {
   requestRematch: () => void;
   sendGameChat: (text: string) => void;
   inviteFriendsToGame: (uids: string[]) => void;
+  activeCall: ActiveDirectCall | null;
+  localCallStream: MediaStream | null;
+  remoteCallStream: MediaStream | null;
+  isCallMicMuted: boolean;
+  isCallCameraOff: boolean;
+  startCall: (input: { peerUid: string; peerName: string; peerPhotoUrl?: string | null; kind: DirectCallKind }) => Promise<void>;
+  acceptCall: () => Promise<void>;
+  declineCall: () => void;
+  endCall: () => void;
+  toggleCallMic: () => void;
+  toggleCallCamera: () => void;
 }
 
 const TogetherContext = createContext<TogetherContextValue | null>(null);
 
 const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+  ],
 };
 
 export function TogetherProvider({ children }: { children: React.ReactNode }) {
@@ -96,6 +114,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const [games, setGames] = useState<GameRoomSummary[]>([]);
   const [activeGame, setActiveGame] = useState<GameState | null>(null);
   const [incomingGameInvite, setIncomingGameInvite] = useState<IncomingGameInvite | null>(null);
+  const [activeCall, setActiveCall] = useState<ActiveDirectCall | null>(null);
+  const [localCallStream, setLocalCallStream] = useState<MediaStream | null>(null);
+  const [remoteCallStream, setRemoteCallStream] = useState<MediaStream | null>(null);
+  const [isCallMicMuted, setIsCallMicMuted] = useState(false);
+  const [isCallCameraOff, setIsCallCameraOff] = useState(false);
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
   const [lastPlaybackActor, setLastPlaybackActor] = useState<string | null>(null);
 
@@ -121,6 +144,10 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const pendingGameCodeRef = useRef<string | null>(null);
   const activeGameIdRef = useRef<string | null>(null);
   const activeGameRef = useRef<GameState | null>(null);
+  const activeCallRef = useRef<ActiveDirectCall | null>(null);
+  const directCallPcRef = useRef<RTCPeerConnection | null>(null);
+  const directCallLocalStreamRef = useRef<MediaStream | null>(null);
+  const directCallPendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
   const currentUserRef = useRef(currentUser);
   const openOrCreateConversationRef = useRef(openOrCreateConversation);
   const sendDirectMessageRef = useRef(sendDirectMessage);
@@ -150,6 +177,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   activeRoomRef.current = activeRoom;
   activeGameIdRef.current = activeGame?.id ?? null;
   activeGameRef.current = activeGame;
+  activeCallRef.current = activeCall;
 
   // Read optional ?room=CODE or ?game=CODE deep link on initial mount
   useEffect(() => {
@@ -169,6 +197,32 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
     }
+  }, []);
+
+  const cleanupDirectCall = useCallback(() => {
+    if (directCallPcRef.current) {
+      try {
+        directCallPcRef.current.onicecandidate = null;
+        directCallPcRef.current.ontrack = null;
+        directCallPcRef.current.onconnectionstatechange = null;
+        directCallPcRef.current.close();
+      } catch {
+        // ignore
+      }
+      directCallPcRef.current = null;
+    }
+    if (directCallLocalStreamRef.current) {
+      for (const t of directCallLocalStreamRef.current.getTracks()) {
+        t.stop();
+      }
+      directCallLocalStreamRef.current = null;
+    }
+    directCallPendingCandidatesRef.current = [];
+    setLocalCallStream(null);
+    setRemoteCallStream(null);
+    setIsCallMicMuted(false);
+    setIsCallCameraOff(false);
+    setActiveCall(null);
   }, []);
 
   const cleanupAllPeers = useCallback(() => {
@@ -391,7 +445,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       const token = await getIdTokenOrNull(false);
       if (disposed || !token) return;
       try {
-        const res = await fetch('/api/together/rooms', {
+        const res = await fetch(apiUrl('/api/together/rooms'), {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok && !disposed) {
@@ -439,8 +493,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
 
     const connect = () => {
       if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/together`);
+      const ws = new WebSocket(wsUrl('/ws/together'));
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -721,6 +774,175 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
+        // ==================== 1-ON-1 DIRECT CALL WS EVENTS ====================
+        if (type === 'call:outgoing') {
+          setActiveCall({
+            callId: String(msg.callId || ''),
+            kind: msg.kind === 'video' ? 'video' : 'voice',
+            status: 'outgoing',
+            peerUid: String(msg.peerUid || ''),
+            peerName: String(msg.peerName || 'Friend'),
+            peerPhotoUrl: typeof msg.peerPhotoUrl === 'string' ? msg.peerPhotoUrl : null,
+            isCaller: true,
+            startedAt: Number(msg.startedAt) || Date.now(),
+            connectedAt: null,
+          });
+          return;
+        }
+
+        if (type === 'call:incoming') {
+          setActiveCall({
+            callId: String(msg.callId || ''),
+            kind: msg.kind === 'video' ? 'video' : 'voice',
+            status: 'incoming',
+            peerUid: String(msg.peerUid || ''),
+            peerName: String(msg.peerName || 'Friend'),
+            peerPhotoUrl: typeof msg.peerPhotoUrl === 'string' ? msg.peerPhotoUrl : null,
+            isCaller: false,
+            startedAt: Number(msg.startedAt) || Date.now(),
+            connectedAt: null,
+          });
+          return;
+        }
+
+        if (type === 'call:dismiss') {
+          const dismissId = typeof msg.callId === 'string' ? msg.callId : '';
+          if (activeCallRef.current?.callId === dismissId && activeCallRef.current.status === 'incoming') {
+            setActiveCall(null);
+          }
+          return;
+        }
+
+        if (type === 'call:accepted') {
+          const callId = String(msg.callId || '');
+          const acceptedAt = Number(msg.acceptedAt) || Date.now();
+          const cur = activeCallRef.current;
+          if (!cur || cur.callId !== callId) return;
+          setActiveCall({ ...cur, status: 'connecting', connectedAt: acceptedAt });
+
+          const pc = new RTCPeerConnection(RTC_CONFIG);
+          if (directCallPcRef.current) {
+            try {
+              directCallPcRef.current.close();
+            } catch {
+              // ignore
+            }
+          }
+          directCallPcRef.current = pc;
+          directCallPendingCandidatesRef.current = [];
+
+          const localStream = directCallLocalStreamRef.current;
+          if (localStream) {
+            for (const track of localStream.getTracks()) {
+              pc.addTrack(track, localStream);
+            }
+          }
+
+          pc.ontrack = (event) => {
+            const [remoteStream] = event.streams;
+            if (remoteStream) {
+              setRemoteCallStream(remoteStream);
+            }
+          };
+
+          pc.onicecandidate = (event) => {
+            if (event.candidate) {
+              sendWs({
+                type: 'call:signal',
+                callId,
+                signalType: 'candidate',
+                payload: event.candidate.toJSON(),
+              });
+            }
+          };
+
+          pc.onconnectionstatechange = () => {
+            if (pc.connectionState === 'connected') {
+              setActiveCall((prev) =>
+                prev && prev.callId === callId
+                  ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
+                  : prev,
+              );
+            } else if (pc.connectionState === 'failed') {
+              showToastRef.current('Call connection failed. Please try again.');
+              cleanupDirectCall();
+            }
+          };
+
+          if (cur.isCaller) {
+            void (async () => {
+              try {
+                const offer = await pc.createOffer();
+                await pc.setLocalDescription(offer);
+                sendWs({
+                  type: 'call:signal',
+                  callId,
+                  signalType: 'offer',
+                  payload: offer,
+                });
+              } catch {
+                showToastRef.current('Could not start call negotiation.');
+                cleanupDirectCall();
+              }
+            })();
+          }
+          return;
+        }
+
+        if (type === 'call:signal') {
+          const callId = String(msg.callId || '');
+          const signalType = String(msg.signalType || '');
+          const pc = directCallPcRef.current;
+          if (!pc || activeCallRef.current?.callId !== callId) return;
+
+          void (async () => {
+            try {
+              if (signalType === 'offer' && msg.payload) {
+                await pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
+                for (const c of directCallPendingCandidatesRef.current) {
+                  await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => undefined);
+                }
+                directCallPendingCandidatesRef.current = [];
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                sendWs({
+                  type: 'call:signal',
+                  callId,
+                  signalType: 'answer',
+                  payload: answer,
+                });
+              } else if (signalType === 'answer' && msg.payload) {
+                await pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
+                for (const c of directCallPendingCandidatesRef.current) {
+                  await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => undefined);
+                }
+                directCallPendingCandidatesRef.current = [];
+              } else if (signalType === 'candidate' && msg.payload) {
+                const cand = msg.payload as RTCIceCandidateInit;
+                if (pc.remoteDescription) {
+                  await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => undefined);
+                } else {
+                  directCallPendingCandidatesRef.current.push(cand);
+                }
+              }
+            } catch {
+              // ignore transient ICE errors
+            }
+          })();
+          return;
+        }
+
+        if (type === 'call:ended') {
+          const endId = typeof msg.callId === 'string' ? msg.callId : '';
+          if (!endId || !activeCallRef.current || activeCallRef.current.callId === endId) {
+            cleanupDirectCall();
+          }
+          if (typeof msg.reason === 'string' && msg.reason) {
+            showToastRef.current(msg.reason);
+          }
+          return;
+        }
+
         if (type === 'error' && typeof msg.message === 'string') {
           showToastRef.current(msg.message);
         }
@@ -730,6 +952,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         if (wsRef.current !== ws) return;
         wsAuthedRef.current = false;
         setConnected(false);
+        cleanupDirectCall();
         if (!disposed) {
           attempt += 1;
           if (attempt >= 2) {
@@ -747,13 +970,14 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       wsAuthedRef.current = false;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       cleanupAllPeersRef.current();
+      cleanupDirectCall();
       if (wsRef.current) {
         const old = wsRef.current;
         wsRef.current = null;
         old.close();
       }
     };
-  }, [signedIn, currentUser.uid, reconnectNonce, sendWs]);
+  }, [signedIn, currentUser.uid, reconnectNonce, sendWs, cleanupDirectCall]);
 
   // Re-announce updated display name / username when profile changes
   useEffect(() => {
@@ -878,7 +1102,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       }
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/together/upload');
+        xhr.open('POST', apiUrl('/api/together/upload'));
         xhr.setRequestHeader('Authorization', `Bearer ${token}`);
         const ext = file.name.split('.').pop()?.toLowerCase() || '';
         const inferredMime =
@@ -902,7 +1126,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             try {
               const parsed = JSON.parse(xhr.responseText) as { url?: string };
               if (parsed.url) {
-                resolve(parsed.url);
+                resolve(parsed.url.startsWith('/') ? apiUrl(parsed.url) : parsed.url);
                 return;
               }
             } catch {
@@ -957,7 +1181,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             return;
           }
           try {
-            const res = await fetch('/api/together/rooms', {
+            const res = await fetch(apiUrl('/api/together/rooms'), {
               method: 'POST',
               headers: {
                 Authorization: `Bearer ${token}`,
@@ -1016,7 +1240,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             return;
           }
           try {
-            const res = await fetch('/api/together/rooms/join', {
+            const res = await fetch(apiUrl('/api/together/rooms/join'), {
               method: 'POST',
               headers: {
                 Authorization: `Bearer ${token}`,
@@ -1203,6 +1427,122 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           `Invited ${uids.length} ${uids.length === 1 ? 'friend' : 'friends'} to ${label}`,
         );
       },
+      activeCall,
+      localCallStream,
+      remoteCallStream,
+      isCallMicMuted,
+      isCallCameraOff,
+      startCall: async ({ peerUid, peerName, peerPhotoUrl, kind }) => {
+        if (!wsAuthedRef.current) {
+          showToast('Still connecting to Rocket — try again in a second.');
+          return;
+        }
+        if (activeCallRef.current) {
+          showToast('You are already on another call.');
+          return;
+        }
+        if (!navigator.mediaDevices?.getUserMedia) {
+          showToast('Your browser does not support audio/video calls.');
+          return;
+        }
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+            video: kind === 'video' ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } : false,
+          });
+          directCallLocalStreamRef.current = stream;
+          setLocalCallStream(stream);
+          setIsCallMicMuted(false);
+          setIsCallCameraOff(false);
+          sendWs({
+            type: 'call:start',
+            calleeUid: peerUid,
+            calleeName: peerName,
+            calleePhotoUrl: peerPhotoUrl || null,
+            callerPhotoUrl: currentUserRef.current.photoUrl || null,
+            kind,
+          });
+        } catch {
+          showToast(
+            kind === 'video'
+              ? 'Allow camera and microphone access to place video calls.'
+              : 'Allow microphone access to place voice calls.',
+          );
+        }
+      },
+      acceptCall: async () => {
+        const cur = activeCallRef.current;
+        if (!cur || cur.status !== 'incoming') return;
+        if (!navigator.mediaDevices?.getUserMedia) {
+          showToast('Your browser does not support audio/video calls.');
+          sendWs({ type: 'call:decline', callId: cur.callId });
+          setActiveCall(null);
+          return;
+        }
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+            video: cur.kind === 'video' ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } : false,
+          });
+          directCallLocalStreamRef.current = stream;
+          setLocalCallStream(stream);
+          setIsCallMicMuted(false);
+          setIsCallCameraOff(false);
+          sendWs({ type: 'call:accept', callId: cur.callId });
+        } catch {
+          showToast(
+            cur.kind === 'video'
+              ? 'Allow camera and microphone access to answer video calls.'
+              : 'Allow microphone access to answer voice calls.',
+          );
+          sendWs({ type: 'call:decline', callId: cur.callId });
+          setActiveCall(null);
+        }
+      },
+      declineCall: () => {
+        const cur = activeCallRef.current;
+        if (cur) {
+          sendWs({ type: 'call:decline', callId: cur.callId });
+        }
+        cleanupDirectCall();
+      },
+      endCall: () => {
+        const cur = activeCallRef.current;
+        if (cur) {
+          sendWs({ type: 'call:end', callId: cur.callId });
+        }
+        cleanupDirectCall();
+      },
+      toggleCallMic: () => {
+        const stream = directCallLocalStreamRef.current;
+        if (!stream) return;
+        setIsCallMicMuted((prev) => {
+          const next = !prev;
+          for (const t of stream.getAudioTracks()) {
+            t.enabled = !next;
+          }
+          return next;
+        });
+      },
+      toggleCallCamera: () => {
+        const stream = directCallLocalStreamRef.current;
+        if (!stream) return;
+        setIsCallCameraOff((prev) => {
+          const next = !prev;
+          for (const t of stream.getVideoTracks()) {
+            t.enabled = !next;
+          }
+          return next;
+        });
+      },
     }),
     [
       connected,
@@ -1221,8 +1561,14 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       games,
       activeGame,
       incomingGameInvite,
+      activeCall,
+      localCallStream,
+      remoteCallStream,
+      isCallMicMuted,
+      isCallCameraOff,
       sendWs,
       cleanupAllPeers,
+      cleanupDirectCall,
       openOrCreateConversation,
       sendDirectMessage,
       showToast,

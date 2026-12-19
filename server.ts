@@ -192,6 +192,87 @@ const WORD_GUESS_BANK: Array<{ word: string; hint: string }> = [
 ];
 const games = new Map<string, ServerGameRoom>();
 
+type DirectCallKind = 'voice' | 'video';
+
+interface DirectCallServerState {
+  id: string;
+  kind: DirectCallKind;
+  callerUid: string;
+  callerName: string;
+  callerPhotoUrl: string | null;
+  callerSocketId: string;
+  calleeUid: string;
+  calleeName: string;
+  calleeSocketId: string | null;
+  status: 'ringing' | 'accepted';
+  createdAt: number;
+  acceptedAt: number | null;
+  ringTimer: NodeJS.Timeout | null;
+}
+
+const directCalls = new Map<string, DirectCallServerState>();
+const VALID_DIRECT_CALL_SIGNALS = new Set(['offer', 'answer', 'candidate']);
+
+function getAuthenticatedClientsByUid(uid: string): ConnectedClient[] {
+  const list: ConnectedClient[] = [];
+  for (const c of clients.values()) {
+    if (c.authenticated && c.uid === uid) list.push(c);
+  }
+  return list;
+}
+
+function findActiveCallForUid(uid: string): DirectCallServerState | null {
+  for (const call of directCalls.values()) {
+    if (call.callerUid === uid || call.calleeUid === uid) return call;
+  }
+  return null;
+}
+
+function endDirectCall(call: DirectCallServerState, reason: string, notifyAll = true) {
+  if (call.ringTimer) {
+    clearTimeout(call.ringTimer);
+    call.ringTimer = null;
+  }
+  directCalls.delete(call.id);
+  if (!notifyAll) return;
+
+  const callerClient = clients.get(call.callerSocketId);
+  if (callerClient && callerClient.authenticated) {
+    sendJson(callerClient.ws, { type: 'call:ended', callId: call.id, reason });
+  }
+  if (call.calleeSocketId) {
+    const calleeClient = clients.get(call.calleeSocketId);
+    if (calleeClient && calleeClient.authenticated) {
+      sendJson(calleeClient.ws, { type: 'call:ended', callId: call.id, reason });
+    }
+  } else {
+    for (const c of getAuthenticatedClientsByUid(call.calleeUid)) {
+      sendJson(c.ws, { type: 'call:ended', callId: call.id, reason });
+    }
+  }
+}
+
+function cleanupDirectCallsForSocket(client: ConnectedClient) {
+  for (const call of Array.from(directCalls.values())) {
+    if (call.callerSocketId === client.socketId) {
+      endDirectCall(call, call.status === 'accepted' ? 'Call ended' : 'Call cancelled');
+      continue;
+    }
+    if (call.calleeSocketId === client.socketId) {
+      endDirectCall(call, 'Call ended');
+      continue;
+    }
+    if (call.status === 'ringing' && call.calleeUid === client.uid) {
+      const remaining = getAuthenticatedClientsByUid(client.uid).filter(
+        (c) => c.socketId !== client.socketId,
+      );
+      if (remaining.length === 0) {
+        endDirectCall(call, 'User went offline');
+      }
+    }
+  }
+}
+
 interface VerifiedFirebaseUser {
   uid: string;
   email: string | null;
@@ -1252,6 +1333,27 @@ function removeClientFromCurrentGame(client: ConnectedClient) {
 
 async function startServer() {
   const app = express();
+  const extraAllowedOrigin = (process.env.ALLOWED_ORIGIN || '').trim().replace(/\/+$/, '');
+  const allowedOrigins = new Set([
+    'https://localhost',
+    'http://localhost',
+    'capacitor://localhost',
+    ...(extraAllowedOrigin ? [extraAllowedOrigin] : []),
+  ]);
+  app.use((req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type,X-File-Name');
+    }
+    if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
 
   // Upload local video for synchronized streaming to all friends in a watch room
@@ -1667,6 +1769,24 @@ async function startServer() {
   // Return JSON 404 for unknown /api/* routes instead of serving SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Serve Android Digital Asset Links explicitly (express.static ignores dotfiles by default)
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    const candidates = [
+      path.resolve(process.cwd(), 'dist', '.well-known', 'assetlinks.json'),
+      path.resolve(process.cwd(), 'public', '.well-known', 'assetlinks.json'),
+    ];
+    const found = candidates.find((p) => fs.existsSync(p));
+    if (!found) {
+      res.status(404).json({ error: 'assetlinks.json not found.' });
+      return;
+    }
+    res
+      .status(200)
+      .setHeader('Content-Type', 'application/json; charset=utf-8')
+      .setHeader('Cache-Control', 'public, max-age=3600')
+      .sendFile(found, { dotfiles: 'allow' });
   });
 
   // Mount Vite middleware in dev or static dist in production
@@ -2900,6 +3020,187 @@ export class ErrorOverlay {}
         sendGameInvites(game, client.displayName, targetUids);
         return;
       }
+
+      // ==================== 1-ON-1 DIRECT VOICE / VIDEO CALLS ====================
+      if (type === 'call:start') {
+        const calleeUid = typeof data.calleeUid === 'string' ? data.calleeUid.trim() : '';
+        const calleeName =
+          typeof data.calleeName === 'string' && data.calleeName.trim()
+            ? data.calleeName.trim().slice(0, 80)
+            : 'Friend';
+        const kind: DirectCallKind = data.kind === 'video' ? 'video' : 'voice';
+
+        if (!calleeUid || calleeUid === client.uid) {
+          sendJson(ws, { type: 'call:ended', callId: '', reason: 'Cannot call this user.' });
+          return;
+        }
+        if (findActiveCallForUid(client.uid)) {
+          sendJson(ws, { type: 'error', message: 'You are already on another call.' });
+          return;
+        }
+        if (findActiveCallForUid(calleeUid)) {
+          sendJson(ws, {
+            type: 'call:ended',
+            callId: '',
+            reason: `${calleeName} is busy on another call.`,
+          });
+          return;
+        }
+        const calleeSockets = getAuthenticatedClientsByUid(calleeUid);
+        if (calleeSockets.length === 0) {
+          sendJson(ws, {
+            type: 'call:ended',
+            callId: '',
+            reason: `${calleeName} is offline right now.`,
+          });
+          return;
+        }
+
+        const callId = `call-${crypto.randomUUID().slice(0, 12)}`;
+        const callerPhotoUrl =
+          typeof data.callerPhotoUrl === 'string' && data.callerPhotoUrl.startsWith('https://')
+            ? data.callerPhotoUrl.slice(0, 2000)
+            : null;
+        const peerPhotoUrl =
+          typeof data.calleePhotoUrl === 'string' && data.calleePhotoUrl.startsWith('https://')
+            ? data.calleePhotoUrl.slice(0, 2000)
+            : null;
+
+        const call: DirectCallServerState = {
+          id: callId,
+          kind,
+          callerUid: client.uid,
+          callerName: client.displayName,
+          callerPhotoUrl,
+          callerSocketId: client.socketId,
+          calleeUid,
+          calleeName,
+          calleeSocketId: null,
+          status: 'ringing',
+          createdAt: Date.now(),
+          acceptedAt: null,
+          ringTimer: null,
+        };
+        call.ringTimer = setTimeout(() => {
+          const active = directCalls.get(callId);
+          if (active && active.status === 'ringing') {
+            endDirectCall(active, 'No answer');
+          }
+        }, 45000);
+        directCalls.set(callId, call);
+
+        sendJson(ws, {
+          type: 'call:outgoing',
+          callId,
+          kind,
+          peerUid: calleeUid,
+          peerName: calleeName,
+          peerPhotoUrl,
+          startedAt: call.createdAt,
+        });
+        for (const target of calleeSockets) {
+          sendJson(target.ws, {
+            type: 'call:incoming',
+            callId,
+            kind,
+            peerUid: client.uid,
+            peerName: client.displayName,
+            peerPhotoUrl: callerPhotoUrl,
+            startedAt: call.createdAt,
+          });
+        }
+        return;
+      }
+
+      if (type === 'call:accept') {
+        const callId = typeof data.callId === 'string' ? data.callId : '';
+        const call = directCalls.get(callId);
+        if (!call || call.calleeUid !== client.uid || call.status !== 'ringing') {
+          sendJson(ws, { type: 'call:ended', callId, reason: 'Call is no longer available.' });
+          return;
+        }
+        if (call.ringTimer) {
+          clearTimeout(call.ringTimer);
+          call.ringTimer = null;
+        }
+        call.status = 'accepted';
+        call.calleeSocketId = client.socketId;
+        call.acceptedAt = Date.now();
+
+        const callerClient = clients.get(call.callerSocketId);
+        if (!callerClient || !callerClient.authenticated) {
+          endDirectCall(call, 'Caller disconnected');
+          return;
+        }
+
+        // Tell caller & accepting callee tab to start WebRTC negotiation
+        sendJson(callerClient.ws, {
+          type: 'call:accepted',
+          callId: call.id,
+          kind: call.kind,
+          acceptedAt: call.acceptedAt,
+        });
+        sendJson(ws, {
+          type: 'call:accepted',
+          callId: call.id,
+          kind: call.kind,
+          acceptedAt: call.acceptedAt,
+        });
+
+        // Dismiss ringing banner on any other open tabs of the callee
+        for (const other of getAuthenticatedClientsByUid(call.calleeUid)) {
+          if (other.socketId !== client.socketId) {
+            sendJson(other.ws, { type: 'call:dismiss', callId: call.id });
+          }
+        }
+        return;
+      }
+
+      if (type === 'call:decline') {
+        const callId = typeof data.callId === 'string' ? data.callId : '';
+        const call = directCalls.get(callId);
+        if (!call || call.calleeUid !== client.uid) return;
+        endDirectCall(call, 'Call declined');
+        return;
+      }
+
+      if (type === 'call:end') {
+        const callId = typeof data.callId === 'string' ? data.callId : '';
+        const call = directCalls.get(callId);
+        if (!call) {
+          sendJson(ws, { type: 'call:ended', callId, reason: 'Call ended' });
+          return;
+        }
+        if (call.callerUid !== client.uid && call.calleeUid !== client.uid) return;
+        endDirectCall(call, call.status === 'ringing' ? 'Call cancelled' : 'Call ended');
+        return;
+      }
+
+      if (type === 'call:signal') {
+        const callId = typeof data.callId === 'string' ? data.callId : '';
+        const signalType = typeof data.signalType === 'string' ? data.signalType : '';
+        if (!callId || !VALID_DIRECT_CALL_SIGNALS.has(signalType)) return;
+        const call = directCalls.get(callId);
+        if (!call || call.status !== 'accepted' || !call.calleeSocketId) return;
+
+        let targetSocketId: string | null = null;
+        if (client.socketId === call.callerSocketId) {
+          targetSocketId = call.calleeSocketId;
+        } else if (client.socketId === call.calleeSocketId) {
+          targetSocketId = call.callerSocketId;
+        } else {
+          return;
+        }
+        const targetClient = clients.get(targetSocketId);
+        if (!targetClient || !targetClient.authenticated) return;
+        sendJson(targetClient.ws, {
+          type: 'call:signal',
+          callId: call.id,
+          signalType,
+          payload: data.payload,
+        });
+        return;
+      }
       } catch (err) {
         console.error('[Rocket WS] Message handler error:', err instanceof Error ? err.message : err);
         sendJson(ws, { type: 'error', message: 'Something went wrong in Rocket Together.' });
@@ -2909,6 +3210,7 @@ export class ErrorOverlay {}
     ws.on('close', () => {
       removeClientFromCurrentRoom(client);
       removeClientFromCurrentGame(client);
+      cleanupDirectCallsForSocket(client);
       clients.delete(socketId);
     });
   });

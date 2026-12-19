@@ -51,6 +51,7 @@ import {
   Story,
   StoryTheme,
   StoryTier,
+  StoryViewer,
   UserProfile,
   WatchInviteMeta,
   WatchRoom,
@@ -390,7 +391,13 @@ interface RocketContextValue {
   addComment: (postId: string, text: string) => void;
   toggleSavePost: (postId: string) => void;
   createStory: (text: string, theme: StoryTheme, tier: StoryTier, mediaUrl?: string | null) => void;
+  deleteStory: (storyId: string) => void;
   markStoryViewed: (storyId: string) => void;
+  subscribeStoryViewers: (
+    storyId: string,
+    onViewers: (viewers: StoryViewer[]) => void,
+    onError?: (err: unknown) => void,
+  ) => () => void;
   sendDirectMessage: (
     conversationId: string,
     text: string,
@@ -554,6 +561,45 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     userPhotoUrlRawRef.current = null;
     userUsernameLowerRef.current = '';
   }, []);
+
+  const subscribeStoryViewers = useCallback(
+    (
+      storyId: string,
+      onViewers: (viewers: StoryViewer[]) => void,
+      onError?: (err: unknown) => void,
+    ): (() => void) => {
+      if (!signedInUid || !storyId) {
+        onViewers([]);
+        return () => undefined;
+      }
+      const q = query(
+        collection(db, 'stories', storyId, 'viewers'),
+        orderBy('viewedAt', 'desc'),
+        limit(100),
+      );
+      return onSnapshot(
+        q,
+        (snap) => {
+          const list: StoryViewer[] = snap.docs.map((d) => {
+            const data = d.data();
+            const ts = data.viewedAt;
+            const viewedAt =
+              ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Date.now();
+            return {
+              viewerUid: typeof data.viewerUid === 'string' ? data.viewerUid : d.id,
+              viewedAt,
+            };
+          });
+          onViewers(list);
+        },
+        (error) => {
+          onError?.(error);
+          handleFirestoreError(error, OperationType.LIST, `stories/${storyId}/viewers`);
+        },
+      );
+    },
+    [signedInUid],
+  );
 
   // 1. Auth Readiness Gate
   useEffect(() => {
@@ -1541,6 +1587,16 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           .catch((error) => handleFirestoreError(error, OperationType.CREATE, `stories/${id}`));
       },
 
+      deleteStory: (storyId) => {
+        if (!signedInUid) return;
+        void deleteDoc(doc(db, 'stories', storyId))
+          .then(() => {
+            void deleteDoc(doc(db, 'storyDiscovery', storyId)).catch(() => undefined);
+            showToast('Story deleted');
+          })
+          .catch((error) => handleFirestoreError(error, OperationType.DELETE, `stories/${storyId}`));
+      },
+
       markStoryViewed: (storyId) => {
         if (!signedInUid) return;
         if (localPrefs.viewedStoryIds.includes(storyId)) return;
@@ -1555,6 +1611,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           }).catch(() => undefined);
         }
       },
+
+      subscribeStoryViewers,
 
       openOrCreateConversation: (otherUid) => {
         if (!signedInUid) return '';
@@ -2146,6 +2204,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       userFriends,
       ownStories,
       friendStories,
+      subscribeStoryViewers,
     ],
   );
 
