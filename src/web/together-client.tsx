@@ -31,7 +31,7 @@ import {
   transitionFirestoreCallPhase,
   type FirestoreIncomingCall,
 } from './firestore-calls';
-import type { PushIncomingCallPayload } from './push';
+import { notifyServerOfCall, type PushIncomingCallPayload } from './push';
 
 export interface FloatingReaction {
   id: string;
@@ -1123,11 +1123,24 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         connect();
       }
     };
+    const handlePageHide = () => {
+      if (wsAuthedRef.current) {
+        sendWs({ type: 'app:visibility', visible: false });
+      }
+    };
+    const visibilityHeartbeat = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && wsAuthedRef.current) {
+        sendWs({ type: 'app:visibility', visible: true });
+      }
+    }, 20000);
     document.addEventListener('visibilitychange', handleVisibilityOrOnline);
     window.addEventListener('online', handleVisibilityOrOnline);
+    window.addEventListener('pagehide', handlePageHide);
 
     connect();
     return () => {
+      window.clearInterval(visibilityHeartbeat);
+      window.removeEventListener('pagehide', handlePageHide);
       disposed = true;
       wsAuthedRef.current = false;
       document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
@@ -1701,6 +1714,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             calleeId: peerUid,
             kind,
             offerSdp: offer.sdp || '',
+          });
+          notifyServerOfCall({
+            callId,
+            calleeUid: peerUid,
+            kind,
+            callerName: currentUserRef.current.displayName || 'Friend',
+            callerPhotoUrl: currentUserRef.current.photoUrl || null,
           });
 
           const startedAt = Date.now();

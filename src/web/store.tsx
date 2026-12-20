@@ -41,7 +41,7 @@ import {
   OperationType,
   usernameToAuthEmail,
 } from './firebase';
-import { notifyServerOfMessage, unregisterPushNotifications } from './push';
+import { notifyServerOfMessage, showWebNotification, unregisterPushNotifications } from './push';
 import {
   AccountPrivacy,
   CallLogMeta,
@@ -79,6 +79,7 @@ interface LocalPrefs {
   savedPostIds: string[];
   viewedStoryIds: string[];
   deletedChatIds: string[];
+  lastReadAtByChat: Record<string, number>;
 }
 
 interface UserFriendDoc {
@@ -122,6 +123,7 @@ interface RawGroupDoc {
   adminIds: string[];
   lastMessage: string;
   lastMessageAt: number;
+  lastSenderUid: string;
 }
 
 const EMPTY_USER: UserProfile = {
@@ -141,6 +143,7 @@ const DEFAULT_LOCAL_PREFS: LocalPrefs = {
   savedPostIds: [],
   viewedStoryIds: [],
   deletedChatIds: [],
+  lastReadAtByChat: {},
 };
 
 const ALLOWED_REACTION_EMOJIS = new Set(['❤️', '👍', '😂', '😮', '😢', '🔥']);
@@ -210,6 +213,10 @@ function loadLocalPrefs(uid: string | null): LocalPrefs {
       savedPostIds: Array.isArray(parsed.savedPostIds) ? parsed.savedPostIds.slice(0, 200) : [],
       viewedStoryIds: Array.isArray(parsed.viewedStoryIds) ? parsed.viewedStoryIds.slice(0, 200) : [],
       deletedChatIds: Array.isArray(parsed.deletedChatIds) ? parsed.deletedChatIds.slice(0, 200) : [],
+      lastReadAtByChat:
+        parsed.lastReadAtByChat && typeof parsed.lastReadAtByChat === 'object'
+          ? (parsed.lastReadAtByChat as Record<string, number>)
+          : {},
     };
   } catch {
     return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme };
@@ -367,6 +374,8 @@ function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessa
         : {},
     deleted: isDeleted,
     createdAt: tsToMillis(data.createdAt),
+    deliveredAt: tsToMillis(data.deliveredAt) || null,
+    seenAt: tsToMillis(data.seenAt) || null,
   };
 }
 
@@ -388,6 +397,7 @@ interface RocketContextValue {
   stories: Story[];
   conversations: Conversation[];
   groups: GroupChat[];
+  totalUnreadChats: number;
   chatPrefs: Record<string, ChatPref>;
   watchRooms: WatchRoom[];
   toastMessage: string | null;
@@ -490,6 +500,10 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   const [convsAsB, setConvsAsB] = useState<Record<string, RawConversationDoc>>({});
   const [rawGroups, setRawGroups] = useState<RawGroupDoc[]>([]);
   const [messagesByChat, setMessagesByChat] = useState<Record<string, ChatMessage[]>>({});
+  const [unreadCountByChat, setUnreadCountByChat] = useState<Record<string, number>>({});
+  const [receiptSummaryByChat, setReceiptSummaryByChat] = useState<
+    Record<string, { senderId: string; delivered: boolean; seen: boolean }>
+  >({});
   const [activeChatTarget, setActiveChatTarget] = useState<{ id: string; isGroup: boolean } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -500,12 +514,25 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   const userPhotoUrlRawRef = useRef<string | null>(null);
   const userUsernameLowerRef = useRef<string>('');
   const viewedStoryIdsRef = useRef<Set<string>>(new Set());
+  const markedDeliveredIdsRef = useRef<Set<string>>(new Set());
+  const markedSeenIdsRef = useRef<Set<string>>(new Set());
+  const checkedConvTimestampRef = useRef<Record<string, number>>({});
+  const seenAlertTimestampRef = useRef<Record<string, number>>({});
+  const alertBootstrappedRef = useRef(false);
+  const activeChatTargetRef = useRef<{ id: string; isGroup: boolean } | null>(null);
+  const usersRef = useRef<Record<string, UserProfile>>({});
+  const localPrefsRef = useRef<LocalPrefs>(localPrefs);
 
   const signedInUid = firebaseUser && !needsProfileSetup && currentUser.uid ? currentUser.uid : null;
 
   useEffect(() => {
     saveMediaToDeviceRef.current = localPrefs.saveMediaToDevice;
-  }, [localPrefs.saveMediaToDevice]);
+    localPrefsRef.current = localPrefs;
+  }, [localPrefs]);
+
+  useEffect(() => {
+    activeChatTargetRef.current = activeChatTarget;
+  }, [activeChatTarget]);
 
   useEffect(() => {
     viewedStoryIdsRef.current = new Set(localPrefs.viewedStoryIds);
@@ -583,8 +610,15 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     setConvsAsB({});
     setRawGroups([]);
     setMessagesByChat({});
+    setUnreadCountByChat({});
+    setReceiptSummaryByChat({});
     setActiveChatTarget(null);
     loadedPostMetaRef.current.clear();
+    markedDeliveredIdsRef.current.clear();
+    markedSeenIdsRef.current.clear();
+    checkedConvTimestampRef.current = {};
+    seenAlertTimestampRef.current = {};
+    alertBootstrappedRef.current = false;
     userCreatedAtRef.current = null;
     userPhotoUrlRawRef.current = null;
     userUsernameLowerRef.current = '';
@@ -988,6 +1022,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               adminIds,
               lastMessage: typeof d.lastMessage === 'string' ? d.lastMessage : '',
               lastMessageAt: tsToMillis(d.lastMessageAt) || tsToMillis(d.updatedAt) || tsToMillis(d.createdAt),
+              lastSenderUid: typeof d.lastMessageSenderId === 'string' ? d.lastMessageSenderId : '',
             });
           });
           list.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
@@ -1164,12 +1199,187 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         }
 
         setMessagesByChat((prev) => ({ ...prev, [chatKey]: list }));
+
+        // Track receipt state for latest message on this chat (for Chats list ticks)
+        if (!activeChatIsGroup && list.length > 0) {
+          const last = list[list.length - 1];
+          setReceiptSummaryByChat((prev) => ({
+            ...prev,
+            [activeChatId]: {
+              senderId: last.senderId,
+              delivered: Boolean(last.deliveredAt || last.seenAt),
+              seen: Boolean(last.seenAt),
+            },
+          }));
+        }
+
+        // Automatically mark incoming direct messages delivered & seen (blue ticks!) when viewing the chat
+        const markVisibleReceipts = () => {
+          if (activeChatIsGroup) return;
+          if (document.visibilityState !== 'visible') return;
+          for (const msg of list) {
+            if (msg.senderId === signedInUid || msg.callLog) continue;
+            const needDelivered = !msg.deliveredAt && !markedDeliveredIdsRef.current.has(msg.id);
+            const needSeen = !msg.seenAt && !markedSeenIdsRef.current.has(msg.id);
+            if (!needDelivered && !needSeen) continue;
+            if (needDelivered) markedDeliveredIdsRef.current.add(msg.id);
+            if (needSeen) markedSeenIdsRef.current.add(msg.id);
+            const patch: Record<string, unknown> = {};
+            if (needDelivered) patch.deliveredAt = serverTimestamp();
+            if (needSeen) patch.seenAt = serverTimestamp();
+            void updateDoc(doc(db, 'conversations', activeChatId, 'messages', msg.id), patch).catch(
+              () => {
+                if (needDelivered) markedDeliveredIdsRef.current.delete(msg.id);
+                if (needSeen) markedSeenIdsRef.current.delete(msg.id);
+              },
+            );
+          }
+        };
+
+        markVisibleReceipts();
+        if (list.length > 0 && document.visibilityState === 'visible') {
+          const latestTs = Math.max(Date.now(), list[list.length - 1].createdAt || 0);
+          setUnreadCountByChat((prev) => (prev[activeChatId] ? { ...prev, [activeChatId]: 0 } : prev));
+          const curPrefs = localPrefsRef.current;
+          if ((curPrefs.lastReadAtByChat[activeChatId] || 0) < latestTs) {
+            updateLocalPrefs(signedInUid, {
+              ...curPrefs,
+              lastReadAtByChat: { ...curPrefs.lastReadAtByChat, [activeChatId]: latestTs },
+            });
+          }
+        }
       },
       (error) => handleFirestoreError(error, OperationType.LIST, msgsPath),
     );
 
-    return unsubscribe;
-  }, [authReady, signedInUid, activeChatId, activeChatIsGroup, showToast]);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !activeChatIsGroup) {
+        setUnreadCountByChat((prev) => (prev[activeChatId] ? { ...prev, [activeChatId]: 0 } : prev));
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      unsubscribe();
+    };
+  }, [authReady, signedInUid, activeChatId, activeChatIsGroup, showToast, updateLocalPrefs]);
+
+  // 3b. Background delivery receipts (double grey ticks ✓✓), exact unread counts & live alerts for closed chats
+  useEffect(() => {
+    if (!authReady || !signedInUid) return;
+    const allConvs = { ...convsAsA, ...convsAsB };
+    const entries = Object.values(allConvs);
+    const isInitialBootstrap = !alertBootstrappedRef.current;
+
+    for (const c of entries) {
+      if (!c.lastMessageAt) continue;
+      const isOpen =
+        activeChatTargetRef.current?.id === c.id &&
+        !activeChatTargetRef.current.isGroup &&
+        document.visibilityState === 'visible';
+
+      const prevAlertTs = seenAlertTimestampRef.current[c.id] || 0;
+      if (
+        !isInitialBootstrap &&
+        !isOpen &&
+        c.lastSenderUid &&
+        c.lastSenderUid !== signedInUid &&
+        c.lastMessageAt > prevAlertTs
+      ) {
+        const sender = usersRef.current[c.lastSenderUid];
+        const senderLabel = sender?.displayName || 'New message';
+        const body = c.lastMessage || 'Sent a message';
+        if (document.visibilityState === 'visible') {
+          showToast(`${senderLabel}: ${body.slice(0, 80)}`);
+        } else {
+          showWebNotification(senderLabel, body);
+        }
+      }
+      if (c.lastMessageAt > prevAlertTs) {
+        seenAlertTimestampRef.current[c.id] = c.lastMessageAt;
+      }
+
+      if (checkedConvTimestampRef.current[c.id] === c.lastMessageAt) continue;
+      checkedConvTimestampRef.current[c.id] = c.lastMessageAt;
+
+      if (isOpen) {
+        setUnreadCountByChat((prev) => (prev[c.id] ? { ...prev, [c.id]: 0 } : prev));
+        continue;
+      }
+
+      void getDocs(
+        query(
+          collection(db, 'conversations', c.id, 'messages'),
+          orderBy('createdAt', 'desc'),
+          limit(25),
+        ),
+      )
+        .then((snap) => {
+          if (snap.empty) return;
+          let unread = 0;
+          const newest = snap.docs[0].data();
+          setReceiptSummaryByChat((prev) => ({
+            ...prev,
+            [c.id]: {
+              senderId: String(newest.senderId || newest.callerId || ''),
+              delivered: Boolean(newest.deliveredAt || newest.seenAt),
+              seen: Boolean(newest.seenAt),
+            },
+          }));
+          snap.forEach((docSnap) => {
+            const d = docSnap.data();
+            if (d.callId) return;
+            if (d.recipientId !== signedInUid) return;
+            if (!d.seenAt) {
+              unread += 1;
+            }
+            if (!d.deliveredAt && !markedDeliveredIdsRef.current.has(docSnap.id)) {
+              markedDeliveredIdsRef.current.add(docSnap.id);
+              void updateDoc(doc(db, 'conversations', c.id, 'messages', docSnap.id), {
+                deliveredAt: serverTimestamp(),
+              }).catch(() => {
+                markedDeliveredIdsRef.current.delete(docSnap.id);
+              });
+            }
+          });
+          setUnreadCountByChat((prev) =>
+            prev[c.id] === unread ? prev : { ...prev, [c.id]: unread },
+          );
+        })
+        .catch(() => undefined);
+    }
+
+    for (const g of rawGroups) {
+      if (!g.lastMessageAt) continue;
+      const isOpen =
+        activeChatTargetRef.current?.id === g.id &&
+        activeChatTargetRef.current.isGroup &&
+        document.visibilityState === 'visible';
+      const prevAlertTs = seenAlertTimestampRef.current[g.id] || 0;
+      if (
+        !isInitialBootstrap &&
+        !isOpen &&
+        g.lastSenderUid &&
+        g.lastSenderUid !== signedInUid &&
+        g.lastMessageAt > prevAlertTs
+      ) {
+        const body = g.lastMessage || 'New group message';
+        if (document.visibilityState === 'visible') {
+          showToast(`${g.name}: ${body.slice(0, 80)}`);
+        } else {
+          showWebNotification(g.name, body);
+        }
+      }
+      if (g.lastMessageAt > prevAlertTs) {
+        seenAlertTimestampRef.current[g.id] = g.lastMessageAt;
+      }
+    }
+
+    if (entries.length > 0 || rawGroups.length > 0) {
+      alertBootstrappedRef.current = true;
+    }
+  }, [authReady, signedInUid, convsAsA, convsAsB, rawGroups, showToast]);
 
   // Users merged with live presence
   const users = useMemo<Record<string, UserProfile>>(() => {
@@ -1180,6 +1390,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         online: Boolean(presenceMap[uid]),
       };
     }
+    usersRef.current = out;
     return out;
   }, [rawUsers, presenceMap]);
 
@@ -1218,36 +1429,86 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
   }, [ownStories, friendStories, localPrefs.viewedStoryIds]);
 
-  // Merged conversations
+  // Merged conversations with exact unread counts & last message receipt ticks
   const conversations = useMemo<Conversation[]>(() => {
     const merged: Record<string, RawConversationDoc> = { ...convsAsA, ...convsAsB };
     return Object.values(merged)
       .sort((a, b) => b.lastMessageAt - a.lastMessageAt)
-      .map((c) => ({
-        id: c.id,
-        otherUid: c.otherUid,
-        lastMessage: c.lastMessage,
-        lastMessageAt: c.lastMessageAt,
-        unreadCount: 0,
-        messages: messagesByChat[`d:${c.id}`] || [],
-      }));
-  }, [convsAsA, convsAsB, messagesByChat]);
+      .map((c) => {
+        const receipt = receiptSummaryByChat[c.id];
+        const msgs = messagesByChat[`d:${c.id}`] || [];
+        const isOpen =
+          activeChatTarget?.id === c.id &&
+          !activeChatTarget.isGroup;
+        const lastRead = localPrefs.lastReadAtByChat[c.id] || 0;
+        const fallbackUnread =
+          !isOpen && c.lastSenderUid && c.lastSenderUid !== signedInUid && c.lastMessageAt > lastRead
+            ? 1
+            : 0;
+        const unreadCount = isOpen
+          ? 0
+          : unreadCountByChat[c.id] !== undefined
+            ? unreadCountByChat[c.id]
+            : fallbackUnread;
+        return {
+          id: c.id,
+          otherUid: c.otherUid,
+          lastMessage: c.lastMessage,
+          lastMessageAt: c.lastMessageAt,
+          lastSenderUid: c.lastSenderUid,
+          lastMessageDelivered: Boolean(receipt?.senderId === signedInUid && receipt.delivered),
+          lastMessageSeen: Boolean(receipt?.senderId === signedInUid && receipt.seen),
+          unreadCount,
+          messages: msgs,
+        };
+      });
+  }, [
+    convsAsA,
+    convsAsB,
+    messagesByChat,
+    unreadCountByChat,
+    receiptSummaryByChat,
+    activeChatTarget,
+    localPrefs.lastReadAtByChat,
+    signedInUid,
+  ]);
 
-  // Merged groups
+  // Merged groups with unread counts
   const groups = useMemo<GroupChat[]>(
     () =>
-      rawGroups.map((g) => ({
-        id: g.id,
-        name: g.name,
-        description: g.description,
-        memberIds: g.memberIds,
-        adminId: g.adminId,
-        lastMessage: g.lastMessage,
-        lastMessageAt: g.lastMessageAt,
-        messages: messagesByChat[`g:${g.id}`] || [],
-      })),
-    [rawGroups, messagesByChat],
+      rawGroups.map((g) => {
+        const isOpen = activeChatTarget?.id === g.id && activeChatTarget.isGroup;
+        const lastRead = localPrefs.lastReadAtByChat[g.id] || 0;
+        const unreadCount =
+          !isOpen && g.lastSenderUid && g.lastSenderUid !== signedInUid && g.lastMessageAt > lastRead
+            ? 1
+            : 0;
+        return {
+          id: g.id,
+          name: g.name,
+          description: g.description,
+          memberIds: g.memberIds,
+          adminId: g.adminId,
+          lastMessage: g.lastMessage,
+          lastMessageAt: g.lastMessageAt,
+          lastSenderUid: g.lastSenderUid,
+          unreadCount,
+          messages: messagesByChat[`g:${g.id}`] || [],
+        };
+      }),
+    [rawGroups, messagesByChat, activeChatTarget, localPrefs.lastReadAtByChat, signedInUid],
   );
+
+  const totalUnreadChats = useMemo(() => {
+    let count = 0;
+    for (const c of conversations) {
+      if (c.unreadCount > 0 && !chatPrefs[c.id]?.deleted && !chatPrefs[c.id]?.archived) count += 1;
+    }
+    for (const g of groups) {
+      if ((g.unreadCount || 0) > 0 && !chatPrefs[g.id]?.deleted && !chatPrefs[g.id]?.archived) count += 1;
+    }
+    return count;
+  }, [conversations, groups, chatPrefs]);
 
   const pendingAuthUser = useMemo<PendingAuthUser | null>(() => {
     if (!firebaseUser) return null;
@@ -1345,6 +1606,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       stories,
       conversations,
       groups,
+      totalUnreadChats,
       chatPrefs,
       watchRooms: [],
       toastMessage,
@@ -2253,6 +2515,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       stories,
       conversations,
       groups,
+      totalUnreadChats,
       chatPrefs,
       toastMessage,
       showToast,
@@ -2264,6 +2527,9 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       rawGroups,
       remoteChatPrefs,
       messagesByChat,
+      unreadCountByChat,
+      receiptSummaryByChat,
+      activeChatTarget,
       outgoingRequests,
       userFriends,
       ownStories,

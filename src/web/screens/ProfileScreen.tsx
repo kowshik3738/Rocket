@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Bell,
   Bookmark,
   Camera,
   Download,
@@ -10,11 +11,19 @@ import {
   LogOut,
   MessageSquareText,
   Moon,
+  RefreshCw,
   Settings,
   Star,
   Sun,
 } from 'lucide-react';
 import { useRocket } from '../store';
+import {
+  checkPushDiagnostics,
+  initPushNotifications,
+  requestNotificationPermission,
+  sendTestPushNotification,
+  type PushDiagnostics,
+} from '../push';
 import { PostCard } from '../components/PostCard';
 import { ModalShell, RocketAvatar } from '../components/ui';
 import { InteractiveProfileAvatar } from '../components/ProfileMediaModals';
@@ -51,6 +60,25 @@ export function ProfileScreen({
   const [editOpen, setEditOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [photoViewerUrl, setPhotoViewerUrl] = useState<string | null>(null);
+  const [pushDiag, setPushDiag] = useState<PushDiagnostics | null>(null);
+  const [pushChecking, setPushChecking] = useState(false);
+  const [pushTesting, setPushTesting] = useState(false);
+
+  const refreshPushDiagnostics = async () => {
+    setPushChecking(true);
+    try {
+      const diag = await checkPushDiagnostics();
+      setPushDiag(diag);
+    } finally {
+      setPushChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    if (settingsOpen) {
+      void refreshPushDiagnostics();
+    }
+  }, [settingsOpen]);
 
   const [editName, setEditName] = useState(currentUser.displayName);
   const [editUsername, setEditUsername] = useState(currentUser.username);
@@ -608,6 +636,125 @@ export function ProfileScreen({
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Notifications & Push Status */}
+          <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--rk-border-subtle)' }}>
+            <div className="flex items-center justify-between">
+              <div
+                className="text-xs font-bold uppercase tracking-wider flex items-center gap-1.5"
+                style={{ color: 'var(--rk-text-muted)' }}
+              >
+                <Bell size={12} style={{ color: '#10B981' }} /> Notifications &amp; Calls
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshPushDiagnostics()}
+                className="inline-flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
+                style={{ color: 'var(--rk-text-secondary)' }}
+              >
+                <RefreshCw size={11} className={pushChecking ? 'animate-spin' : ''} />
+                Refresh
+              </button>
+            </div>
+
+            <div
+              className="rounded-2xl border p-3.5 space-y-2.5"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border-subtle)',
+              }}
+            >
+              <div className="flex items-center justify-between text-xs">
+                <span style={{ color: 'var(--rk-text-secondary)' }}>Permission</span>
+                <span
+                  className="font-bold"
+                  style={{
+                    color: pushDiag?.permission === 'granted' ? '#10B981' : '#F59E0B',
+                  }}
+                >
+                  {pushDiag?.permission === 'granted'
+                    ? 'Allowed'
+                    : pushDiag?.permission === 'denied'
+                      ? 'Blocked in phone settings'
+                      : pushDiag?.permission === 'prompt'
+                        ? 'Not enabled yet'
+                        : 'Checking...'}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between text-xs">
+                <span style={{ color: 'var(--rk-text-secondary)' }}>Push Server</span>
+                <span
+                  className="font-bold"
+                  style={{
+                    color:
+                      pushDiag?.serverReachable && pushDiag?.fcmEnabled
+                        ? '#10B981'
+                        : '#F59E0B',
+                  }}
+                >
+                  {pushDiag
+                    ? pushDiag.serverReachable
+                      ? pushDiag.fcmEnabled
+                        ? `Connected · ${pushDiag.registeredDevices} device(s)`
+                        : 'Connected (Admin key missing)'
+                      : 'Unreachable'
+                    : 'Checking...'}
+                </span>
+              </div>
+
+              {pushDiag?.issue ? (
+                <p className="text-[11px] leading-relaxed text-amber-400">
+                  {pushDiag.issue}
+                </p>
+              ) : null}
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                {pushDiag?.permission !== 'granted' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void requestNotificationPermission().then(async (res) => {
+                        if (res === 'granted' && currentUser.uid) {
+                          await initPushNotifications(currentUser.uid);
+                          showToast('Notifications enabled');
+                        } else if (res === 'denied') {
+                          showToast('Allow Rocket notifications in phone Settings');
+                        }
+                        await refreshPushDiagnostics();
+                      });
+                    }}
+                    className="px-3 py-1.5 rounded-xl text-xs font-bold text-white cursor-pointer"
+                    style={{ backgroundColor: 'var(--rk-accent)' }}
+                  >
+                    Enable Notifications
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  disabled={pushTesting}
+                  onClick={() => {
+                    setPushTesting(true);
+                    showToast('Sending test push in 3s — minimize Rocket now to test');
+                    void sendTestPushNotification(3000).then((res) => {
+                      setPushTesting(false);
+                      showToast(res.message);
+                      void refreshPushDiagnostics();
+                    });
+                  }}
+                  className="px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer disabled:opacity-60"
+                  style={{
+                    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                    borderColor: 'rgba(16, 185, 129, 0.35)',
+                    color: '#10B981',
+                  }}
+                >
+                  {pushTesting ? 'Sending in 3s...' : 'Test Push (3s)'}
+                </button>
+              </div>
             </div>
           </div>
 

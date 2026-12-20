@@ -25,6 +25,7 @@ function RocketShell() {
     toastMessage,
     showToast,
     incomingRequestIds,
+    totalUnreadChats,
     openOrCreateConversation,
   } = useRocket();
   const {
@@ -341,6 +342,13 @@ function RocketShell() {
                       style={{ backgroundColor: 'var(--rk-highlight)' }}
                     >
                       {incomingRequestIds.length}
+                    </span>
+                  ) : item.id === 'chats' && totalUnreadChats > 0 ? (
+                    <span
+                      className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-extrabold flex items-center justify-center"
+                      style={{ backgroundColor: '#10B981', color: '#051B11' }}
+                    >
+                      {totalUnreadChats > 99 ? '99+' : totalUnreadChats}
                     </span>
                   ) : null}
                 </span>

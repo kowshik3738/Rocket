@@ -87,6 +87,7 @@ interface ConnectedClient {
   authenticated: boolean;
   isAlive: boolean;
   isForeground: boolean;
+  lastForegroundPingAt: number;
 }
 
 type GameType = 'tictactoe' | 'connect4' | 'rps' | 'wordguess';
@@ -222,6 +223,14 @@ function getAuthenticatedClientsByUid(uid: string): ConnectedClient[] {
   return list;
 }
 
+function isClientActivelyForeground(c: ConnectedClient): boolean {
+  return (
+    c.isForeground &&
+    c.ws.readyState === WebSocket.OPEN &&
+    Date.now() - c.lastForegroundPingAt < 45_000
+  );
+}
+
 function findActiveCallForUid(uid: string): DirectCallServerState | null {
   for (const call of directCalls.values()) {
     if (call.callerUid === uid || call.calleeUid === uid) return call;
@@ -290,8 +299,8 @@ function endDirectCall(
 
   // Send a missed-call push alert if callee wasn't actively watching in the foreground
   if (outcome === 'missed' && !call.acceptedAt) {
-    const calleeHasForeground = getAuthenticatedClientsByUid(call.calleeUid).some(
-      (c) => c.isForeground,
+    const calleeHasForeground = getAuthenticatedClientsByUid(call.calleeUid).some((c) =>
+      isClientActivelyForeground(c),
     );
     if (!calleeHasForeground) {
       const convId =
@@ -785,6 +794,8 @@ function getPushTokenCountForUid(uid: string): number {
   return (pushTokensByUid.get(uid) || []).length;
 }
 
+const firestorePushSyncAt = new Map<string, number>();
+
 interface FcmServiceAccount {
   projectId: string;
   clientEmail: string;
@@ -822,6 +833,13 @@ function loadFcmServiceAccount(): FcmServiceAccount | null {
 }
 
 const FCM_ACCOUNT = loadFcmServiceAccount();
+if (FCM_ACCOUNT) {
+  console.log(`[Rocket Push] FCM enabled for project: ${FCM_ACCOUNT.projectId}`);
+} else {
+  console.log(
+    '[Rocket Push] FCM disabled (set FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY on server)',
+  );
+}
 let fcmAccessToken = '';
 let fcmAccessTokenExpiresAt = 0;
 let fcmTokenPromise: Promise<string | null> | null = null;
@@ -848,7 +866,8 @@ async function getFcmAccessToken(): Promise<string | null> {
       const claimSet = base64UrlEncode(
         JSON.stringify({
           iss: FCM_ACCOUNT.clientEmail,
-          scope: 'https://www.googleapis.com/auth/firebase.messaging',
+          scope:
+            'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore',
           aud: 'https://oauth2.googleapis.com/token',
           iat: nowSec,
           exp: nowSec + 3600,
@@ -890,6 +909,95 @@ async function getFcmAccessToken(): Promise<string | null> {
   return fcmTokenPromise;
 }
 
+async function hydratePushTokensFromFirestore(
+  uid: string,
+  force = false,
+): Promise<StoredPushDevice[]> {
+  const cached = pushTokensByUid.get(uid) || [];
+  const lastSync = firestorePushSyncAt.get(uid) || 0;
+  if (!FCM_ACCOUNT || !uid) return cached;
+  if (!force && cached.length > 0 && Date.now() - lastSync < 60_000) return cached;
+  if (!force && Date.now() - lastSync < 15_000) return cached;
+
+  firestorePushSyncAt.set(uid, Date.now());
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return cached;
+
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/users/${encodeURIComponent(uid)}/pushTokens?pageSize=10`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) return cached;
+    const payload = (await resp.json()) as {
+      documents?: Array<{
+        name?: string;
+        fields?: {
+          token?: { stringValue?: string };
+          platform?: { stringValue?: string };
+        };
+      }>;
+    };
+    const docs = Array.isArray(payload.documents) ? payload.documents : [];
+    let merged = [...cached];
+    let changed = false;
+    for (const d of docs) {
+      const token = d.fields?.token?.stringValue?.trim() || '';
+      if (!token) continue;
+      const docNameParts = (d.name || '').split('/');
+      const deviceId = docNameParts[docNameParts.length - 1] || `fs_${token.slice(0, 12)}`;
+      const rawPlatform = d.fields?.platform?.stringValue || 'android';
+      const platform: 'android' | 'ios' | 'web' =
+        rawPlatform === 'ios' ? 'ios' : rawPlatform === 'web' ? 'web' : 'android';
+      const existing = merged.find((item) => item.token === token || item.deviceId === deviceId);
+      if (!existing) {
+        merged.unshift({ deviceId, token, platform, updatedAt: Date.now() });
+        changed = true;
+      }
+    }
+    if (changed) {
+      merged = merged.slice(0, 10);
+      pushTokensByUid.set(uid, merged);
+      persistPushTokens();
+    }
+    return merged;
+  } catch (err) {
+    console.warn('[Rocket Push] Firestore token sync skipped:', err instanceof Error ? err.message : err);
+    return cached;
+  }
+}
+
+async function mirrorPushTokenToFirestore(uid: string, device: StoredPushDevice): Promise<void> {
+  if (!FCM_ACCOUNT || !uid || !device.deviceId || !device.token) return;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/users/${encodeURIComponent(
+      uid,
+    )}/pushTokens/${encodeURIComponent(device.deviceId)}?updateMask.fieldPaths=token&updateMask.fieldPaths=platform&updateMask.fieldPaths=updatedAt`;
+    await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fields: {
+          token: { stringValue: device.token },
+          platform: { stringValue: device.platform },
+          updatedAt: { timestampValue: new Date().toISOString() },
+        },
+      }),
+    });
+  } catch {
+    // non-fatal mirror failure; local registry still holds token
+  }
+}
+
 interface FcmPushPayload {
   title: string;
   body: string;
@@ -907,6 +1015,7 @@ async function sendFcmToUsers(uids: string[], payload: FcmPushPayload): Promise<
 
   const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(FCM_ACCOUNT.projectId)}/messages:send`;
   const uniqueUids = Array.from(new Set(uids.filter(Boolean)));
+  await Promise.all(uniqueUids.map((uid) => hydratePushTokensFromFirestore(uid)));
   let sentCount = 0;
 
   await Promise.all(
@@ -947,11 +1056,12 @@ async function sendFcmToUsers(uids: string[], payload: FcmPushPayload): Promise<
             return;
           }
           const errText = await resp.text().catch(() => '');
+          console.warn(`[Rocket Push] FCM send failed (${resp.status}):`, errText.slice(0, 180));
           if (resp.status === 404 || errText.includes('UNREGISTERED')) {
             removeInvalidPushToken(uid, device.token);
           }
-        } catch {
-          // ignore transient FCM network errors
+        } catch (err) {
+          console.warn('[Rocket Push] FCM fetch error:', err instanceof Error ? err.message : err);
         }
       });
     }),
@@ -1810,6 +1920,7 @@ async function startServer() {
       ok: true,
       activeRooms: rooms.size,
       projectIdConfigured: Boolean(FIREBASE_PROJECT_ID),
+      fcmEnabled: Boolean(FCM_ACCOUNT),
       serverTime: Date.now(),
     });
   });
@@ -2016,8 +2127,9 @@ async function startServer() {
 
   // Serve chat attachment safely: inline preview only for safe raster/video/audio, forced attachment download for all other files
   // Push notification registration & message alert relay
-  app.get('/api/push/status', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/push/status', requireAuth, async (req: AuthenticatedRequest, res) => {
     const uid = req.authUser?.uid || '';
+    if (uid) await hydratePushTokensFromFirestore(uid, true);
     res.json({
       enabled: Boolean(FCM_ACCOUNT),
       registeredDevices: getPushTokenCountForUid(uid),
@@ -2041,7 +2153,12 @@ async function startServer() {
       return;
     }
     upsertPushToken(uid, deviceId, token, platform);
-    res.json({ ok: true, enabled: Boolean(FCM_ACCOUNT) });
+    void mirrorPushTokenToFirestore(uid, { deviceId, token, platform, updatedAt: Date.now() });
+    res.json({
+      ok: true,
+      enabled: Boolean(FCM_ACCOUNT),
+      registeredDevices: getPushTokenCountForUid(uid),
+    });
   });
 
   app.post('/api/push/unregister', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -2089,9 +2206,10 @@ async function startServer() {
       return;
     }
 
-    // Only push recipients who don't currently have a foreground Rocket window open
+    // Only skip recipients that are actively in the foreground right now
     const pushTargets = recipientIds.filter(
-      (targetUid: string) => !getAuthenticatedClientsByUid(targetUid).some((c) => c.isForeground),
+      (targetUid: string) =>
+        !getAuthenticatedClientsByUid(targetUid).some((c) => isClientActivelyForeground(c)),
     );
     if (pushTargets.length === 0 || !FCM_ACCOUNT) {
       res.json({ ok: true, sent: 0, enabled: Boolean(FCM_ACCOUNT) });
@@ -2116,6 +2234,94 @@ async function startServer() {
       },
     });
     res.json({ ok: true, sent, enabled: true });
+  });
+
+  app.post('/api/push/call', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const callId = typeof req.body?.callId === 'string' ? req.body.callId.trim().slice(0, 120) : '';
+    const calleeUid = typeof req.body?.calleeUid === 'string' ? req.body.calleeUid.trim().slice(0, 128) : '';
+    const kind: DirectCallKind = req.body?.kind === 'video' ? 'video' : 'voice';
+    const callerName =
+      typeof req.body?.callerName === 'string' && req.body.callerName.trim()
+        ? req.body.callerName.trim().slice(0, 60)
+        : req.authUser?.name || 'Friend';
+    const callerPhotoUrl =
+      typeof req.body?.callerPhotoUrl === 'string' && req.body.callerPhotoUrl.startsWith('https://')
+        ? req.body.callerPhotoUrl.slice(0, 2000)
+        : '';
+
+    if (!callId || !calleeUid || calleeUid === uid || !FCM_ACCOUNT) {
+      res.json({ ok: true, sent: 0, enabled: Boolean(FCM_ACCOUNT) });
+      return;
+    }
+    const calleeHasForeground = getAuthenticatedClientsByUid(calleeUid).some((c) =>
+      isClientActivelyForeground(c),
+    );
+    if (calleeHasForeground) {
+      res.json({ ok: true, sent: 0, enabled: true });
+      return;
+    }
+
+    const sent = await sendFcmToUsers([calleeUid], {
+      title: callerName,
+      body: `Incoming ${kind === 'video' ? 'video' : 'voice'} call...`,
+      channelId: 'calls',
+      tag: callId,
+      priority: 'HIGH',
+      ttlSec: 45,
+      data: {
+        type: 'call',
+        callId,
+        kind,
+        callerUid: uid,
+        callerName,
+        callerPhotoUrl,
+      },
+    });
+    res.json({ ok: true, sent, enabled: true });
+  });
+
+  app.post('/api/push/test', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (!FCM_ACCOUNT) {
+      res.json({ ok: false, sent: 0, enabled: false, reason: 'fcm_not_configured' });
+      return;
+    }
+    const devices = await hydratePushTokensFromFirestore(uid, true);
+    if (devices.length === 0) {
+      res.json({ ok: false, sent: 0, enabled: true, registeredDevices: 0, reason: 'no_device_token' });
+      return;
+    }
+    const rawDelay = typeof req.body?.delayMs === 'number' ? req.body.delayMs : 0;
+    const delayMs = Math.max(0, Math.min(5000, Math.round(rawDelay)));
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+    const sent = await sendFcmToUsers([uid], {
+      title: 'Rocket Notifications Ready',
+      body: 'Closed-app message and call alerts are working on this phone!',
+      channelId: 'messages',
+      tag: `test_${Date.now()}`,
+      priority: 'HIGH',
+      ttlSec: 300,
+      data: {
+        type: 'test',
+      },
+    });
+    res.json({
+      ok: sent > 0,
+      sent,
+      enabled: true,
+      registeredDevices: devices.length,
+    });
   });
 
   app.get('/api/chats/files/:id', (req, res) => {
@@ -2348,6 +2554,7 @@ export class ErrorOverlay {}
       authenticated: false,
       isAlive: true,
       isForeground: true,
+      lastForegroundPingAt: Date.now(),
     };
     clients.set(socketId, client);
 
@@ -2359,6 +2566,9 @@ export class ErrorOverlay {}
 
     ws.on('pong', () => {
       client.isAlive = true;
+      if (client.isForeground) {
+        client.lastForegroundPingAt = Date.now();
+      }
     });
 
     ws.on('message', async (raw) => {
@@ -2453,6 +2663,7 @@ export class ErrorOverlay {}
 
       if (type === 'app:visibility') {
         client.isForeground = Boolean(data.visible);
+        client.lastForegroundPingAt = client.isForeground ? Date.now() : 0;
         return;
       }
 
@@ -3520,7 +3731,10 @@ export class ErrorOverlay {}
           return;
         }
         const calleeSockets = getAuthenticatedClientsByUid(calleeUid);
-        const calleeHasForeground = calleeSockets.some((c) => c.isForeground);
+        const calleeHasForeground = calleeSockets.some((c) => isClientActivelyForeground(c));
+        if (!calleeHasForeground && getPushTokenCountForUid(calleeUid) === 0) {
+          await hydratePushTokensFromFirestore(calleeUid);
+        }
         const calleePushCount = getPushTokenCountForUid(calleeUid);
 
         const callId = `call-${crypto.randomUUID().slice(0, 12)}`;

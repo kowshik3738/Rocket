@@ -6,7 +6,7 @@ import {
   type Token,
 } from '@capacitor/push-notifications';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { apiUrl, isMissingNativeServerUrl } from './config';
+import { SERVER_URL, apiUrl, isMissingNativeServerUrl } from './config';
 import { auth, db, getIdTokenOrNull } from './firebase';
 import type { DirectCallKind } from './types';
 
@@ -42,6 +42,20 @@ let listenersAttached = false;
 let currentHandlers: PushHandlers | null = null;
 let currentUserUid: string | null = null;
 let cachedDeviceToken: string | null = null;
+let lastRegistrationError: string | null = null;
+let lastBackendReachableError: string | null = null;
+
+export interface PushDiagnostics {
+  isNative: boolean;
+  permission: 'granted' | 'denied' | 'prompt' | 'unsupported';
+  hasDeviceToken: boolean;
+  serverUrl: string;
+  missingServerUrl: boolean;
+  serverReachable: boolean;
+  fcmEnabled: boolean;
+  registeredDevices: number;
+  issue: string | null;
+}
 
 function getOrCreateDeviceId(): string {
   try {
@@ -59,10 +73,34 @@ function getOrCreateDeviceId(): string {
   }
 }
 
+async function parseJsonApiResponse<T>(resp: Response): Promise<{ ok: boolean; data: T | null; issue: string | null }> {
+  const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+  if (!ctype.includes('application/json')) {
+    return {
+      ok: false,
+      data: null,
+      issue:
+        resp.status === 404
+          ? 'Push server URL returned 404 (not published yet). Publish the app and update VITE_SERVER_URL.'
+          : 'Push server returned a login/HTML page instead of API JSON. Publish the app and use the public Cloud Run URL in VITE_SERVER_URL.',
+    };
+  }
+  const data = (await resp.json().catch(() => null)) as T | null;
+  if (!resp.ok) {
+    return {
+      ok: false,
+      data,
+      issue: `Push server error (HTTP ${resp.status}).`,
+    };
+  }
+  return { ok: true, data, issue: null };
+}
+
 async function syncTokenToBackendAndFirestore(token: string): Promise<void> {
   if (!token || !currentUserUid) return;
   const deviceId = getOrCreateDeviceId();
   cachedDeviceToken = token;
+  lastRegistrationError = null;
   try {
     window.localStorage.setItem(LAST_TOKEN_STORAGE_KEY, token);
   } catch {
@@ -74,7 +112,7 @@ async function syncTokenToBackendAndFirestore(token: string): Promise<void> {
     try {
       const idToken = await getIdTokenOrNull(false);
       if (idToken) {
-        await fetch(apiUrl('/api/push/register'), {
+        const resp = await fetch(apiUrl('/api/push/register'), {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${idToken}`,
@@ -86,9 +124,11 @@ async function syncTokenToBackendAndFirestore(token: string): Promise<void> {
             platform: Capacitor.getPlatform() === 'ios' ? 'ios' : 'android',
           }),
         });
+        const parsed = await parseJsonApiResponse<{ ok?: boolean }>(resp);
+        lastBackendReachableError = parsed.issue;
       }
     } catch {
-      // ignore transient network failures; next foreground/login retries
+      lastBackendReachableError = 'Could not reach Rocket push server.';
     }
   }
 
@@ -213,8 +253,9 @@ export async function initPushNotifications(uid: string): Promise<void> {
         }
       });
 
-      await PushNotifications.addListener('registrationError', () => {
-        // Fails gracefully if google-services.json isn't configured yet
+      await PushNotifications.addListener('registrationError', (err) => {
+        lastRegistrationError =
+          err?.error || 'FCM device registration failed. Check google-services.json in APK.';
       });
 
       await PushNotifications.addListener(
@@ -247,6 +288,12 @@ export async function initPushNotifications(uid: string): Promise<void> {
           handleNotificationDataAction(data);
         },
       );
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && currentUserUid && cachedDeviceToken) {
+          void syncTokenToBackendAndFirestore(cachedDeviceToken);
+        }
+      });
     }
 
     let perm = await PushNotifications.checkPermissions();
@@ -359,6 +406,187 @@ export function notifyServerOfMessage(input: {
       // fire-and-forget notification trigger
     }
   })();
+}
+
+export function notifyServerOfCall(input: {
+  callId: string;
+  calleeUid: string;
+  kind: DirectCallKind;
+  callerName: string;
+  callerPhotoUrl?: string | null;
+}): void {
+  if (isMissingNativeServerUrl || !input.callId || !input.calleeUid) return;
+  void (async () => {
+    try {
+      const idToken = await getIdTokenOrNull(false);
+      if (!idToken) return;
+      await fetch(apiUrl('/api/push/call'), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          callId: input.callId,
+          calleeUid: input.calleeUid,
+          kind: input.kind,
+          callerName: input.callerName.slice(0, 60),
+          callerPhotoUrl: input.callerPhotoUrl || '',
+        }),
+      });
+    } catch {
+      // fire-and-forget call push trigger
+    }
+  })();
+}
+
+export async function checkPushDiagnostics(): Promise<PushDiagnostics> {
+  const isNative = Capacitor.isNativePlatform();
+  let permission: PushDiagnostics['permission'] = 'unsupported';
+
+  if (isNative) {
+    try {
+      const perm = await PushNotifications.checkPermissions();
+      permission =
+        perm.receive === 'granted'
+          ? 'granted'
+          : perm.receive === 'denied'
+            ? 'denied'
+            : 'prompt';
+    } catch {
+      permission = 'unsupported';
+    }
+  } else if (typeof window !== 'undefined' && 'Notification' in window) {
+    permission =
+      Notification.permission === 'granted'
+        ? 'granted'
+        : Notification.permission === 'denied'
+          ? 'denied'
+          : 'prompt';
+  }
+
+  let savedToken = cachedDeviceToken;
+  if (!savedToken) {
+    try {
+      savedToken = window.localStorage.getItem(LAST_TOKEN_STORAGE_KEY);
+    } catch {
+      savedToken = null;
+    }
+  }
+
+  if (isMissingNativeServerUrl) {
+    return {
+      isNative,
+      permission,
+      hasDeviceToken: Boolean(savedToken),
+      serverUrl: SERVER_URL,
+      missingServerUrl: true,
+      serverReachable: false,
+      fcmEnabled: false,
+      registeredDevices: 0,
+      issue: 'APK was built without VITE_SERVER_URL. Publish the backend and set VITE_SERVER_URL in GitHub Secrets.',
+    };
+  }
+
+  let serverReachable = false;
+  let fcmEnabled = false;
+  let registeredDevices = 0;
+  let issue: string | null = lastRegistrationError || lastBackendReachableError;
+
+  try {
+    const idToken = await getIdTokenOrNull(false);
+    if (idToken) {
+      const resp = await fetch(apiUrl('/api/push/status'), {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const parsed = await parseJsonApiResponse<{
+        enabled?: boolean;
+        registeredDevices?: number;
+      }>(resp);
+      if (parsed.ok && parsed.data) {
+        serverReachable = true;
+        fcmEnabled = Boolean(parsed.data.enabled);
+        registeredDevices =
+          typeof parsed.data.registeredDevices === 'number' ? parsed.data.registeredDevices : 0;
+        if (!fcmEnabled) {
+          issue = 'FIREBASE_SERVICE_ACCOUNT_JSON is not active on the server yet.';
+        } else if (isNative && registeredDevices === 0 && !savedToken) {
+          issue =
+            lastRegistrationError ||
+            'Waiting for Android FCM token (ensure notifications are Allowed and APK has google-services.json).';
+        } else {
+          issue = null;
+        }
+      } else {
+        issue = parsed.issue;
+      }
+    }
+  } catch {
+    issue = 'Cannot reach Rocket server. Check internet or published VITE_SERVER_URL.';
+  }
+
+  return {
+    isNative,
+    permission,
+    hasDeviceToken: Boolean(savedToken),
+    serverUrl: SERVER_URL || (typeof window !== 'undefined' ? window.location.origin : ''),
+    missingServerUrl: false,
+    serverReachable,
+    fcmEnabled,
+    registeredDevices,
+    issue,
+  };
+}
+
+export async function sendTestPushNotification(
+  delayMs = 3000,
+): Promise<{ ok: boolean; message: string }> {
+  if (isMissingNativeServerUrl) {
+    return {
+      ok: false,
+      message: 'APK has no public VITE_SERVER_URL configured yet.',
+    };
+  }
+  const idToken = await getIdTokenOrNull(false);
+  if (!idToken) {
+    return { ok: false, message: 'Sign in first to test notifications.' };
+  }
+  try {
+    const resp = await fetch(apiUrl('/api/push/test'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ delayMs }),
+    });
+    const parsed = await parseJsonApiResponse<{
+      ok?: boolean;
+      sent?: number;
+      reason?: string;
+    }>(resp);
+    if (!parsed.ok || !parsed.data) {
+      return { ok: false, message: parsed.issue || 'Push server unavailable.' };
+    }
+    if (parsed.data.ok && (parsed.data.sent || 0) > 0) {
+      return { ok: true, message: 'Test push sent! Check your phone notification shade.' };
+    }
+    if (parsed.data.reason === 'fcm_not_configured') {
+      return { ok: false, message: 'Server is missing FIREBASE_SERVICE_ACCOUNT_JSON.' };
+    }
+    if (parsed.data.reason === 'no_device_token') {
+      return {
+        ok: false,
+        message: 'No Android FCM device token registered for this account yet.',
+      };
+    }
+    return {
+      ok: false,
+      message: 'FCM could not deliver to this device token yet.',
+    };
+  } catch {
+    return { ok: false, message: 'Network error reaching Rocket push server.' };
+  }
 }
 
 export function showWebNotification(

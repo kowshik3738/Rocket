@@ -107,6 +107,8 @@ export interface ChatMessage {
   watchInvite?: WatchInviteMeta | null;
   callLog?: CallLogMeta | null;
   createdAt: number;
+  deliveredAt?: number | null;
+  seenAt?: number | null;
   replyTo?: ReplyPreview | null;
   reactions?: Record<string, string>;
   editedAt?: number | null;
@@ -119,6 +121,9 @@ export interface Conversation {
   messages: ChatMessage[];
   lastMessage: string;
   lastMessageAt: number;
+  lastSenderUid?: string;
+  lastMessageDelivered?: boolean;
+  lastMessageSeen?: boolean;
   unreadCount: number;
 }
 
@@ -131,6 +136,8 @@ export interface GroupChat {
   messages: ChatMessage[];
   lastMessage: string;
   lastMessageAt: number;
+  lastSenderUid?: string;
+  unreadCount?: number;
 }
 
 export interface ChatPref {

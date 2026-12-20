@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   BellOff,
   Check,
+  CheckCheck,
   Download,
   Edit3,
   File as FileIcon,
@@ -51,7 +52,7 @@ import {
 import { ModalShell, RocketAvatar, RocketBrand } from '../components/ui';
 import { VoiceMessagePlayer } from '../components/VoiceMessagePlayer';
 
-type FilterType = 'all' | 'direct' | 'groups';
+type FilterType = 'all' | 'unread' | 'direct' | 'groups';
 
 type UnifiedChatItem =
   | { kind: 'group'; group: GroupChat; sortTime: number }
@@ -414,6 +415,16 @@ export function ChatsScreen({
     () => groups.filter((g) => !chatPrefs[g.id]?.deleted && !chatPrefs[g.id]?.archived).length,
     [groups, chatPrefs],
   );
+  const visibleUnreadCount = useMemo(() => {
+    let count = 0;
+    for (const c of conversations) {
+      if (!chatPrefs[c.id]?.deleted && !chatPrefs[c.id]?.archived && c.unreadCount > 0) count += 1;
+    }
+    for (const g of groups) {
+      if (!chatPrefs[g.id]?.deleted && !chatPrefs[g.id]?.archived && (g.unreadCount || 0) > 0) count += 1;
+    }
+    return count;
+  }, [conversations, groups, chatPrefs]);
   const totalVisibleCount = visibleDirectCount + visibleGroupCount;
 
   const listItems = useMemo(() => {
@@ -422,22 +433,38 @@ export function ChatsScreen({
 
     const includeArchived = showArchivedView;
 
-    if (activeFilter === 'all' || activeFilter === 'groups' || includeArchived) {
+    if (
+      activeFilter === 'all' ||
+      activeFilter === 'unread' ||
+      activeFilter === 'groups' ||
+      includeArchived
+    ) {
       for (const group of groups) {
         const pref = chatPrefs[group.id];
         if (pref?.deleted) continue;
         if (Boolean(pref?.archived) !== includeArchived) continue;
+        if (activeFilter === 'unread' && !includeArchived && !(group.unreadCount && group.unreadCount > 0)) {
+          continue;
+        }
         const item: UnifiedChatItem = { kind: 'group', group, sortTime: group.lastMessageAt };
         if (pref?.pinned && !includeArchived) pinned.push(item);
         else regular.push(item);
       }
     }
 
-    if (activeFilter === 'all' || activeFilter === 'direct' || includeArchived) {
+    if (
+      activeFilter === 'all' ||
+      activeFilter === 'unread' ||
+      activeFilter === 'direct' ||
+      includeArchived
+    ) {
       for (const conversation of conversations) {
         const pref = chatPrefs[conversation.id];
         if (pref?.deleted) continue;
         if (Boolean(pref?.archived) !== includeArchived) continue;
+        if (activeFilter === 'unread' && !includeArchived && !(conversation.unreadCount > 0)) {
+          continue;
+        }
         const item: UnifiedChatItem = {
           kind: 'conversation',
           conversation,
@@ -1333,12 +1360,32 @@ export function ChatsScreen({
                       ) : null}
 
                       <div
-                        className={`text-[10px] mt-1 ${
-                          isMe ? 'text-white/75 text-right' : 'text-right'
+                        className={`text-[10px] mt-1 flex items-center justify-end gap-1 ${
+                          isMe ? 'text-white/75' : ''
                         }`}
                         style={!isMe ? { color: 'var(--rk-text-muted)' } : undefined}
                       >
-                        {formatChatTime(msg.createdAt)}
+                        <span>{formatChatTime(msg.createdAt)}</span>
+                        {isMe && !msg.deleted ? (
+                          activeChat.isGroup ? (
+                            <Check size={12} className="text-white/75 shrink-0" aria-label="Sent" />
+                          ) : msg.seenAt ? (
+                            <CheckCheck
+                              size={13}
+                              className="shrink-0"
+                              style={{ color: '#53BDEB' }}
+                              aria-label="Seen"
+                            />
+                          ) : msg.deliveredAt ? (
+                            <CheckCheck
+                              size={13}
+                              className="text-white/75 shrink-0"
+                              aria-label="Delivered"
+                            />
+                          ) : (
+                            <Check size={12} className="text-white/70 shrink-0" aria-label="Sent" />
+                          )
+                        ) : null}
                       </div>
                     </div>
 
@@ -1830,26 +1877,48 @@ export function ChatsScreen({
         </div>
 
         {/* Filter Pills */}
-        {!showArchivedView && visibleDirectCount > 0 && visibleGroupCount > 0 ? (
-          <div className="flex items-center gap-2">
+        {!showArchivedView && totalVisibleCount > 0 ? (
+          <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
             {(
               [
                 { id: 'all', label: `All ${totalVisibleCount}` },
-                { id: 'direct', label: `Direct ${visibleDirectCount}` },
-                { id: 'groups', label: `Groups ${visibleGroupCount}` },
+                { id: 'unread', label: visibleUnreadCount > 0 ? `Unread ${visibleUnreadCount}` : 'Unread' },
+                ...(visibleDirectCount > 0 && visibleGroupCount > 0
+                  ? [
+                      { id: 'direct' as const, label: `Direct ${visibleDirectCount}` },
+                      { id: 'groups' as const, label: `Groups ${visibleGroupCount}` },
+                    ]
+                  : []),
               ] as const
             ).map((f) => {
               const selected = activeFilter === f.id;
+              const isUnreadPill = f.id === 'unread' && visibleUnreadCount > 0;
               return (
                 <button
                   key={f.id}
                   type="button"
                   onClick={() => setActiveFilter(f.id)}
-                  className="px-3.5 py-1.5 rounded-full text-xs font-bold border cursor-pointer transition-colors"
+                  className="px-3.5 py-1.5 rounded-full text-xs font-bold border cursor-pointer transition-colors shrink-0"
                   style={{
-                    backgroundColor: selected ? 'var(--rk-surface-secondary)' : 'transparent',
-                    borderColor: selected ? 'var(--rk-accent)' : 'var(--rk-border-subtle)',
-                    color: selected ? 'var(--rk-text)' : 'var(--rk-text-muted)',
+                    backgroundColor: selected
+                      ? isUnreadPill
+                        ? 'rgba(16, 185, 129, 0.16)'
+                        : 'var(--rk-surface-secondary)'
+                      : 'transparent',
+                    borderColor: selected
+                      ? isUnreadPill
+                        ? '#10B981'
+                        : 'var(--rk-accent)'
+                      : isUnreadPill
+                        ? 'rgba(16, 185, 129, 0.45)'
+                        : 'var(--rk-border-subtle)',
+                    color: selected
+                      ? isUnreadPill
+                        ? '#34D399'
+                        : 'var(--rk-text)'
+                      : isUnreadPill
+                        ? '#34D399'
+                        : 'var(--rk-text-muted)',
                   }}
                 >
                   {f.label}
@@ -1921,11 +1990,24 @@ export function ChatsScreen({
               : item.conversation.lastMessage || 'Start a conversation';
             const time = formatChatTime(item.sortTime);
 
+            const unreadCount = isGroup
+              ? item.group.unreadCount || 0
+              : item.conversation.unreadCount || 0;
+            const isUnread = unreadCount > 0;
+            const isLastFromMe = isGroup
+              ? item.group.lastSenderUid === currentUser.uid
+              : item.conversation.lastSenderUid === currentUser.uid;
+            const isLastSeen = !isGroup && Boolean(item.conversation.lastMessageSeen);
+            const isLastDelivered = !isGroup && Boolean(item.conversation.lastMessageDelivered);
+
             return (
               <div
                 key={id}
-                className="relative flex items-center gap-3 px-4 py-3 border-b hover:bg-white/[0.02] transition-colors"
-                style={{ borderColor: 'var(--rk-border-subtle)' }}
+                className="relative flex items-center gap-3 px-4 py-3 border-b hover:bg-white/[0.03] transition-colors"
+                style={{
+                  borderColor: 'var(--rk-border-subtle)',
+                  backgroundColor: isUnread ? 'rgba(16, 185, 129, 0.08)' : undefined,
+                }}
               >
                 <button
                   type="button"
@@ -1945,7 +2027,7 @@ export function ChatsScreen({
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span
-                          className="font-bold text-sm truncate"
+                          className={`text-sm truncate ${isUnread ? 'font-extrabold' : 'font-bold'}`}
                           style={{ color: 'var(--rk-text)' }}
                         >
                           {title}
@@ -1957,23 +2039,60 @@ export function ChatsScreen({
                           <BellOff size={12} style={{ color: 'var(--rk-text-muted)' }} />
                         ) : null}
                       </div>
-                      <span className="text-[11px] shrink-0" style={{ color: 'var(--rk-text-muted)' }}>
+                      <span
+                        className={`text-[11px] shrink-0 ${isUnread ? 'font-bold' : ''}`}
+                        style={{ color: isUnread ? '#10B981' : 'var(--rk-text-muted)' }}
+                      >
                         {time}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 mt-0.5">
-                      <p
-                        className="text-xs truncate"
-                        style={{ color: 'var(--rk-text-secondary)' }}
-                      >
-                        {preview}
-                      </p>
-                      {!isGroup && item.conversation.unreadCount > 0 ? (
-                        <span
-                          className="w-5 h-5 rounded-full text-[10px] font-bold text-white flex items-center justify-center shrink-0"
-                          style={{ backgroundColor: 'var(--rk-accent)' }}
+                      <div className="flex items-center gap-1 min-w-0">
+                        {isLastFromMe && !isUnread ? (
+                          isGroup ? (
+                            <Check
+                              size={13}
+                              className="shrink-0"
+                              style={{ color: 'var(--rk-text-muted)' }}
+                            />
+                          ) : isLastSeen ? (
+                            <CheckCheck
+                              size={14}
+                              className="shrink-0"
+                              style={{ color: '#53BDEB' }}
+                            />
+                          ) : isLastDelivered ? (
+                            <CheckCheck
+                              size={14}
+                              className="shrink-0"
+                              style={{ color: 'var(--rk-text-muted)' }}
+                            />
+                          ) : (
+                            <Check
+                              size={13}
+                              className="shrink-0"
+                              style={{ color: 'var(--rk-text-muted)' }}
+                            />
+                          )
+                        ) : null}
+                        <p
+                          className={`text-xs truncate ${isUnread ? 'font-semibold' : ''}`}
+                          style={{
+                            color: isUnread ? 'var(--rk-text)' : 'var(--rk-text-secondary)',
+                          }}
                         >
-                          {item.conversation.unreadCount}
+                          {preview}
+                        </p>
+                      </div>
+                      {isUnread ? (
+                        <span
+                          className="min-w-[20px] h-5 px-1.5 rounded-full text-[10px] font-extrabold flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: pref?.muted ? 'var(--rk-surface-tertiary)' : '#10B981',
+                            color: pref?.muted ? 'var(--rk-text)' : '#051B11',
+                          }}
+                        >
+                          {unreadCount > 99 ? '99+' : unreadCount}
                         </span>
                       ) : null}
                     </div>
