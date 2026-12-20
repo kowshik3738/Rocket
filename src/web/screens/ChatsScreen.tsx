@@ -807,6 +807,7 @@ export function ChatsScreen({
         <header
           className="flex items-center justify-between px-3 py-3 border-b shrink-0"
           style={{
+            paddingTop: 'calc(0.75rem + env(safe-area-inset-top, 0px))',
             backgroundColor: 'var(--rk-surface)',
             borderColor: 'var(--rk-border-subtle)',
           }}
@@ -1461,7 +1462,6 @@ export function ChatsScreen({
         ) : (
           <form
             onSubmit={(e) => void handleSend(e)}
-            autoComplete="off"
             noValidate
             className="flex items-end gap-2 px-3 pt-2.5 border-t shrink-0"
             style={{
@@ -1499,11 +1499,10 @@ export function ChatsScreen({
               rows={1}
               name="rocket_chat_draft"
               id="rocket_chat_draft"
-              autoComplete="off"
+              autoComplete="on"
               autoCorrect="on"
               autoCapitalize="sentences"
               spellCheck={true}
-              aria-autocomplete="none"
               enterKeyHint="send"
               data-lpignore="true"
               data-1p-ignore="true"
@@ -1601,9 +1600,12 @@ export function ChatsScreen({
 
   // Chats List View
   return (
-    <div className="pb-28">
+    <div className="pb-28" style={{ paddingBottom: 'calc(7rem + env(safe-area-inset-bottom, 0px))' }}>
       {/* Header */}
-      <header className="flex items-center justify-between px-4 pt-3 pb-2">
+      <header
+        className="flex items-center justify-between px-4 pt-3 pb-2"
+        style={{ paddingTop: 'calc(0.75rem + env(safe-area-inset-top, 0px))' }}
+      >
         <RocketBrand compact showSpark />
 
         <div className="flex items-center gap-2">

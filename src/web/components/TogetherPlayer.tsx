@@ -33,6 +33,7 @@ declare global {
           events?: {
             onReady?: (event: { target: YTPlayerInstance }) => void;
             onStateChange?: (event: { data: number; target: YTPlayerInstance }) => void;
+            onError?: (event: { data: number; target: YTPlayerInstance }) => void;
           };
         },
       ) => YTPlayerInstance;
@@ -123,7 +124,10 @@ export function TogetherPlayer({
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [ytReady, setYtReady] = useState(false);
+  const [ytError, setYtError] = useState<string | null>(null);
 
+  const canScreenShare =
+    typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getDisplayMedia);
   const activeScreenStream = localScreenStream || remoteScreenStream;
   const ytId = room.sourceType === 'youtube' ? extractYouTubeId(room.mediaUrl) : null;
   const isHtml5Video = room.sourceType === 'video_url' || room.sourceType === 'local_file';
@@ -142,6 +146,7 @@ export function TogetherPlayer({
   useEffect(() => {
     setAutoplayBlocked(false);
     setVideoError(null);
+    setYtError(null);
     setDuration(0);
   }, [room.mediaUrl, room.sourceType]);
 
@@ -232,10 +237,12 @@ export function TogetherPlayer({
           modestbranding: 1,
           playsinline: 1,
           controls: canControl ? 1 : 0,
+          origin: window.location.origin,
         },
         events: {
           onReady: (e) => {
             if (cancelled) return;
+            setYtError(null);
             setYtReady(true);
             const targetTime = getExpectedTime();
             isRemoteSyncRef.current = true;
@@ -257,6 +264,18 @@ export function TogetherPlayer({
               onSendPlayback('play', { currentTime: current });
             } else if (e.data === window.YT.PlayerState.PAUSED) {
               onSendPlayback('pause', { currentTime: current });
+            }
+          },
+          onError: (e) => {
+            if (cancelled) return;
+            if (e.data === 101 || e.data === 150 || e.data === 153) {
+              setYtError(
+                'The video owner disabled embedded playback inside apps. Try another YouTube video or open it on YouTube.',
+              );
+            } else if (e.data === 100) {
+              setYtError('This YouTube video is private or was removed.');
+            } else {
+              setYtError('Could not load this YouTube video here. Try another link or open it on YouTube.');
             }
           },
         },
@@ -444,7 +463,22 @@ export function TogetherPlayer({
             </div>
           </>
         ) : ytId ? (
-          <div ref={ytHostRef} className="w-full h-full" />
+          <div className="relative w-full h-full">
+            <div ref={ytHostRef} className="w-full h-full" />
+            {ytError ? (
+              <div className="absolute inset-0 bg-black/90 p-5 flex flex-col items-center justify-center gap-3 text-center text-white">
+                <p className="text-xs text-slate-200 max-w-xs leading-relaxed">{ytError}</p>
+                <a
+                  href={`https://www.youtube.com/watch?v=${ytId}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold text-white bg-[#FF0000]"
+                >
+                  Open on YouTube <ExternalLink size={13} />
+                </a>
+              </div>
+            ) : null}
+          </div>
         ) : isHtml5Video && isValidSafeUrl(room.mediaUrl) ? (
           <>
             <video
@@ -521,19 +555,23 @@ export function TogetherPlayer({
               <MonitorPlay size={28} />
             </div>
             <div className="text-white font-extrabold text-base">
-              Share Any Tab or App Live
+              {canScreenShare ? 'Share Any Tab or App Live' : 'Watch Live From Desktop'}
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Share your Netflix, Prime Video, Hotstar, or movie player tab so everyone in this room watches together in real time with audio.
+              {canScreenShare
+                ? 'Share your Netflix, Prime Video, Hotstar, or movie player tab so everyone in this room watches together in real time with audio.'
+                : 'Android apps cannot capture your screen inside WebView. Start the screen share from Chrome or Edge on a laptop/desktop — it will stream live right here on your phone!'}
             </p>
-            <button
-              type="button"
-              onClick={() => void onStartScreenShare()}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-xs font-bold text-white cursor-pointer"
-              style={{ backgroundColor: '#FF3E83' }}
-            >
-              <MonitorPlay size={15} /> Start Sharing Screen / Tab
-            </button>
+            {canScreenShare ? (
+              <button
+                type="button"
+                onClick={() => void onStartScreenShare()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-xs font-bold text-white cursor-pointer"
+                style={{ backgroundColor: '#FF3E83' }}
+              >
+                <MonitorPlay size={15} /> Start Sharing Screen / Tab
+              </button>
+            ) : null}
           </div>
         ) : (
           <div className="p-5 text-center space-y-3 max-w-md">
@@ -547,17 +585,21 @@ export function TogetherPlayer({
               {formatPlaybackTime(displayTime)}
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              {conf.name} protects direct embeds. Share your {conf.name} browser tab live so friends watch right here, or open {conf.name} side-by-side with the synced timer above.
+              {canScreenShare
+                ? `${conf.name} blocks direct embeds due to DRM. Share your ${conf.name} browser tab live so friends watch right here, or open ${conf.name} side-by-side with the synced timer above.`
+                : `${conf.name} blocks embedding inside apps due to DRM. Open ${conf.name} and press Play together with the synced timer above, or share your ${conf.name} tab from a desktop browser (Chrome/Edge) to stream live here.`}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => void onStartScreenShare()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold text-white cursor-pointer"
-                style={{ backgroundColor: '#FF3E83' }}
-              >
-                <MonitorPlay size={14} /> Share {conf.name} Tab Live
-              </button>
+              {canScreenShare ? (
+                <button
+                  type="button"
+                  onClick={() => void onStartScreenShare()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold text-white cursor-pointer"
+                  style={{ backgroundColor: '#FF3E83' }}
+                >
+                  <MonitorPlay size={14} /> Share {conf.name} Tab Live
+                </button>
+              ) : null}
               {isValidSafeUrl(room.mediaUrl) ? (
                 <a
                   href={room.mediaUrl}
@@ -686,7 +728,7 @@ export function TogetherPlayer({
               >
                 <MonitorStop size={13} /> Stop Share
               </button>
-            ) : (
+            ) : canScreenShare ? (
               <button
                 type="button"
                 onClick={() => void onStartScreenShare()}
@@ -699,7 +741,7 @@ export function TogetherPlayer({
               >
                 <MonitorPlay size={13} /> Share Tab
               </button>
-            )}
+            ) : null}
           </div>
 
           <div className="flex items-center gap-1.5">

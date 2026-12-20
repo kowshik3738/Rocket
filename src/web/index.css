@@ -1,6 +1,8 @@
 @import "tailwindcss";
 
 :root {
+  --rk-safe-top: env(safe-area-inset-top, 0px);
+  --rk-safe-bottom: env(safe-area-inset-bottom, 0px);
   --rk-bg: #080A11;
   --rk-surface: #111625;
   --rk-surface-secondary: #182033;

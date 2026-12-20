@@ -92,11 +92,14 @@ export function UserProfileScreen({
   const isPrivateLocked = isPrivateAccount && !isFriend;
 
   return (
-    <div className="pb-28">
+    <div className="pb-28" style={{ paddingBottom: 'calc(7rem + env(safe-area-inset-bottom, 0px))' }}>
       {/* Top Bar */}
       <header
         className="flex items-center justify-between gap-3 px-4 py-3 border-b"
-        style={{ borderColor: 'var(--rk-border-subtle)' }}
+        style={{
+          paddingTop: 'calc(0.75rem + env(safe-area-inset-top, 0px))',
+          borderColor: 'var(--rk-border-subtle)',
+        }}
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <button

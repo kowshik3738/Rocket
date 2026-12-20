@@ -114,7 +114,10 @@ function RocketShell() {
 
         {/* Real-time Incoming Watch Party Invite Banner */}
         {incomingInvite ? (
-          <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-[460px] rounded-2xl border p-3.5 shadow-2xl flex items-center justify-between gap-3 bg-[#111625] border-[#7052FF]/50">
+          <div
+            className="fixed left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-[460px] rounded-2xl border p-3.5 shadow-2xl flex items-center justify-between gap-3 bg-[#111625] border-[#7052FF]/50"
+            style={{ top: 'calc(0.75rem + env(safe-area-inset-top, 0px))' }}
+          >
             <div className="min-w-0">
               <div className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#38BDF8]">
                 <Sparkles size={11} /> Watch Party Invite
@@ -145,7 +148,10 @@ function RocketShell() {
             </div>
           </div>
         ) : incomingGameInvite ? (
-          <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-[460px] rounded-2xl border p-3.5 shadow-2xl flex items-center justify-between gap-3 bg-[#111625] border-[#10B981]/50">
+          <div
+            className="fixed left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-[460px] rounded-2xl border p-3.5 shadow-2xl flex items-center justify-between gap-3 bg-[#111625] border-[#10B981]/50"
+            style={{ top: 'calc(0.75rem + env(safe-area-inset-top, 0px))' }}
+          >
             <div className="min-w-0">
               <div className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#10B981]">
                 <Sparkles size={11} /> Game Invite
@@ -218,7 +224,10 @@ function RocketShell() {
 
         {/* Toast Notification */}
         {toastMessage ? (
-          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-full text-xs font-bold text-white shadow-xl border border-white/15 bg-[#182033]">
+          <div
+            className="fixed left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-full text-xs font-bold text-white shadow-xl border border-white/15 bg-[#182033]"
+            style={{ top: 'calc(1rem + env(safe-area-inset-top, 0px))' }}
+          >
             {toastMessage}
           </div>
         ) : null}
@@ -227,8 +236,9 @@ function RocketShell() {
         {!hideBottomBar ? (
         <nav
           aria-label="Primary navigation"
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 w-[94%] max-w-[500px] h-16 rounded-3xl border backdrop-blur-md flex items-center justify-around px-1.5 shadow-2xl"
+          className="fixed left-1/2 -translate-x-1/2 z-30 w-[94%] max-w-[500px] h-16 rounded-3xl border backdrop-blur-md flex items-center justify-around px-1.5 shadow-2xl"
           style={{
+            bottom: 'calc(1rem + env(safe-area-inset-bottom, 0px))',
             backgroundColor: 'var(--rk-dock-bg)',
             borderColor: 'var(--rk-dock-border)',
           }}

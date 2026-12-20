@@ -91,9 +91,12 @@ export function ProfileScreen({
   };
 
   return (
-    <div className="pb-28">
+    <div className="pb-28" style={{ paddingBottom: 'calc(7rem + env(safe-area-inset-bottom, 0px))' }}>
       {/* Top Bar */}
-      <header className="flex items-center justify-between px-4 pt-3 pb-2">
+      <header
+        className="flex items-center justify-between px-4 pt-3 pb-2"
+        style={{ paddingTop: 'calc(0.75rem + env(safe-area-inset-top, 0px))' }}
+      >
         <div className="flex items-center gap-1.5 min-w-0">
           {currentUser.accountPrivacy === 'private' ? (
             <Lock size={15} style={{ color: 'var(--rk-text-secondary)' }} className="shrink-0" />

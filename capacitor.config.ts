@@ -6,7 +6,7 @@ const config: CapacitorConfig = {
   webDir: 'dist',
   android: {
     allowMixedContent: false,
-    captureInput: true,
+    captureInput: false,
     webContentsDebuggingEnabled: false,
     backgroundColor: '#080A11',
   },
@@ -17,6 +17,10 @@ const config: CapacitorConfig = {
     FirebaseAuthentication: {
       skipNativeAuth: true,
       providers: ['google.com'],
+    },
+    SystemBars: {
+      style: 'DARK',
+      insetsHandling: 'native',
     },
   },
 };

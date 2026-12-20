@@ -1,4 +1,9 @@
+import { Capacitor } from '@capacitor/core';
+
 const RAW_SERVER_URL = (import.meta.env.VITE_SERVER_URL || '').trim().replace(/\/+$/, '');
+
+export const SERVER_URL = RAW_SERVER_URL;
+export const isMissingNativeServerUrl = Capacitor.isNativePlatform() && !RAW_SERVER_URL;
 
 export function apiUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;

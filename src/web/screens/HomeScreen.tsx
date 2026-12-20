@@ -246,11 +246,12 @@ export function HomeScreen({
   };
 
   return (
-    <div ref={topRef} className="pb-28">
+    <div ref={topRef} className="pb-28" style={{ paddingBottom: 'calc(7rem + env(safe-area-inset-bottom, 0px))' }}>
       {/* Top Bar */}
       <header
         className="sticky top-0 z-20 flex items-center justify-between px-4 py-3 backdrop-blur-md border-b"
         style={{
+          paddingTop: 'calc(0.75rem + env(safe-area-inset-top, 0px))',
           backgroundColor: 'color-mix(in srgb, var(--rk-bg) 88%, transparent)',
           borderColor: 'var(--rk-border-subtle)',
         }}
@@ -526,12 +527,14 @@ export function HomeScreen({
 
             {/* Reply Input or Owner Viewers Bar */}
             {activeStory.authorUid !== currentUser.uid ? (
-              <form onSubmit={handleSendStoryReply} autoComplete="off" noValidate className="flex items-center gap-2 relative z-10">
+              <form onSubmit={handleSendStoryReply} noValidate className="flex items-center gap-2 relative z-10">
                 <input
                   type="text"
                   name="rocket_story_reply"
-                  autoComplete="off"
-                  aria-autocomplete="none"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   data-lpignore="true"
                   data-1p-ignore="true"
                   data-form-type="other"

@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { apiUrl, wsUrl } from './config';
+import { apiUrl, isMissingNativeServerUrl, wsUrl } from './config';
 import { getIdTokenOrNull } from './firebase';
 import { useRocket } from './store';
 import {
@@ -493,6 +493,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
 
     const connect = () => {
       if (disposed) return;
+      if (isMissingNativeServerUrl) {
+        setConnected(false);
+        setConnectionError(
+          'This APK was built without VITE_SERVER_URL. Add Rocket’s live server URL in GitHub Secrets (VITE_SERVER_URL) and rebuild to enable Watch Parties, Games, Calls, and Uploads.',
+        );
+        return;
+      }
       const ws = new WebSocket(wsUrl('/ws/together'));
       wsRef.current = ws;
 
@@ -1017,7 +1024,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
 
   const startScreenShare = useCallback(async (): Promise<boolean> => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      showToast('Screen sharing is not supported in this browser.');
+      showToast('Live screen sharing needs a desktop browser (Chrome/Edge). Android WebView does not support capturing your screen.');
       return false;
     }
     try {
@@ -1170,6 +1177,12 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       remoteAudioStreams,
       dismissInvite: () => setIncomingInvite(null),
       createRoom: (input) => {
+        if (isMissingNativeServerUrl) {
+          showToastRef.current(
+            'Rebuild APK with VITE_SERVER_URL set so Watch Parties can reach Rocket’s server.',
+          );
+          return;
+        }
         if (wsAuthedRef.current) {
           sendWs({ type: 'room:create', ...input });
           return;

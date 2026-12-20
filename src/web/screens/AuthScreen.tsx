@@ -113,7 +113,11 @@ export function AuthScreen() {
     return (
       <div
         className="min-h-screen flex flex-col justify-center px-6 py-10 max-w-md mx-auto"
-        style={{ backgroundColor: 'var(--rk-bg)' }}
+        style={{
+          backgroundColor: 'var(--rk-bg)',
+          paddingTop: 'calc(2.5rem + env(safe-area-inset-top, 0px))',
+          paddingBottom: 'calc(2.5rem + env(safe-area-inset-bottom, 0px))',
+        }}
       >
         <div className="mb-6 flex flex-col items-center text-center gap-2.5">
           <RocketBrand showSpark />
@@ -311,7 +315,11 @@ export function AuthScreen() {
   return (
     <div
       className="min-h-screen flex flex-col justify-center px-6 py-10 max-w-md mx-auto"
-      style={{ backgroundColor: 'var(--rk-bg)' }}
+      style={{
+        backgroundColor: 'var(--rk-bg)',
+        paddingTop: 'calc(2.5rem + env(safe-area-inset-top, 0px))',
+        paddingBottom: 'calc(2.5rem + env(safe-area-inset-bottom, 0px))',
+      }}
     >
       <div className="mb-7 flex flex-col items-center text-center gap-2.5">
         <RocketBrand showSpark />

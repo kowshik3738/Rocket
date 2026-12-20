@@ -33,6 +33,7 @@ import {
   GAME_CONFIG,
   GameType,
   isValidSafeUrl,
+  normalizeSafeUrl,
   TOGETHER_QUICK_PICKS,
   WATCH_SOURCE_CONFIG,
   WatchSourceType,
@@ -205,16 +206,20 @@ export function TogetherScreen() {
     let mediaTitle = conf.name;
 
     if (selectedSource === 'youtube') {
-      if (!extractYouTubeId(finalUrl)) {
-        setModalError('Enter a valid YouTube link or 11-character video ID.');
+      const ytId = extractYouTubeId(finalUrl);
+      if (!ytId) {
+        setModalError('Enter a valid YouTube link (youtube.com, youtu.be, Shorts) or 11-character video ID.');
         return;
       }
+      finalUrl = `https://www.youtube.com/watch?v=${ytId}`;
       mediaTitle = roomTitle.trim() || 'YouTube Video';
     } else if (selectedSource === 'drive') {
-      if (!extractGoogleDriveEmbedUrl(finalUrl)) {
+      const normalizedDrive = normalizeSafeUrl(finalUrl);
+      if (!extractGoogleDriveEmbedUrl(normalizedDrive)) {
         setModalError('Enter a valid Google Drive share link (drive.google.com/file/d/...).');
         return;
       }
+      finalUrl = normalizedDrive;
       mediaTitle = roomTitle.trim() || 'Google Drive Video';
     } else if (selectedSource === 'local_file') {
       if (!localFile) {
@@ -236,10 +241,12 @@ export function TogetherScreen() {
       finalUrl = '';
       mediaTitle = 'Live Screen Share';
     } else {
-      if (!isValidSafeUrl(finalUrl)) {
+      const normalizedUrl = normalizeSafeUrl(finalUrl || conf.portalUrl || '');
+      if (!isValidSafeUrl(normalizedUrl)) {
         setModalError('Provide a valid https:// video link or streaming URL.');
         return;
       }
+      finalUrl = normalizedUrl;
       mediaTitle = roomTitle.trim() || conf.name;
     }
 
@@ -256,7 +263,11 @@ export function TogetherScreen() {
     setSubmitting(false);
     setUploadProgress(null);
 
-    if (selectedSource === 'screen_share') {
+    if (
+      selectedSource === 'screen_share' &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+    ) {
       window.setTimeout(() => {
         void startScreenShare();
       }, 450);
@@ -302,10 +313,14 @@ export function TogetherScreen() {
         showToast('Paste a valid YouTube, Google Drive, or MP4 link.');
         return;
       }
+      const ytId = src === 'youtube' ? extractYouTubeId(queueUrl) : null;
+      const finalUrl = ytId
+        ? `https://www.youtube.com/watch?v=${ytId}`
+        : normalizeSafeUrl(queueUrl);
       addToQueue(
         queueTitle.trim() || WATCH_SOURCE_CONFIG[src].name,
         src,
-        queueUrl.trim(),
+        finalUrl,
       );
       setQueueUrl('');
       setQueueTitle('');
@@ -318,7 +333,11 @@ export function TogetherScreen() {
         showToast('Paste a valid YouTube, Google Drive, or MP4 link.');
         return;
       }
-      switchRoomSource(src, switchUrl.trim(), switchTitle.trim() || WATCH_SOURCE_CONFIG[src].name);
+      const ytId = src === 'youtube' ? extractYouTubeId(switchUrl) : null;
+      const finalUrl = ytId
+        ? `https://www.youtube.com/watch?v=${ytId}`
+        : normalizeSafeUrl(switchUrl);
+      switchRoomSource(src, finalUrl, switchTitle.trim() || WATCH_SOURCE_CONFIG[src].name);
       setSwitchUrl('');
       setSwitchTitle('');
       setRoomPanel('chat');
@@ -343,6 +362,7 @@ export function TogetherScreen() {
         <header
           className="flex items-center justify-between gap-2 px-3 py-2.5 border-b shrink-0"
           style={{
+            paddingTop: 'calc(0.625rem + env(safe-area-inset-top, 0px))',
             backgroundColor: 'var(--rk-surface)',
             borderColor: 'var(--rk-border-subtle)',
           }}
@@ -970,10 +990,11 @@ export function TogetherScreen() {
     };
 
     return (
-      <div className="pb-28">
+      <div className="pb-28" style={{ paddingBottom: 'calc(7rem + env(safe-area-inset-bottom, 0px))' }}>
         <header
           className="flex items-center justify-between gap-2 px-3 py-2.5 border-b sticky top-0 z-20"
           style={{
+            paddingTop: 'calc(0.625rem + env(safe-area-inset-top, 0px))',
             backgroundColor: 'var(--rk-bg)',
             borderColor: 'var(--rk-border-subtle)',
           }}
@@ -1337,10 +1358,13 @@ export function TogetherScreen() {
 
   // ==================== TOGETHER LOBBY ====================
   return (
-    <div className="pb-28">
+    <div className="pb-28" style={{ paddingBottom: 'calc(7rem + env(safe-area-inset-bottom, 0px))' }}>
       <header
         className="flex items-center justify-between px-4 py-3 border-b"
-        style={{ borderColor: 'var(--rk-border-subtle)' }}
+        style={{
+          paddingTop: 'calc(0.75rem + env(safe-area-inset-top, 0px))',
+          borderColor: 'var(--rk-border-subtle)',
+        }}
       >
         <div>
           <h1 className="text-xl font-extrabold tracking-tight" style={{ color: 'var(--rk-text)' }}>
@@ -1938,7 +1962,10 @@ export function TogetherScreen() {
                 color: 'var(--rk-text)',
               }}
             >
-              Right after creating the room, pick your Netflix, Prime Video, Hotstar, or movie tab to stream live with audio to all friends who join.
+              {typeof navigator !== 'undefined' &&
+              typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+                ? 'Right after creating the room, pick your Netflix, Prime Video, Hotstar, or movie tab to stream live with audio to all friends who join.'
+                : 'Note: Android apps/WebView cannot capture your screen. You can create the room here and share the code with a friend on a desktop browser (Chrome/Edge) to stream live into this room.'}
             </div>
           ) : selectedSource === 'local_file' ? (
             <div className="space-y-2">

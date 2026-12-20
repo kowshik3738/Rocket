@@ -178,6 +178,24 @@ jobs:
           console.log('Patched AndroidManifest.xml successfully');
           EOF
 
+      - name: Style Android native system bars and theme
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const file = 'android/app/src/main/res/values/styles.xml';
+          if (fs.existsSync(file)) {
+            let styles = fs.readFileSync(file, 'utf8');
+            if (!styles.includes('android:statusBarColor')) {
+              styles = styles.replace(
+                '</style>',
+                '        <item name="android:statusBarColor">#080A11</item>\n        <item name="android:navigationBarColor">#080A11</item>\n        <item name="android:windowBackground">#080A11</item>\n        <item name="android:windowLightStatusBar">false</item>\n    </style>'
+              );
+              fs.writeFileSync(file, styles, 'utf8');
+              console.log('Patched styles.xml for dark Rocket status and navigation bars');
+            }
+          }
+          EOF
+
       - name: Copy Rocket app icon into Android mipmaps
         run: |
           if ! command -v convert >/dev/null 2>&1; then

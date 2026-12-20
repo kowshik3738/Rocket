@@ -488,8 +488,21 @@ export const TOGETHER_QUICK_PICKS: Array<{
   },
 ];
 
+export function normalizeSafeUrl(input: string): string {
+  let trimmed = input.trim();
+  if (!trimmed) return '';
+  // Extract first URL if the user pasted share text (e.g. "Watch this https://...")
+  const embeddedUrl = trimmed.match(/https?:\/\/[^\s<>'"]+/i);
+  if (embeddedUrl) {
+    trimmed = embeddedUrl[0].replace(/[),.;!?]+$/, '');
+  } else if (!trimmed.startsWith('/') && /^[a-z0-9-]+(\.[a-z0-9-]+)+([/:?#]|$)/i.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
 export function isValidSafeUrl(input: string): boolean {
-  const trimmed = input.trim();
+  const trimmed = normalizeSafeUrl(input);
   if (!trimmed) return false;
   if (trimmed.startsWith('/api/together/media/')) return true;
   try {
@@ -501,7 +514,7 @@ export function isValidSafeUrl(input: string): boolean {
 }
 
 export function extractGoogleDriveEmbedUrl(input: string): string | null {
-  const trimmed = input.trim();
+  const trimmed = normalizeSafeUrl(input);
   if (!isValidSafeUrl(trimmed)) return null;
   const match = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
   if (match) return `https://drive.google.com/file/d/${match[1]}/preview`;
@@ -529,23 +542,32 @@ export function formatPlaybackTime(seconds: number): string {
 }
 
 export function extractYouTubeId(input: string): string | null {
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  const raw = input.trim();
+  if (!raw) return null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(raw)) return raw;
+
+  const candidate = normalizeSafeUrl(raw);
   try {
-    const url = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
-    if (url.hostname.includes('youtu.be')) {
+    const url = new URL(/^https?:\/\//i.test(candidate) ? candidate : `https://${candidate}`);
+    const host = url.hostname.toLowerCase();
+    if (host === 'youtu.be' || host.endsWith('.youtu.be')) {
       const id = url.pathname.replace(/^\//, '').split('/')[0];
-      return id && id.length >= 6 ? id : null;
+      return id && /^[a-zA-Z0-9_-]{6,}$/.test(id) ? id : null;
     }
-    const v = url.searchParams.get('v');
-    if (v) return v;
-    const embedMatch = url.pathname.match(/\/(?:embed|shorts|live)\/([a-zA-Z0-9_-]{6,})/);
-    if (embedMatch) return embedMatch[1];
+    if (host.includes('youtube.com') || host.includes('youtube-nocookie.com')) {
+      const v = url.searchParams.get('v') || url.searchParams.get('vi');
+      if (v && /^[a-zA-Z0-9_-]{6,}$/.test(v)) return v;
+      const pathMatch = url.pathname.match(/\/(?:embed|shorts|live|v)\/([a-zA-Z0-9_-]{6,})/);
+      if (pathMatch) return pathMatch[1];
+    }
   } catch {
-    return null;
+    // Fallback regex for messy mobile share snippets
   }
-  return null;
+
+  const fallback = raw.match(
+    /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#\s]*&)?v=|embed\/|shorts\/|live\/|v\/))([a-zA-Z0-9_-]{6,15})/i,
+  );
+  return fallback ? fallback[1] : null;
 }
 
 const AVATAR_COLORS = [
