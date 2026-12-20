@@ -154,6 +154,8 @@ jobs:
             'android.permission.READ_MEDIA_VIDEO',
             'android.permission.READ_MEDIA_AUDIO',
             'android.permission.POST_NOTIFICATIONS',
+            'android.permission.WAKE_LOCK',
+            'android.permission.VIBRATE',
           ];
           for (const p of perms) {
             if (!xml.includes(p)) {
@@ -164,6 +166,12 @@ jobs:
             xml = xml.replace(
               '<application',
               '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n    <application'
+            );
+          }
+          if (!xml.includes('com.google.firebase.messaging.default_notification_channel_id')) {
+            xml = xml.replace(
+              '</application>',
+              '        <meta-data\n            android:name="com.google.firebase.messaging.default_notification_channel_id"\n            android:value="messages" />\n        <meta-data\n            android:name="com.google.firebase.messaging.default_notification_color"\n            android:resource="@color/colorAccent" />\n    </application>'
             );
           }
           if (xml.includes('android:windowSoftInputMode=')) {

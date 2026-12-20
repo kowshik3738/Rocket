@@ -41,14 +41,19 @@ import {
   OperationType,
   usernameToAuthEmail,
 } from './firebase';
+import { notifyServerOfMessage, unregisterPushNotifications } from './push';
 import {
   AccountPrivacy,
+  CallLogMeta,
+  CallLogOutcome,
   ChatAttachment,
   ChatMessage,
   ChatPref,
   Conversation,
+  formatCallLogMessageText,
   formatPlaybackTime,
   GroupChat,
+  parseCallLogMessageText,
   Post,
   PostComment,
   ReplyPreview,
@@ -245,20 +250,35 @@ function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessa
   const isDeleted = Boolean(data.deletedAt) || Boolean(data.deleted);
 
   if (typeof data.callId === 'string' && data.callId) {
-    const callKind = data.callType === 'video' ? 'Video' : 'Voice';
-    const outcome =
-      typeof data.callOutcome === 'string' ? data.callOutcome : 'ended';
+    const kind = data.callType === 'video' ? 'video' : 'voice';
+    const rawOutcome = typeof data.callOutcome === 'string' ? data.callOutcome : 'completed';
+    const outcome: CallLogOutcome =
+      rawOutcome === 'declined'
+        ? 'declined'
+        : rawOutcome === 'cancelled'
+          ? 'cancelled'
+          : rawOutcome === 'missed'
+            ? 'missed'
+            : 'completed';
+    const answeredMs = tsToMillis(data.callAnsweredAt);
+    const endedMs = tsToMillis(data.callEndedAt);
+    const durationSec =
+      outcome === 'completed' && answeredMs > 0 && endedMs >= answeredMs
+        ? Math.max(1, Math.round((endedMs - answeredMs) / 1000))
+        : 0;
+    const callLog: CallLogMeta = { kind, outcome, durationSec };
     return {
       id,
       senderId: typeof data.callerId === 'string' ? data.callerId : '',
-      text: `${data.callType === 'video' ? '📹' : '📞'} ${callKind} call · ${outcome}`,
+      text: formatCallLogMessageText(callLog),
       imageUrl: null,
       attachment: null,
       watchInvite: null,
+      callLog,
       replyTo: null,
       reactions: {},
       deleted: false,
-      createdAt: tsToMillis(data.createdAt) || tsToMillis(data.callEndedAt),
+      createdAt: tsToMillis(data.createdAt) || endedMs,
     };
   }
 
@@ -330,6 +350,8 @@ function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessa
           : '📍 Location'
         : rawText;
 
+  const callLog = !isDeleted && !attachment && !data.imageUrl ? parseCallLogMessageText(text) : null;
+
   return {
     id,
     senderId: typeof data.senderId === 'string' ? data.senderId : '',
@@ -337,6 +359,7 @@ function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessa
     imageUrl: !isDeleted && typeof data.imageUrl === 'string' && data.imageUrl ? data.imageUrl : null,
     attachment,
     watchInvite: (data.watchInvite as WatchInviteMeta | null | undefined) ?? null,
+    callLog,
     replyTo,
     reactions:
       data.reactions && typeof data.reactions === 'object'
@@ -410,6 +433,7 @@ interface RocketContextValue {
       attachment?: ChatAttachment | null;
       replyTo?: ReplyPreview | null;
       watchInvite?: WatchInviteMeta | null;
+      messageId?: string;
     },
   ) => void;
   reactToMessage: (chatId: string, isGroup: boolean, messageId: string, emoji: string) => void;
@@ -1413,6 +1437,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       },
 
       signOut: async () => {
+        await unregisterPushNotifications();
         if (signedInUid) {
           await setDoc(doc(db, 'userPresence', signedInUid), {
             uid: signedInUid,
@@ -1692,7 +1717,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         const imgUrl = toHttpsUrl(options?.imageUrl);
         if (!clean && !imgUrl && !att && !options?.watchInvite) return;
 
-        const msgId = makeDocId('msg');
+        const customId = options?.messageId?.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 100);
+        const msgId = customId || makeDocId('msg');
         const conv = convsAsA[conversationId] || convsAsB[conversationId];
         const parts = conversationId.split('_');
         const recipientId =
@@ -1767,6 +1793,14 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               lastMessage: preview.slice(0, 5000),
               lastMessageAt: serverTimestamp(),
               lastMessageSenderId: signedInUid,
+            });
+            notifyServerOfMessage({
+              chatId: conversationId,
+              isGroup: false,
+              recipientIds: [recipientId],
+              senderName: currentUser.displayName || currentUser.username || 'Rocket Friend',
+              preview,
+              isCallLog: Boolean(customId && customId.startsWith('calllog_')),
             });
           } catch (error) {
             handleFirestoreError(
@@ -1874,6 +1908,17 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               lastMessageSenderId: signedInUid,
               updatedAt: serverTimestamp(),
             });
+            const grp = rawGroups.find((g) => g.id === groupId);
+            if (grp && grp.memberIds.length > 0) {
+              notifyServerOfMessage({
+                chatId: groupId,
+                isGroup: true,
+                recipientIds: grp.memberIds.filter((m) => m !== signedInUid),
+                senderName: currentUser.displayName || currentUser.username || 'Rocket Friend',
+                chatTitle: grp.name,
+                preview: previewBase,
+              });
+            }
           } catch (error) {
             handleFirestoreError(
               error,

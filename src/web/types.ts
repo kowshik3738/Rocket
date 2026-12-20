@@ -90,6 +90,14 @@ export interface ChatAttachment {
   waveform?: number[];
 }
 
+export type CallLogOutcome = 'completed' | 'missed' | 'declined' | 'cancelled';
+
+export interface CallLogMeta {
+  kind: DirectCallKind;
+  outcome: CallLogOutcome;
+  durationSec: number;
+}
+
 export interface ChatMessage {
   id: string;
   senderId: string;
@@ -97,6 +105,7 @@ export interface ChatMessage {
   imageUrl?: string | null;
   attachment?: ChatAttachment | null;
   watchInvite?: WatchInviteMeta | null;
+  callLog?: CallLogMeta | null;
   createdAt: number;
   replyTo?: ReplyPreview | null;
   reactions?: Record<string, string>;
@@ -327,6 +336,9 @@ export interface IncomingGameInvite {
 export type DirectCallKind = 'voice' | 'video';
 export type DirectCallStatus = 'outgoing' | 'incoming' | 'connecting' | 'connected';
 
+export type DirectCallDelivery = 'ringing' | 'notifying' | 'waiting';
+export type DirectCallTransport = 'ws' | 'firestore';
+
 export interface ActiveDirectCall {
   callId: string;
   kind: DirectCallKind;
@@ -337,6 +349,8 @@ export interface ActiveDirectCall {
   isCaller: boolean;
   startedAt: number;
   connectedAt: number | null;
+  delivery?: DirectCallDelivery;
+  transport?: DirectCallTransport;
 }
 
 export interface GameMeta {
@@ -539,6 +553,114 @@ export function formatPlaybackTime(seconds: number): string {
     return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatCallDurationText(seconds: number): string {
+  const safe = Math.max(0, Math.round(Number.isFinite(seconds) ? seconds : 0));
+  if (safe <= 0) return '';
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return mins > 0 ? `${hrs} hr ${mins} min` : `${hrs} hr`;
+  }
+  if (mins > 0) {
+    return secs > 0 ? `${mins} min ${secs} sec` : `${mins} min`;
+  }
+  return `${secs} sec`;
+}
+
+export function formatCallLogMessageText(meta: CallLogMeta): string {
+  const icon = meta.kind === 'video' ? '📹' : '📞';
+  const kindWord = meta.kind === 'video' ? 'video' : 'voice';
+  const KindWord = meta.kind === 'video' ? 'Video' : 'Voice';
+  if (meta.outcome === 'missed') return `${icon} Missed ${kindWord} call`;
+  if (meta.outcome === 'declined') return `${icon} Declined ${kindWord} call`;
+  if (meta.outcome === 'cancelled') return `${icon} Cancelled ${kindWord} call`;
+  const dur = formatCallDurationText(meta.durationSec);
+  return dur ? `${icon} ${KindWord} call · ${dur}` : `${icon} ${KindWord} call`;
+}
+
+function parseDurationLabelToSec(label: string): number {
+  let total = 0;
+  const hrMatch = label.match(/(\d+)\s*hr/i);
+  const minMatch = label.match(/(\d+)\s*min/i);
+  const secMatch = label.match(/(\d+)\s*sec/i);
+  if (hrMatch) total += Number(hrMatch[1]) * 3600;
+  if (minMatch) total += Number(minMatch[1]) * 60;
+  if (secMatch) total += Number(secMatch[1]);
+  if (total > 0) return total;
+  const colonMatch = label.match(/^(?:(\d+):)?(\d+):(\d{2})$/);
+  if (colonMatch) {
+    return (
+      (colonMatch[1] ? Number(colonMatch[1]) * 3600 : 0) +
+      Number(colonMatch[2]) * 60 +
+      Number(colonMatch[3])
+    );
+  }
+  return 0;
+}
+
+export function parseCallLogMessageText(text: string): CallLogMeta | null {
+  const clean = text.trim();
+  if (!clean.startsWith('📞') && !clean.startsWith('📹')) return null;
+
+  const missedMatch = clean.match(/^(?:📞|📹)\s*Missed\s+(voice|video)\s+call$/i);
+  if (missedMatch) {
+    return {
+      kind: missedMatch[1].toLowerCase() === 'video' ? 'video' : 'voice',
+      outcome: 'missed',
+      durationSec: 0,
+    };
+  }
+  const declinedMatch = clean.match(/^(?:📞|📹)\s*Declined\s+(voice|video)\s+call$/i);
+  if (declinedMatch) {
+    return {
+      kind: declinedMatch[1].toLowerCase() === 'video' ? 'video' : 'voice',
+      outcome: 'declined',
+      durationSec: 0,
+    };
+  }
+  const cancelledMatch = clean.match(/^(?:📞|📹)\s*Cancelled\s+(voice|video)\s+call$/i);
+  if (cancelledMatch) {
+    return {
+      kind: cancelledMatch[1].toLowerCase() === 'video' ? 'video' : 'voice',
+      outcome: 'cancelled',
+      durationSec: 0,
+    };
+  }
+  const completedMatch = clean.match(/^(?:📞|📹)\s*(Voice|Video)\s+call(?:\s*[·•-]\s*(.+))?$/i);
+  if (completedMatch) {
+    const rest = (completedMatch[2] || '').trim();
+    const restLower = rest.toLowerCase();
+    if (restLower === 'missed' || restLower === 'no answer') {
+      return {
+        kind: completedMatch[1].toLowerCase() === 'video' ? 'video' : 'voice',
+        outcome: 'missed',
+        durationSec: 0,
+      };
+    }
+    if (restLower === 'declined') {
+      return {
+        kind: completedMatch[1].toLowerCase() === 'video' ? 'video' : 'voice',
+        outcome: 'declined',
+        durationSec: 0,
+      };
+    }
+    if (restLower === 'cancelled') {
+      return {
+        kind: completedMatch[1].toLowerCase() === 'video' ? 'video' : 'voice',
+        outcome: 'cancelled',
+        durationSec: 0,
+      };
+    }
+    return {
+      kind: completedMatch[1].toLowerCase() === 'video' ? 'video' : 'voice',
+      outcome: 'completed',
+      durationSec: rest ? parseDurationLabelToSec(rest) : 0,
+    };
+  }
+  return null;
 }
 
 export function extractYouTubeId(input: string): string | null {

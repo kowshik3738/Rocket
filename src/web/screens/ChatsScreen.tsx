@@ -17,6 +17,9 @@ import {
   Paperclip,
   Pause,
   Phone,
+  PhoneCall,
+  PhoneMissed,
+  PhoneOff,
   Pin,
   Play,
   PlayCircle,
@@ -26,6 +29,7 @@ import {
   Trash2,
   Users,
   Video,
+  VideoOff,
   X,
 } from 'lucide-react';
 import { apiUrl } from '../config';
@@ -36,6 +40,7 @@ import {
   ChatAttachment,
   ChatMessage,
   Conversation,
+  formatCallDurationText,
   formatChatTime,
   formatFileSize,
   formatPlaybackTime,
@@ -131,6 +136,7 @@ export function ChatsScreen({
   initialActiveChat,
   onClearInitialChat,
   onActiveChatChange,
+  onActiveChatTargetChange,
   onOpenFriends,
   onOpenProfile,
   onJoinWatchParty,
@@ -138,6 +144,7 @@ export function ChatsScreen({
   initialActiveChat: { id: string; isGroup: boolean } | null;
   onClearInitialChat: () => void;
   onActiveChatChange?: (open: boolean) => void;
+  onActiveChatTargetChange?: (target: { id: string; isGroup: boolean } | null) => void;
   onOpenFriends: () => void;
   onOpenProfile: () => void;
   onJoinWatchParty?: (roomId: string, code: string) => void;
@@ -172,11 +179,13 @@ export function ChatsScreen({
   useEffect(() => {
     setActiveChatTarget(activeChat);
     onActiveChatChange?.(Boolean(activeChat));
+    onActiveChatTargetChange?.(activeChat);
     return () => {
       setActiveChatTarget(null);
       onActiveChatChange?.(false);
+      onActiveChatTargetChange?.(null);
     };
-  }, [activeChat, setActiveChatTarget, onActiveChatChange]);
+  }, [activeChat, setActiveChatTarget, onActiveChatChange, onActiveChatTargetChange]);
 
   // Create group modal
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
@@ -921,6 +930,114 @@ export function ChatsScreen({
               const isMe = msg.senderId === currentUser.uid;
               const sender = users[msg.senderId];
               const reactions = Object.values(msg.reactions || {});
+
+              if (msg.callLog && !msg.deleted) {
+                const { kind, outcome, durationSec } = msg.callLog;
+                const isVideo = kind === 'video';
+                const isMissed = outcome === 'missed';
+                const isDeclined = outcome === 'declined';
+                const isCancelled = outcome === 'cancelled';
+                const isBad = isMissed || isDeclined;
+                const durationLabel =
+                  outcome === 'completed' ? formatCallDurationText(durationSec) : '';
+
+                const heading = isMissed
+                  ? isMe
+                    ? `${isVideo ? 'Video' : 'Voice'} call · No answer`
+                    : `Missed ${isVideo ? 'video' : 'voice'} call`
+                  : isDeclined
+                    ? isMe
+                      ? `${isVideo ? 'Video' : 'Voice'} call · Declined`
+                      : `Declined ${isVideo ? 'video' : 'voice'} call`
+                    : isCancelled
+                      ? `Cancelled ${isVideo ? 'video' : 'voice'} call`
+                      : `${isVideo ? 'Video' : 'Voice'} call`;
+
+                const subtitle = durationLabel
+                  ? `${durationLabel} · ${formatChatTime(msg.createdAt)}`
+                  : `${isMe ? 'Outgoing' : 'Incoming'} · ${formatChatTime(msg.createdAt)}`;
+
+                const iconBg = isBad
+                  ? 'rgba(239, 68, 68, 0.16)'
+                  : isCancelled
+                    ? 'var(--rk-surface-tertiary)'
+                    : 'rgba(16, 185, 129, 0.16)';
+                const iconColor = isBad
+                  ? '#EF4444'
+                  : isCancelled
+                    ? 'var(--rk-text-secondary)'
+                    : '#10B981';
+
+                const CallIcon = isVideo
+                  ? isBad || isCancelled
+                    ? VideoOff
+                    : Video
+                  : isMissed
+                    ? PhoneMissed
+                    : isDeclined || isCancelled
+                      ? PhoneOff
+                      : PhoneCall;
+
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
+                  >
+                    <div
+                      className="flex items-center gap-3 rounded-2xl border px-3.5 py-2.5 max-w-[86%] shadow-sm"
+                      style={{
+                        backgroundColor: 'var(--rk-surface)',
+                        borderColor: isBad
+                          ? 'rgba(239, 68, 68, 0.28)'
+                          : 'var(--rk-border-subtle)',
+                      }}
+                    >
+                      <div
+                        className="w-9 h-9 rounded-full flex items-center justify-center shrink-0"
+                        style={{ backgroundColor: iconBg, color: iconColor }}
+                      >
+                        <CallIcon size={17} />
+                      </div>
+                      <div className="min-w-0">
+                        <div
+                          className="text-xs font-extrabold truncate"
+                          style={{ color: isBad ? '#F87171' : 'var(--rk-text)' }}
+                        >
+                          {heading}
+                        </div>
+                        <div
+                          className="text-[11px] truncate"
+                          style={{ color: 'var(--rk-text-secondary)' }}
+                        >
+                          {subtitle}
+                        </div>
+                      </div>
+                      {!grp && otherUser ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void startCall({
+                              peerUid: otherUser.uid,
+                              peerName: otherUser.displayName,
+                              peerPhotoUrl: otherUser.photoUrl,
+                              kind,
+                            })
+                          }
+                          className="px-2.5 py-1.5 rounded-full text-[11px] font-bold shrink-0 cursor-pointer transition-transform active:scale-95"
+                          style={{
+                            backgroundColor: isBad
+                              ? 'rgba(239, 68, 68, 0.14)'
+                              : 'var(--rk-surface-secondary)',
+                            color: isBad ? '#F87171' : 'var(--rk-text)',
+                          }}
+                        >
+                          {isBad ? 'Call back' : 'Call again'}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              }
 
               return (
                 <div

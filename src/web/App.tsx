@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Home, MessageCircle, PlayCircle, Plus, Sparkles, User, Users } from 'lucide-react';
 import { RocketProvider, useRocket } from './store';
 import { TogetherProvider, useTogether } from './together-client';
+import { initPushNotifications, setPushHandlers } from './push';
 import { TabId } from './types';
 import { HomeScreen } from './screens/HomeScreen';
 import { TogetherScreen } from './screens/TogetherScreen';
@@ -22,6 +23,7 @@ function RocketShell() {
     currentUser,
     signedIn,
     toastMessage,
+    showToast,
     incomingRequestIds,
     openOrCreateConversation,
   } = useRocket();
@@ -34,12 +36,38 @@ function RocketShell() {
     incomingGameInvite,
     joinGame,
     dismissGameInvite,
+    openIncomingCallFromPush,
   } = useTogether();
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [showFriends, setShowFriends] = useState(false);
   const [viewingUserUid, setViewingUserUid] = useState<string | null>(null);
   const [pendingChat, setPendingChat] = useState<{ id: string; isGroup: boolean } | null>(null);
   const [chatThreadOpen, setChatThreadOpen] = useState(false);
+  const activeChatRef = useRef<{ id: string; isGroup: boolean } | null>(null);
+
+  useEffect(() => {
+    setPushHandlers({
+      getActiveChat: () => activeChatRef.current,
+      onOpenChat: ({ chatId, isGroup }) => {
+        setShowFriends(false);
+        setViewingUserUid(null);
+        setPendingChat({ id: chatId, isGroup });
+        setActiveTab('chats');
+      },
+      onOpenIncomingCall: (payload) => {
+        openIncomingCallFromPush(payload);
+      },
+      onForegroundToast: (msg) => {
+        showToast(msg);
+      },
+    });
+    return () => setPushHandlers(null);
+  }, [openIncomingCallFromPush, showToast]);
+
+  useEffect(() => {
+    if (!signedIn || !currentUser.uid) return;
+    void initPushNotifications(currentUser.uid);
+  }, [signedIn, currentUser.uid]);
 
   const hideBottomBar =
     activeTab === 'chats' && !showFriends && !viewingUserUid && chatThreadOpen;
@@ -211,6 +239,9 @@ function RocketShell() {
             initialActiveChat={pendingChat}
             onClearInitialChat={() => setPendingChat(null)}
             onActiveChatChange={setChatThreadOpen}
+            onActiveChatTargetChange={(target) => {
+              activeChatRef.current = target;
+            }}
             onOpenFriends={() => setShowFriends(true)}
             onOpenProfile={() => setActiveTab('profile')}
             onJoinWatchParty={handleJoinPartyFromChat}

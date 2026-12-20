@@ -86,6 +86,7 @@ interface ConnectedClient {
   gameId: string | null;
   authenticated: boolean;
   isAlive: boolean;
+  isForeground: boolean;
 }
 
 type GameType = 'tictactoe' | 'connect4' | 'rps' | 'wordguess';
@@ -228,7 +229,14 @@ function findActiveCallForUid(uid: string): DirectCallServerState | null {
   return null;
 }
 
-function endDirectCall(call: DirectCallServerState, reason: string, notifyAll = true) {
+type DirectCallOutcome = 'completed' | 'missed' | 'declined' | 'cancelled';
+
+function endDirectCall(
+  call: DirectCallServerState,
+  reason: string,
+  notifyAll = true,
+  outcomeOverride?: DirectCallOutcome,
+) {
   if (call.ringTimer) {
     clearTimeout(call.ringTimer);
     call.ringTimer = null;
@@ -236,18 +244,77 @@ function endDirectCall(call: DirectCallServerState, reason: string, notifyAll = 
   directCalls.delete(call.id);
   if (!notifyAll) return;
 
+  const endedAt = Date.now();
+  const outcome: DirectCallOutcome =
+    outcomeOverride || (call.acceptedAt ? 'completed' : 'cancelled');
+  const durationSec =
+    outcome === 'completed' && call.acceptedAt
+      ? Math.max(1, Math.round((endedAt - call.acceptedAt) / 1000))
+      : 0;
+
   const callerClient = clients.get(call.callerSocketId);
+  const callerConnected = Boolean(callerClient && callerClient.authenticated);
+  const calleeClient = call.calleeSocketId ? clients.get(call.calleeSocketId) : null;
+  const calleeConnected = Boolean(calleeClient && calleeClient.authenticated);
+  const fallbackCalleeSockets = calleeConnected ? [] : getAuthenticatedClientsByUid(call.calleeUid);
+  const logOwnerUid = callerConnected
+    ? call.callerUid
+    : calleeConnected || fallbackCalleeSockets.length > 0
+      ? call.calleeUid
+      : '';
+
+  const payload = {
+    type: 'call:ended',
+    callId: call.id,
+    reason,
+    kind: call.kind,
+    callerUid: call.callerUid,
+    calleeUid: call.calleeUid,
+    outcome,
+    answeredAt: call.acceptedAt,
+    endedAt,
+    durationSec,
+    logOwnerUid,
+  };
+
   if (callerClient && callerClient.authenticated) {
-    sendJson(callerClient.ws, { type: 'call:ended', callId: call.id, reason });
+    sendJson(callerClient.ws, payload);
   }
-  if (call.calleeSocketId) {
-    const calleeClient = clients.get(call.calleeSocketId);
-    if (calleeClient && calleeClient.authenticated) {
-      sendJson(calleeClient.ws, { type: 'call:ended', callId: call.id, reason });
-    }
+  if (calleeClient && calleeClient.authenticated) {
+    sendJson(calleeClient.ws, payload);
   } else {
-    for (const c of getAuthenticatedClientsByUid(call.calleeUid)) {
-      sendJson(c.ws, { type: 'call:ended', callId: call.id, reason });
+    for (const c of fallbackCalleeSockets) {
+      sendJson(c.ws, payload);
+    }
+  }
+
+  // Send a missed-call push alert if callee wasn't actively watching in the foreground
+  if (outcome === 'missed' && !call.acceptedAt) {
+    const calleeHasForeground = getAuthenticatedClientsByUid(call.calleeUid).some(
+      (c) => c.isForeground,
+    );
+    if (!calleeHasForeground) {
+      const convId =
+        call.callerUid < call.calleeUid
+          ? `${call.callerUid}_${call.calleeUid}`
+          : `${call.calleeUid}_${call.callerUid}`;
+      void sendFcmToUsers([call.calleeUid], {
+        title: call.callerName,
+        body: `Missed ${call.kind === 'video' ? 'video' : 'voice'} call`,
+        channelId: 'calls',
+        tag: `missed_${call.id}`,
+        priority: 'HIGH',
+        ttlSec: 3600,
+        data: {
+          type: 'call',
+          subtype: 'missed',
+          callId: call.id,
+          kind: call.kind,
+          callerUid: call.callerUid,
+          callerName: call.callerName,
+          chatId: convId,
+        },
+      });
     }
   }
 }
@@ -255,21 +322,20 @@ function endDirectCall(call: DirectCallServerState, reason: string, notifyAll = 
 function cleanupDirectCallsForSocket(client: ConnectedClient) {
   for (const call of Array.from(directCalls.values())) {
     if (call.callerSocketId === client.socketId) {
-      endDirectCall(call, call.status === 'accepted' ? 'Call ended' : 'Call cancelled');
+      endDirectCall(
+        call,
+        call.status === 'accepted' ? 'Call ended' : 'Call cancelled',
+        true,
+        call.status === 'accepted' ? 'completed' : 'cancelled',
+      );
       continue;
     }
     if (call.calleeSocketId === client.socketId) {
-      endDirectCall(call, 'Call ended');
+      endDirectCall(call, 'Call ended', true, 'completed');
       continue;
     }
-    if (call.status === 'ringing' && call.calleeUid === client.uid) {
-      const remaining = getAuthenticatedClientsByUid(client.uid).filter(
-        (c) => c.socketId !== client.socketId,
-      );
-      if (remaining.length === 0) {
-        endDirectCall(call, 'User went offline');
-      }
-    }
+    // Keep ringing calls alive when a callee socket drops (e.g. Android background/reconnect);
+    // the 45-second ringTimer or caller cancel will end it if the callee never returns.
   }
 }
 
@@ -618,6 +684,281 @@ function persistChatFileRegistry() {
 }
 
 loadChatFileRegistry();
+
+// ==================== ZERO-COST FCM HTTP v1 PUSH NOTIFICATIONS ====================
+const PUSH_DATA_DIR = (process.env.ROCKET_DATA_DIR || '').trim()
+  ? path.resolve(process.env.ROCKET_DATA_DIR!.trim())
+  : path.resolve(os.tmpdir(), 'rocket-push');
+fs.mkdirSync(PUSH_DATA_DIR, { recursive: true });
+const PUSH_TOKENS_PATH = path.join(PUSH_DATA_DIR, 'tokens.json');
+
+interface StoredPushDevice {
+  deviceId: string;
+  token: string;
+  platform: 'android' | 'ios' | 'web';
+  updatedAt: number;
+}
+
+const pushTokensByUid = new Map<string, StoredPushDevice[]>();
+
+function loadPushTokens() {
+  try {
+    if (!fs.existsSync(PUSH_TOKENS_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(PUSH_TOKENS_PATH, 'utf8')) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object') return;
+    for (const [uid, list] of Object.entries(raw)) {
+      if (!Array.isArray(list)) continue;
+      const clean: StoredPushDevice[] = [];
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const d = item as Partial<StoredPushDevice>;
+        if (
+          typeof d.deviceId === 'string' &&
+          typeof d.token === 'string' &&
+          d.deviceId.length > 0 &&
+          d.token.length > 0
+        ) {
+          clean.push({
+            deviceId: d.deviceId.slice(0, 160),
+            token: d.token.slice(0, 4096),
+            platform: d.platform === 'ios' ? 'ios' : d.platform === 'web' ? 'web' : 'android',
+            updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : Date.now(),
+          });
+        }
+      }
+      if (clean.length > 0) pushTokensByUid.set(uid, clean.slice(0, 10));
+    }
+  } catch {
+    // ignore corrupt push token registry
+  }
+}
+
+function persistPushTokens() {
+  const obj: Record<string, StoredPushDevice[]> = {};
+  for (const [uid, list] of pushTokensByUid.entries()) {
+    if (list.length > 0) obj[uid] = list;
+  }
+  writeJsonAtomic(PUSH_TOKENS_PATH, obj);
+}
+
+loadPushTokens();
+
+function upsertPushToken(
+  uid: string,
+  deviceId: string,
+  token: string,
+  platform: 'android' | 'ios' | 'web',
+) {
+  const existing = pushTokensByUid.get(uid) || [];
+  const filtered = existing.filter((d) => d.deviceId !== deviceId && d.token !== token);
+  filtered.unshift({ deviceId, token, platform, updatedAt: Date.now() });
+  pushTokensByUid.set(uid, filtered.slice(0, 10));
+  persistPushTokens();
+}
+
+function removePushDevice(uid: string, deviceId: string) {
+  const existing = pushTokensByUid.get(uid);
+  if (!existing) return;
+  const next = existing.filter((d) => d.deviceId !== deviceId);
+  if (next.length > 0) {
+    pushTokensByUid.set(uid, next);
+  } else {
+    pushTokensByUid.delete(uid);
+  }
+  persistPushTokens();
+}
+
+function removeInvalidPushToken(uid: string, token: string) {
+  const existing = pushTokensByUid.get(uid);
+  if (!existing) return;
+  const next = existing.filter((d) => d.token !== token);
+  if (next.length === existing.length) return;
+  if (next.length > 0) {
+    pushTokensByUid.set(uid, next);
+  } else {
+    pushTokensByUid.delete(uid);
+  }
+  persistPushTokens();
+}
+
+function getPushTokenCountForUid(uid: string): number {
+  return (pushTokensByUid.get(uid) || []).length;
+}
+
+interface FcmServiceAccount {
+  projectId: string;
+  clientEmail: string;
+  privateKey: string;
+}
+
+function loadFcmServiceAccount(): FcmServiceAccount | null {
+  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson) as {
+        project_id?: unknown;
+        client_email?: unknown;
+        private_key?: unknown;
+      };
+      const projectId =
+        (typeof parsed.project_id === 'string' && parsed.project_id.trim()) || FIREBASE_PROJECT_ID;
+      const clientEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
+      const privateKey =
+        typeof parsed.private_key === 'string' ? parsed.private_key.replace(/\\n/g, '\n').trim() : '';
+      if (projectId && clientEmail && privateKey.includes('PRIVATE KEY')) {
+        return { projectId, clientEmail, privateKey };
+      }
+    } catch {
+      console.warn('[Rocket Push] Invalid FIREBASE_SERVICE_ACCOUNT_JSON');
+    }
+  }
+  const clientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const privateKey = (process.env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n').trim();
+  const projectId = (process.env.FIREBASE_PROJECT_ID || '').trim() || FIREBASE_PROJECT_ID;
+  if (projectId && clientEmail && privateKey.includes('PRIVATE KEY')) {
+    return { projectId, clientEmail, privateKey };
+  }
+  return null;
+}
+
+const FCM_ACCOUNT = loadFcmServiceAccount();
+let fcmAccessToken = '';
+let fcmAccessTokenExpiresAt = 0;
+let fcmTokenPromise: Promise<string | null> | null = null;
+
+function base64UrlEncode(input: string | Buffer): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+async function getFcmAccessToken(): Promise<string | null> {
+  if (!FCM_ACCOUNT) return null;
+  if (fcmAccessToken && Date.now() < fcmAccessTokenExpiresAt - 60_000) {
+    return fcmAccessToken;
+  }
+  if (fcmTokenPromise) return fcmTokenPromise;
+
+  fcmTokenPromise = (async () => {
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+      const claimSet = base64UrlEncode(
+        JSON.stringify({
+          iss: FCM_ACCOUNT.clientEmail,
+          scope: 'https://www.googleapis.com/auth/firebase.messaging',
+          aud: 'https://oauth2.googleapis.com/token',
+          iat: nowSec,
+          exp: nowSec + 3600,
+        }),
+      );
+      const unsigned = `${header}.${claimSet}`;
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(unsigned);
+      signer.end();
+      const signature = base64UrlEncode(signer.sign(FCM_ACCOUNT.privateKey));
+      const assertion = `${unsigned}.${signature}`;
+
+      const resp = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          assertion,
+        }).toString(),
+      });
+      if (!resp.ok) {
+        console.warn('[Rocket Push] OAuth token exchange failed:', resp.status);
+        return null;
+      }
+      const data = (await resp.json()) as { access_token?: unknown; expires_in?: unknown };
+      if (typeof data.access_token !== 'string' || !data.access_token) return null;
+      const expiresInSec = typeof data.expires_in === 'number' ? data.expires_in : 3600;
+      fcmAccessToken = data.access_token;
+      fcmAccessTokenExpiresAt = Date.now() + expiresInSec * 1000;
+      return fcmAccessToken;
+    } catch (err) {
+      console.warn('[Rocket Push] Failed to mint access token:', err instanceof Error ? err.message : err);
+      return null;
+    } finally {
+      fcmTokenPromise = null;
+    }
+  })();
+
+  return fcmTokenPromise;
+}
+
+interface FcmPushPayload {
+  title: string;
+  body: string;
+  channelId: 'messages' | 'calls';
+  tag?: string;
+  priority?: 'HIGH' | 'NORMAL';
+  ttlSec?: number;
+  data: Record<string, string>;
+}
+
+async function sendFcmToUsers(uids: string[], payload: FcmPushPayload): Promise<number> {
+  if (!FCM_ACCOUNT || uids.length === 0) return 0;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return 0;
+
+  const endpoint = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(FCM_ACCOUNT.projectId)}/messages:send`;
+  const uniqueUids = Array.from(new Set(uids.filter(Boolean)));
+  let sentCount = 0;
+
+  await Promise.all(
+    uniqueUids.flatMap((uid) => {
+      const devices = pushTokensByUid.get(uid) || [];
+      return devices.map(async (device) => {
+        try {
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              message: {
+                token: device.token,
+                notification: {
+                  title: payload.title.slice(0, 120),
+                  body: payload.body.slice(0, 240),
+                },
+                data: payload.data,
+                android: {
+                  priority: payload.priority || 'HIGH',
+                  ttl: `${Math.max(10, Math.min(86400, payload.ttlSec || 3600))}s`,
+                  notification: {
+                    channel_id: payload.channelId,
+                    sound: 'default',
+                    color: '#7052FF',
+                    default_vibrate_timings: true,
+                    ...(payload.tag ? { tag: payload.tag.slice(0, 64) } : {}),
+                  },
+                },
+              },
+            }),
+          });
+          if (resp.ok) {
+            sentCount += 1;
+            return;
+          }
+          const errText = await resp.text().catch(() => '');
+          if (resp.status === 404 || errText.includes('UNREGISTERED')) {
+            removeInvalidPushToken(uid, device.token);
+          }
+        } catch {
+          // ignore transient FCM network errors
+        }
+      });
+    }),
+  );
+
+  return sentCount;
+}
 
 // Safe inline preview allowlists (SVG/HTML/XML intentionally excluded from inline preview to prevent script execution)
 const SAFE_INLINE_IMAGE_MIMES = new Set([
@@ -1674,6 +2015,109 @@ async function startServer() {
   );
 
   // Serve chat attachment safely: inline preview only for safe raster/video/audio, forced attachment download for all other files
+  // Push notification registration & message alert relay
+  app.get('/api/push/status', requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    res.json({
+      enabled: Boolean(FCM_ACCOUNT),
+      registeredDevices: getPushTokenCountForUid(uid),
+    });
+  });
+
+  app.post('/api/push/register', requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const rawPlatform = typeof req.body?.platform === 'string' ? req.body.platform : 'android';
+    const platform: 'android' | 'ios' | 'web' =
+      rawPlatform === 'ios' ? 'ios' : rawPlatform === 'web' ? 'web' : 'android';
+
+    if (!/^[A-Za-z0-9_-]{4,160}$/.test(deviceId) || !token || token.length > 4096) {
+      res.status(400).json({ error: 'Invalid device push token payload.' });
+      return;
+    }
+    upsertPushToken(uid, deviceId, token, platform);
+    res.json({ ok: true, enabled: Boolean(FCM_ACCOUNT) });
+  });
+
+  app.post('/api/push/unregister', requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
+    if (deviceId) removePushDevice(uid, deviceId);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/message', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const chatId = typeof req.body?.chatId === 'string' ? req.body.chatId.trim().slice(0, 180) : '';
+    const isGroup = Boolean(req.body?.isGroup);
+    const senderName =
+      typeof req.body?.senderName === 'string' && req.body.senderName.trim()
+        ? req.body.senderName.trim().slice(0, 60)
+        : req.authUser?.name || 'Rocket Friend';
+    const chatTitle =
+      typeof req.body?.chatTitle === 'string' ? req.body.chatTitle.trim().slice(0, 80) : '';
+    const preview =
+      typeof req.body?.preview === 'string' && req.body.preview.trim()
+        ? req.body.preview.trim().slice(0, 180)
+        : 'New message';
+    const rawRecipients: unknown[] = Array.isArray(req.body?.recipientIds)
+      ? req.body.recipientIds
+      : [];
+    const recipientIds: string[] = rawRecipients
+      .filter(
+        (r: unknown): r is string =>
+          typeof r === 'string' && r.trim().length > 0 && r.trim() !== uid,
+      )
+      .map((r: string) => r.trim())
+      .slice(0, 30);
+
+    if (!chatId || recipientIds.length === 0) {
+      res.json({ ok: true, sent: 0 });
+      return;
+    }
+
+    // Only push recipients who don't currently have a foreground Rocket window open
+    const pushTargets = recipientIds.filter(
+      (targetUid: string) => !getAuthenticatedClientsByUid(targetUid).some((c) => c.isForeground),
+    );
+    if (pushTargets.length === 0 || !FCM_ACCOUNT) {
+      res.json({ ok: true, sent: 0, enabled: Boolean(FCM_ACCOUNT) });
+      return;
+    }
+
+    const title = isGroup && chatTitle ? `${chatTitle}` : senderName;
+    const body = isGroup && chatTitle ? `${senderName}: ${preview}` : preview;
+    const sent = await sendFcmToUsers(pushTargets, {
+      title,
+      body,
+      channelId: 'messages',
+      tag: `chat_${chatId}`,
+      priority: 'HIGH',
+      ttlSec: 86_400,
+      data: {
+        type: 'chat',
+        chatId,
+        isGroup: isGroup ? '1' : '0',
+        senderUid: uid,
+        senderName,
+      },
+    });
+    res.json({ ok: true, sent, enabled: true });
+  });
+
   app.get('/api/chats/files/:id', (req, res) => {
     const id = String(req.params.id || '');
     if (!/^[a-f0-9-]{36}$/.test(id)) {
@@ -1903,6 +2347,7 @@ export class ErrorOverlay {}
       gameId: null,
       authenticated: false,
       isAlive: true,
+      isForeground: true,
     };
     clients.set(socketId, client);
 
@@ -1988,6 +2433,26 @@ export class ErrorOverlay {}
           games: getGameRoomSummaries(),
           serverTime: Date.now(),
         });
+
+        // Replay any active ringing incoming call for this user (e.g. waking up from closed app / notification tap)
+        for (const call of directCalls.values()) {
+          if (call.status === 'ringing' && call.calleeUid === verified.uid) {
+            sendJson(ws, {
+              type: 'call:incoming',
+              callId: call.id,
+              kind: call.kind,
+              peerUid: call.callerUid,
+              peerName: call.callerName,
+              peerPhotoUrl: call.callerPhotoUrl,
+              startedAt: call.createdAt,
+            });
+          }
+        }
+        return;
+      }
+
+      if (type === 'app:visibility') {
+        client.isForeground = Boolean(data.visible);
         return;
       }
 
@@ -3041,20 +3506,22 @@ export class ErrorOverlay {}
         if (findActiveCallForUid(calleeUid)) {
           sendJson(ws, {
             type: 'call:ended',
-            callId: '',
+            callId: `missed-${crypto.randomUUID().slice(0, 10)}`,
             reason: `${calleeName} is busy on another call.`,
+            kind,
+            callerUid: client.uid,
+            calleeUid,
+            outcome: 'missed',
+            answeredAt: null,
+            endedAt: Date.now(),
+            durationSec: 0,
+            logOwnerUid: client.uid,
           });
           return;
         }
         const calleeSockets = getAuthenticatedClientsByUid(calleeUid);
-        if (calleeSockets.length === 0) {
-          sendJson(ws, {
-            type: 'call:ended',
-            callId: '',
-            reason: `${calleeName} is offline right now.`,
-          });
-          return;
-        }
+        const calleeHasForeground = calleeSockets.some((c) => c.isForeground);
+        const calleePushCount = getPushTokenCountForUid(calleeUid);
 
         const callId = `call-${crypto.randomUUID().slice(0, 12)}`;
         const callerPhotoUrl =
@@ -3084,10 +3551,18 @@ export class ErrorOverlay {}
         call.ringTimer = setTimeout(() => {
           const active = directCalls.get(callId);
           if (active && active.status === 'ringing') {
-            endDirectCall(active, 'No answer');
+            endDirectCall(active, 'No answer', true, 'missed');
           }
         }, 45000);
         directCalls.set(callId, call);
+
+        const delivery: 'ringing' | 'notifying' | 'waiting' = calleeHasForeground
+          ? 'ringing'
+          : calleePushCount > 0 && FCM_ACCOUNT
+            ? 'notifying'
+            : calleeSockets.length > 0
+              ? 'ringing'
+              : 'waiting';
 
         sendJson(ws, {
           type: 'call:outgoing',
@@ -3097,7 +3572,9 @@ export class ErrorOverlay {}
           peerName: calleeName,
           peerPhotoUrl,
           startedAt: call.createdAt,
+          delivery,
         });
+
         for (const target of calleeSockets) {
           sendJson(target.ws, {
             type: 'call:incoming',
@@ -3107,6 +3584,26 @@ export class ErrorOverlay {}
             peerName: client.displayName,
             peerPhotoUrl: callerPhotoUrl,
             startedAt: call.createdAt,
+          });
+        }
+
+        // Wake up callee's closed/backgrounded Android phone with high-priority FCM push alert
+        if (!calleeHasForeground && FCM_ACCOUNT && calleePushCount > 0) {
+          void sendFcmToUsers([calleeUid], {
+            title: client.displayName,
+            body: `Incoming ${kind === 'video' ? 'video' : 'voice'} call...`,
+            channelId: 'calls',
+            tag: callId,
+            priority: 'HIGH',
+            ttlSec: 45,
+            data: {
+              type: 'call',
+              callId,
+              kind,
+              callerUid: client.uid,
+              callerName: client.displayName,
+              callerPhotoUrl: callerPhotoUrl || '',
+            },
           });
         }
         return;
@@ -3127,7 +3624,14 @@ export class ErrorOverlay {}
         call.calleeSocketId = client.socketId;
         call.acceptedAt = Date.now();
 
-        const callerClient = clients.get(call.callerSocketId);
+        let callerClient = clients.get(call.callerSocketId);
+        if (!callerClient || !callerClient.authenticated) {
+          const fallbackCaller = getAuthenticatedClientsByUid(call.callerUid)[0];
+          if (fallbackCaller) {
+            callerClient = fallbackCaller;
+            call.callerSocketId = fallbackCaller.socketId;
+          }
+        }
         if (!callerClient || !callerClient.authenticated) {
           endDirectCall(call, 'Caller disconnected');
           return;
@@ -3160,7 +3664,7 @@ export class ErrorOverlay {}
         const callId = typeof data.callId === 'string' ? data.callId : '';
         const call = directCalls.get(callId);
         if (!call || call.calleeUid !== client.uid) return;
-        endDirectCall(call, 'Call declined');
+        endDirectCall(call, 'Call declined', true, 'declined');
         return;
       }
 
@@ -3172,7 +3676,12 @@ export class ErrorOverlay {}
           return;
         }
         if (call.callerUid !== client.uid && call.calleeUid !== client.uid) return;
-        endDirectCall(call, call.status === 'ringing' ? 'Call cancelled' : 'Call ended');
+        endDirectCall(
+          call,
+          call.status === 'ringing' ? 'Call cancelled' : 'Call ended',
+          true,
+          call.status === 'ringing' ? 'cancelled' : 'completed',
+        );
         return;
       }
 

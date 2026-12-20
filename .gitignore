@@ -54,6 +54,8 @@ skills-lock.json
 *serviceAccount*.json
 *service-account*.json
 serviceAccountKey*.json
+*firebase-adminsdk*.json
+*-adminsdk-*.json
 backend/serviceAccountKey.json
 backend/.env*
 !backend/.env.example

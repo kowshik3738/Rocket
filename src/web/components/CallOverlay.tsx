@@ -69,7 +69,10 @@ export function CallOverlay() {
   // ==================== INCOMING CALL BANNER ====================
   if (activeCall.status === 'incoming') {
     return (
-      <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] w-[92%] max-w-[460px] rounded-2xl border border-[#10B981]/50 bg-[#0F1629] p-4 shadow-2xl flex items-center justify-between gap-3">
+      <div
+        className="fixed left-1/2 -translate-x-1/2 z-[60] w-[92%] max-w-[460px] rounded-2xl border border-[#10B981]/50 bg-[#0F1629] p-4 shadow-2xl flex items-center justify-between gap-3"
+        style={{ top: 'calc(0.75rem + env(safe-area-inset-top, 0px))' }}
+      >
         <div className="flex items-center gap-3 min-w-0">
           <div className="relative shrink-0">
             <RocketAvatar
@@ -115,7 +118,13 @@ export function CallOverlay() {
   // ==================== FULL-SCREEN OUTGOING / ACTIVE CALL ====================
   const statusLabel =
     activeCall.status === 'outgoing'
-      ? 'Calling...'
+      ? activeCall.delivery === 'ringing'
+        ? 'Ringing...'
+        : activeCall.delivery === 'notifying'
+          ? 'Calling... Alert sent'
+          : activeCall.delivery === 'waiting'
+            ? 'Calling... Waiting for answer'
+            : 'Calling...'
       : activeCall.status === 'connecting'
         ? 'Connecting...'
         : formatDuration(elapsedMs);
@@ -139,7 +148,10 @@ export function CallOverlay() {
       ) : null}
 
       {/* Top Info Overlay */}
-      <div className="relative z-10 pt-10 px-6 text-center space-y-1 bg-gradient-to-b from-black/70 via-black/30 to-transparent pb-8">
+      <div
+        className="relative z-10 px-6 text-center space-y-1 bg-gradient-to-b from-black/70 via-black/30 to-transparent pb-8"
+        style={{ paddingTop: 'calc(2.5rem + env(safe-area-inset-top, 0px))' }}
+      >
         <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest text-white/70">
           {isVideo ? <Video size={13} /> : <Phone size={13} />}
           Rocket {isVideo ? 'Video' : 'Voice'} Call
@@ -192,7 +204,10 @@ export function CallOverlay() {
       ) : null}
 
       {/* Bottom Controls */}
-      <div className="relative z-10 pb-10 pt-8 px-6 flex items-center justify-center gap-5 bg-gradient-to-t from-black/80 via-black/40 to-transparent">
+      <div
+        className="relative z-10 pt-8 px-6 flex items-center justify-center gap-5 bg-gradient-to-t from-black/80 via-black/40 to-transparent"
+        style={{ paddingBottom: 'calc(2.5rem + env(safe-area-inset-bottom, 0px))' }}
+      >
         <button
           type="button"
           onClick={toggleCallMic}
