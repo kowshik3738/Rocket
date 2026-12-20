@@ -110,11 +110,32 @@ jobs:
             console.error('ANDROID_KEYSTORE_BASE64 is not valid base64 (got ' + cleaned.length + ' chars). Re-run: base64 -i ~/rocket-debug.keystore | tr -d "\\n" | pbcopy');
             process.exit(1);
           }
-          const dest = path.join(os.homedir(), '.android', 'debug.keystore');
-          fs.writeFileSync(dest, buf);
-          console.log('Wrote persistent keystore (' + buf.length + ' bytes) to ' + dest);
+          const homeDest = path.join(os.homedir(), '.android', 'debug.keystore');
+          const appDest = path.join('android', 'app', 'rocket-debug.keystore');
+          fs.writeFileSync(homeDest, buf);
+          fs.writeFileSync(appDest, buf);
+          console.log('Wrote persistent keystore (' + buf.length + ' bytes) to ' + homeDest + ' and ' + appDest);
+
+          const gradleFile = path.join('android', 'app', 'build.gradle');
+          let gradle = fs.readFileSync(gradleFile, 'utf8');
+          if (!gradle.includes('rocket-debug.keystore')) {
+            gradle += `
+          android {
+              signingConfigs {
+                  debug {
+                      storeFile file('rocket-debug.keystore')
+                      storePassword 'android'
+                      keyAlias 'androiddebugkey'
+                      keyPassword 'android'
+                  }
+              }
+          }
+          `;
+            fs.writeFileSync(gradleFile, gradle, 'utf8');
+            console.log('Configured android/app/build.gradle signingConfigs.debug -> rocket-debug.keystore');
+          }
           EOF
-            keytool -list -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android > /dev/null
+            keytool -list -keystore android/app/rocket-debug.keystore -alias androiddebugkey -storepass android > /dev/null
             echo "Verified persistent signing keystore from GitHub secret."
           fi
 
@@ -189,23 +210,30 @@ jobs:
           APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -n "$APKSIGNER" ]; then
             CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK" 2>/dev/null || true)
-            SHA1=$(echo "$CERT_INFO" | awk -F': ' '/SHA-1 digest:/ {print toupper($2); exit}' | sed 's/../&:/g;s/:$//')
-            SHA256=$(echo "$CERT_INFO" | awk -F': ' '/SHA-256 digest:/ {print toupper($2); exit}' | sed 's/../&:/g;s/:$//')
+            SHA1_HEX=$(echo "$CERT_INFO" | sed -n 's/.*SHA-1 digest: *\([0-9a-fA-F]\{40\}\).*/\1/p' | head -n 1 | tr 'a-f' 'A-F')
+            SHA256_HEX=$(echo "$CERT_INFO" | sed -n 's/.*SHA-256 digest: *\([0-9a-fA-F]\{64\}\).*/\1/p' | head -n 1 | tr 'a-f' 'A-F')
+            [ -n "$SHA1_HEX" ] && SHA1=$(echo "$SHA1_HEX" | sed 's/../&:/g;s/:$//')
+            [ -n "$SHA256_HEX" ] && SHA256=$(echo "$SHA256_HEX" | sed 's/../&:/g;s/:$//')
           fi
-          if [ -z "$SHA1" ] && [ -f "$HOME/.android/debug.keystore" ]; then
-            CERT_INFO=$(keytool -list -v -keystore "$HOME/.android/debug.keystore" -alias androiddebugkey -storepass android 2>/dev/null || true)
-            SHA1=$(echo "$CERT_INFO" | awk '/SHA1:/ {print $2; exit}')
-            SHA256=$(echo "$CERT_INFO" | awk '/SHA256:/ {print $2; exit}')
-          fi
+          APP_ID=$(grep -oE 'applicationId[[:space:]]+"[^"]+"' android/app/build.gradle 2>/dev/null | head -n 1 | sed 's/.*"\([^"]*\)"/\1/' || true)
           WEB_CID=$(grep -roE 'name="default_web_client_id"[^>]*>[^<]+' android/app/build/generated/res/ 2>/dev/null | head -n 1 | sed 's/.*>//' || true)
-          echo "APK SHA-1:   $SHA1"
-          echo "APK SHA-256: $SHA256"
+          echo "applicationId: ${APP_ID:-UNKNOWN}"
+          echo "APK SHA-1:     ${SHA1:-UNKNOWN}"
+          echo "APK SHA-256:   ${SHA256:-UNKNOWN}"
           echo "default_web_client_id: ${WEB_CID:-MISSING}"
+          if [ -f "android/app/rocket-debug.keystore" ] && [ -n "$SHA1" ]; then
+            EXPECTED_SHA1=$(keytool -list -v -keystore android/app/rocket-debug.keystore -alias androiddebugkey -storepass android 2>/dev/null | awk '/SHA1:/ {print $2; exit}')
+            echo "Expected SHA-1: ${EXPECTED_SHA1:-UNKNOWN}"
+            if [ -n "$EXPECTED_SHA1" ] && [ "$SHA1" != "$EXPECTED_SHA1" ]; then
+              echo "::error::APK SHA-1 ($SHA1) does not match rocket-debug.keystore ($EXPECTED_SHA1)!"
+              exit 1
+            fi
+          fi
           {
             echo "### Rocket APK Signing Fingerprints"
-            echo "- **Package name:** \`kowshik.rocket\`"
-            echo "- **APK SHA-1 (from apksigner):** \`$SHA1\`"
-            echo "- **APK SHA-256 (from apksigner):** \`$SHA256\`"
+            echo "- **Compiled \`applicationId\`:** \`${APP_ID:-UNKNOWN}\`"
+            echo "- **APK SHA-1 (from apksigner):** \`${SHA1:-UNKNOWN}\`"
+            echo "- **APK SHA-256 (from apksigner):** \`${SHA256:-UNKNOWN}\`"
             echo "- **Compiled \`default_web_client_id\`:** \`${WEB_CID:-MISSING}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
