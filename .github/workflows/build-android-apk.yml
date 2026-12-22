@@ -214,6 +214,14 @@ jobs:
           const serverUrl = (process.env.VITE_SERVER_URL || '').trim().replace(/\/+$/, '');
           const escapedServerUrl = serverUrl.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 
+          const appBuildGradle = path.join('android', 'app', 'build.gradle');
+          let appGradleText = fs.readFileSync(appBuildGradle, 'utf8');
+          if (!appGradleText.includes('com.google.firebase:firebase-messaging')) {
+            appGradleText += `\ndependencies {\n    implementation "com.google.firebase:firebase-messaging:\${rootProject.hasProperty('firebaseMessagingVersion') ? rootProject.ext.firebaseMessagingVersion : '25.0.1'}"\n}\n`;
+            fs.writeFileSync(appBuildGradle, appGradleText, 'utf8');
+            console.log('Added firebase-messaging dependency to android/app/build.gradle');
+          }
+
           fs.writeFileSync(
             path.join(dir, 'RocketCallConfig.java'),
           `package kowshik.rocket;
@@ -687,20 +695,20 @@ jobs:
               }
 
               @Override
-              protected void onResume() {
+              public void onResume() {
                   super.onResume();
                   activeInstance = this;
                   appInForeground = true;
               }
 
               @Override
-              protected void onPause() {
+              public void onPause() {
                   appInForeground = false;
                   super.onPause();
               }
 
               @Override
-              protected void onDestroy() {
+              public void onDestroy() {
                   if (activeInstance == this) {
                       activeInstance = null;
                   }
