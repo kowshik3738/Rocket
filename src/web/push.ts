@@ -8,6 +8,7 @@ import {
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { SERVER_URL, apiUrl, isMissingNativeServerUrl } from './config';
 import { auth, db, getIdTokenOrNull } from './firebase';
+import { consumeNativePendingCallAction, type NativeCallActionPayload } from './call-audio';
 import type { DirectCallKind } from './types';
 
 export const PUSH_CHANNEL_MESSAGES = 'messages';
@@ -29,6 +30,7 @@ export interface PushIncomingCallPayload {
   peerUid: string;
   peerName: string;
   peerPhotoUrl: string | null;
+  autoAction?: 'answer' | 'decline';
 }
 
 export interface PushHandlers {
@@ -216,18 +218,43 @@ function handleNotificationDataAction(data: Record<string, unknown>): void {
       return;
     }
 
+    const rawAction =
+      data.rocketCallAction === 'answer' || data.rocketCallAction === 'decline'
+        ? data.rocketCallAction
+        : undefined;
+
     handlers.onOpenIncomingCall({
       callId,
       kind,
       peerUid,
       peerName,
       peerPhotoUrl,
+      autoAction: rawAction,
     });
   }
 }
 
+function handleNativeCallActionPayload(payload: NativeCallActionPayload): void {
+  const handlers = currentHandlers;
+  if (!handlers) return;
+  handlers.onOpenIncomingCall({
+    callId: payload.callId,
+    kind: payload.kind,
+    peerUid: payload.callerUid,
+    peerName: payload.callerName,
+    peerPhotoUrl: payload.callerPhotoUrl,
+    autoAction: payload.action === 'answer' || payload.action === 'decline' ? payload.action : undefined,
+  });
+}
+
 export function setPushHandlers(handlers: PushHandlers | null): void {
   currentHandlers = handlers;
+  if (handlers) {
+    const pending = consumeNativePendingCallAction();
+    if (pending) {
+      handleNativeCallActionPayload(pending);
+    }
+  }
 }
 
 export async function initPushNotifications(uid: string): Promise<void> {
@@ -292,6 +319,13 @@ export async function initPushNotifications(uid: string): Promise<void> {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible' && currentUserUid && cachedDeviceToken) {
           void syncTokenToBackendAndFirestore(cachedDeviceToken);
+        }
+      });
+
+      window.addEventListener('rocket-call-action', (evt: Event) => {
+        const detail = (evt as CustomEvent<NativeCallActionPayload>).detail;
+        if (detail && detail.callId) {
+          handleNativeCallActionPayload(detail);
         }
       });
     }

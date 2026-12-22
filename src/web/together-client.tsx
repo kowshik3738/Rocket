@@ -24,6 +24,7 @@ import {
   acceptFirestoreCallDoc,
   addFirestoreIceCandidate,
   createFirestoreCallDoc,
+  fetchFirestoreIncomingCall,
   getCallCollection,
   subscribeFirestoreCallDoc,
   subscribeFirestoreCandidates,
@@ -32,6 +33,14 @@ import {
   type FirestoreIncomingCall,
 } from './firestore-calls';
 import { notifyServerOfCall, type PushIncomingCallPayload } from './push';
+import {
+  silenceIncomingCallAlert,
+  startIncomingCallAlert,
+  startOutgoingRingback,
+  stopIncomingCallAlert,
+  stopOutgoingRingback,
+  subscribeIncomingSilence,
+} from './call-audio';
 
 export interface FloatingReaction {
   id: string;
@@ -97,10 +106,12 @@ interface TogetherContextValue {
   remoteCallStream: MediaStream | null;
   isCallMicMuted: boolean;
   isCallCameraOff: boolean;
+  isIncomingSilenced: boolean;
   startCall: (input: { peerUid: string; peerName: string; peerPhotoUrl?: string | null; kind: DirectCallKind }) => Promise<void>;
   acceptCall: () => Promise<void>;
   declineCall: () => void;
   endCall: () => void;
+  silenceIncomingCall: () => void;
   openIncomingCallFromPush: (payload: PushIncomingCallPayload) => void;
   toggleCallMic: () => void;
   toggleCallCamera: () => void;
@@ -115,6 +126,45 @@ const RTC_CONFIG: RTCConfiguration = {
     { urls: 'stun:stun2.l.google.com:19302' },
   ],
 };
+
+async function acquireCallMediaStream(
+  kind: DirectCallKind,
+  onFallbackAudioOnly?: () => void,
+): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('MediaDevices unavailable');
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video:
+        kind === 'video'
+          ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
+          : false,
+    });
+  } catch {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: kind === 'video',
+      });
+    } catch (err) {
+      if (kind === 'video') {
+        const audioOnly = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: false,
+        });
+        onFallbackAudioOnly?.();
+        return audioOnly;
+      }
+      throw err;
+    }
+  }
+}
 
 export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const { currentUser, users, signedIn, showToast, openOrCreateConversation, sendDirectMessage } = useRocket();
@@ -135,6 +185,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const [remoteCallStream, setRemoteCallStream] = useState<MediaStream | null>(null);
   const [isCallMicMuted, setIsCallMicMuted] = useState(false);
   const [isCallCameraOff, setIsCallCameraOff] = useState(false);
+  const [isIncomingSilenced, setIsIncomingSilenced] = useState(false);
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
   const [lastPlaybackActor, setLastPlaybackActor] = useState<string | null>(null);
 
@@ -169,6 +220,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const firestoreIncomingMapRef = useRef<Map<string, FirestoreIncomingCall>>(new Map());
   const firestoreRingTimerRef = useRef<number | null>(null);
   const pendingAcceptCallIdRef = useRef<string | null>(null);
+  const acceptingCallRef = useRef(false);
+  const acceptCallFnRef = useRef<() => Promise<void>>(async () => undefined);
+  const declineCallFnRef = useRef<() => void>(() => undefined);
   const currentUserRef = useRef(currentUser);
   const usersRef = useRef(users);
   const openOrCreateConversationRef = useRef(openOrCreateConversation);
@@ -223,6 +277,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const cleanupDirectCall = useCallback(() => {
+    stopIncomingCallAlert();
+    stopOutgoingRingback();
+    acceptingCallRef.current = false;
     if (firestoreRingTimerRef.current !== null) {
       window.clearTimeout(firestoreRingTimerRef.current);
       firestoreRingTimerRef.current = null;
@@ -878,9 +935,10 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           const incomingId = String(msg.callId || '');
           // If the user already tapped Accept from a push notification while WS was reconnecting, keep connecting
           if (
-            activeCallRef.current?.callId === incomingId &&
-            (activeCallRef.current.status === 'connecting' ||
-              activeCallRef.current.status === 'connected')
+            pendingAcceptCallIdRef.current === incomingId ||
+            (activeCallRef.current?.callId === incomingId &&
+              (activeCallRef.current.status === 'connecting' ||
+                activeCallRef.current.status === 'connected'))
           ) {
             return;
           }
@@ -1147,14 +1205,62 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('online', handleVisibilityOrOnline);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       cleanupAllPeersRef.current();
-      cleanupDirectCall();
       if (wsRef.current) {
         const old = wsRef.current;
         wsRef.current = null;
         old.close();
       }
     };
-  }, [signedIn, currentUser.uid, reconnectNonce, sendWs, cleanupDirectCall]);
+  }, [signedIn, currentUser.uid, reconnectNonce, sendWs]);
+
+  // Manage incoming call ringtone/vibration, outgoing ringback, and hardware volume button silencing
+  useEffect(() => {
+    const unsubSilence = subscribeIncomingSilence((silenced) => setIsIncomingSilenced(silenced));
+    const onVolumeKey = (e: KeyboardEvent) => {
+      if (
+        activeCallRef.current?.status === 'incoming' &&
+        (e.key === 'AudioVolumeDown' || e.key === 'AudioVolumeUp' || e.key === 'AudioVolumeMute')
+      ) {
+        silenceIncomingCallAlert();
+      }
+    };
+    const onNativeSilenced = () => {
+      silenceIncomingCallAlert();
+    };
+    window.addEventListener('keydown', onVolumeKey);
+    window.addEventListener('rocket-call-silenced', onNativeSilenced);
+    return () => {
+      unsubSilence();
+      window.removeEventListener('keydown', onVolumeKey);
+      window.removeEventListener('rocket-call-silenced', onNativeSilenced);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeCall?.status === 'incoming') {
+      stopOutgoingRingback();
+      startIncomingCallAlert(activeCall.callId, activeCall.peerName, activeCall.kind);
+    } else if (activeCall?.status === 'outgoing') {
+      stopIncomingCallAlert();
+      startOutgoingRingback();
+    } else {
+      stopIncomingCallAlert();
+      stopOutgoingRingback();
+    }
+  }, [activeCall?.callId, activeCall?.status, activeCall?.peerName, activeCall?.kind]);
+
+  // Only tear down direct call when signing out or unmounting
+  useEffect(() => {
+    if (!signedIn || !currentUser.uid) {
+      cleanupDirectCall();
+    }
+  }, [signedIn, currentUser.uid, cleanupDirectCall]);
+
+  useEffect(() => {
+    return () => {
+      cleanupDirectCall();
+    };
+  }, [cleanupDirectCall]);
 
   // Always subscribe to Firestore incoming calls so calls work even when WS is down or VITE_SERVER_URL isn't set
   useEffect(() => {
@@ -1166,7 +1272,19 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       currentUser.uid,
       (incoming) => {
         firestoreIncomingMapRef.current.set(incoming.callId, incoming);
-        if (activeCallRef.current) return;
+        if (activeCallRef.current) {
+          if (
+            activeCallRef.current.callId === incoming.callId &&
+            activeCallRef.current.transport !== 'firestore'
+          ) {
+            setActiveCall((prev) =>
+              prev && prev.callId === incoming.callId
+                ? { ...prev, transport: 'firestore' }
+                : prev,
+            );
+          }
+          return;
+        }
         const caller = usersRef.current[incoming.callerId];
         setActiveCall({
           callId: incoming.callId,
@@ -1188,11 +1306,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           activeCallRef.current.transport === 'firestore' &&
           activeCallRef.current.status === 'incoming'
         ) {
-          setActiveCall(null);
+          cleanupDirectCall();
         }
       },
     );
-  }, [signedIn, currentUser.uid]);
+  }, [signedIn, currentUser.uid, cleanupDirectCall]);
 
   // Re-announce updated display name / username when profile changes
   useEffect(() => {
@@ -1653,6 +1771,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       remoteCallStream,
       isCallMicMuted,
       isCallCameraOff,
+      isIncomingSilenced,
       startCall: async ({ peerUid, peerName, peerPhotoUrl, kind }) => {
         if (activeCallRef.current) {
           showToast('You are already on another call.');
@@ -1663,18 +1782,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-            video: kind === 'video' ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } : false,
-          });
+          const stream = await acquireCallMediaStream(kind, () =>
+            showToast('Camera unavailable — starting voice call'),
+          );
           directCallLocalStreamRef.current = stream;
           setLocalCallStream(stream);
           setIsCallMicMuted(false);
-          setIsCallCameraOff(false);
+          setIsCallCameraOff(stream.getVideoTracks().length === 0);
 
           // Primary path: live WS server + FCM closed-app wake-up push
           if (wsAuthedRef.current) {
@@ -1849,10 +1963,20 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       },
       acceptCall: async () => {
         const cur = activeCallRef.current;
-        if (!cur || cur.status !== 'incoming') return;
+        if (!cur || cur.status !== 'incoming' || acceptingCallRef.current) return;
+        acceptingCallRef.current = true;
+        stopIncomingCallAlert();
+
+        const isFirestoreCall =
+          cur.transport === 'firestore' ||
+          cur.callId.startsWith('acall_') ||
+          cur.callId.startsWith('vcall_') ||
+          firestoreIncomingMapRef.current.has(cur.callId);
+
         if (!navigator.mediaDevices?.getUserMedia) {
+          acceptingCallRef.current = false;
           showToast('Your browser does not support audio/video calls.');
-          if (cur.transport === 'firestore') {
+          if (isFirestoreCall) {
             void transitionFirestoreCallPhase(
               getCallCollection(cur.kind),
               cur.callId,
@@ -1865,22 +1989,38 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           cleanupDirectCall();
           return;
         }
+
+        // Switch UI immediately so user sees Connecting right away instead of a frozen Incoming banner
+        setActiveCall({
+          ...cur,
+          transport: isFirestoreCall ? 'firestore' : cur.transport,
+          status: 'connecting',
+          connectedAt: Date.now(),
+        });
+
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-            video: cur.kind === 'video' ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } : false,
-          });
+          const stream = await acquireCallMediaStream(cur.kind, () =>
+            showToast('Camera unavailable — answering with audio only'),
+          );
+          // Make sure call wasn't cancelled while waiting for mic/camera permission
+          if (activeCallRef.current?.callId !== cur.callId) {
+            for (const t of stream.getTracks()) t.stop();
+            acceptingCallRef.current = false;
+            return;
+          }
           directCallLocalStreamRef.current = stream;
           setLocalCallStream(stream);
           setIsCallMicMuted(false);
-          setIsCallCameraOff(false);
+          setIsCallCameraOff(stream.getVideoTracks().length === 0);
 
-          if (cur.transport === 'firestore') {
-            const incoming = firestoreIncomingMapRef.current.get(cur.callId);
+          if (isFirestoreCall) {
+            let incoming = firestoreIncomingMapRef.current.get(cur.callId) || null;
+            if (!incoming) {
+              incoming = await fetchFirestoreIncomingCall(getCallCollection(cur.kind), cur.callId);
+              if (incoming) {
+                firestoreIncomingMapRef.current.set(cur.callId, incoming);
+              }
+            }
             const myUid = currentUserRef.current.uid;
             if (!incoming || !myUid) {
               cleanupDirectCall();
@@ -1916,8 +2056,6 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
                 cleanupDirectCall();
               }
             };
-            const acceptedAt = Date.now();
-            setActiveCall({ ...cur, status: 'connecting', connectedAt: acceptedAt });
             await pc.setRemoteDescription(
               new RTCSessionDescription({ type: 'offer', sdp: incoming.offerSdp }),
             );
@@ -1944,6 +2082,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
               },
             });
             firestoreCallUnsubsRef.current = [unsubDoc, unsubCands];
+            acceptingCallRef.current = false;
             return;
           }
 
@@ -1952,16 +2091,19 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           } else {
             // App was just woken up from a push notification — queue accept until WS finishes auth:ok
             pendingAcceptCallIdRef.current = cur.callId;
-            setActiveCall({ ...cur, status: 'connecting', connectedAt: Date.now() });
-            setReconnectNonce((n) => n + 1);
+            if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
+              setReconnectNonce((n) => n + 1);
+            }
           }
+          acceptingCallRef.current = false;
         } catch {
+          acceptingCallRef.current = false;
           showToast(
             cur.kind === 'video'
               ? 'Allow camera and microphone access to answer video calls.'
               : 'Allow microphone access to answer voice calls.',
           );
-          if (cur.transport === 'firestore') {
+          if (isFirestoreCall) {
             void transitionFirestoreCallPhase(
               getCallCollection(cur.kind),
               cur.callId,
@@ -1977,7 +2119,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       declineCall: () => {
         const cur = activeCallRef.current;
         if (cur) {
-          if (cur.transport === 'firestore') {
+          const isFirestoreCall =
+            cur.transport === 'firestore' ||
+            cur.callId.startsWith('acall_') ||
+            cur.callId.startsWith('vcall_');
+          if (isFirestoreCall) {
             void transitionFirestoreCallPhase(
               getCallCollection(cur.kind),
               cur.callId,
@@ -1993,7 +2139,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       endCall: () => {
         const cur = activeCallRef.current;
         if (cur) {
-          if (cur.transport === 'firestore') {
+          const isFirestoreCall =
+            cur.transport === 'firestore' ||
+            cur.callId.startsWith('acall_') ||
+            cur.callId.startsWith('vcall_');
+          if (isFirestoreCall) {
             const wasConnected = Boolean(cur.connectedAt && cur.status !== 'outgoing');
             const phase = wasConnected ? 'ended' : cur.isCaller ? 'cancelled' : 'declined';
             void transitionFirestoreCallPhase(
@@ -2020,23 +2170,44 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         }
         cleanupDirectCall();
       },
+      silenceIncomingCall: () => {
+        silenceIncomingCallAlert();
+      },
       openIncomingCallFromPush: (payload) => {
-        if (activeCallRef.current?.callId === payload.callId) return;
-        if (activeCallRef.current && activeCallRef.current.status !== 'incoming') return;
-        setActiveCall({
-          callId: payload.callId,
-          kind: payload.kind,
-          status: 'incoming',
-          peerUid: payload.peerUid,
-          peerName: payload.peerName,
-          peerPhotoUrl: payload.peerPhotoUrl,
-          isCaller: false,
-          startedAt: Date.now(),
-          connectedAt: null,
-          transport: 'ws',
-        });
-        if (!wsAuthedRef.current && !isMissingNativeServerUrl) {
-          setReconnectNonce((n) => n + 1);
+        const isFirestoreCall =
+          payload.callId.startsWith('acall_') ||
+          payload.callId.startsWith('vcall_') ||
+          firestoreIncomingMapRef.current.has(payload.callId);
+        const nextTransport = isFirestoreCall ? 'firestore' : 'ws';
+
+        if (!activeCallRef.current || activeCallRef.current.callId !== payload.callId) {
+          if (activeCallRef.current && activeCallRef.current.status !== 'incoming') return;
+          const nextCall: ActiveDirectCall = {
+            callId: payload.callId,
+            kind: payload.kind,
+            status: 'incoming',
+            peerUid: payload.peerUid,
+            peerName: payload.peerName,
+            peerPhotoUrl: payload.peerPhotoUrl,
+            isCaller: false,
+            startedAt: Date.now(),
+            connectedAt: null,
+            transport: nextTransport,
+          };
+          activeCallRef.current = nextCall;
+          setActiveCall(nextCall);
+        }
+
+        if (!wsAuthedRef.current && !isMissingNativeServerUrl && nextTransport === 'ws') {
+          if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
+            setReconnectNonce((n) => n + 1);
+          }
+        }
+
+        if (payload.autoAction === 'decline') {
+          window.setTimeout(() => declineCallFnRef.current(), 0);
+        } else if (payload.autoAction === 'answer') {
+          window.setTimeout(() => void acceptCallFnRef.current(), 0);
         }
       },
       toggleCallMic: () => {
@@ -2084,6 +2255,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       remoteCallStream,
       isCallMicMuted,
       isCallCameraOff,
+      isIncomingSilenced,
       sendWs,
       cleanupAllPeers,
       cleanupDirectCall,
@@ -2097,6 +2269,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       uploadLocalVideo,
     ],
   );
+
+  acceptCallFnRef.current = value.acceptCall;
+  declineCallFnRef.current = value.declineCall;
 
   return (
     <TogetherContext.Provider value={value}>

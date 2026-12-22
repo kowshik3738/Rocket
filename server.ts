@@ -297,6 +297,22 @@ function endDirectCall(
     }
   }
 
+  // Clear active ringing notification/tone on callee's phone when caller cancels or call misses
+  if (!call.acceptedAt && FCM_ACCOUNT) {
+    void sendFcmToUsers([call.calleeUid], {
+      title: '',
+      body: '',
+      channelId: 'calls',
+      priority: 'HIGH',
+      ttlSec: 30,
+      dataOnly: true,
+      data: {
+        type: 'call_cancel',
+        callId: call.id,
+      },
+    });
+  }
+
   // Send a missed-call push alert if callee wasn't actively watching in the foreground
   if (outcome === 'missed' && !call.acceptedAt) {
     const calleeHasForeground = getAuthenticatedClientsByUid(call.calleeUid).some((c) =>
@@ -998,6 +1014,25 @@ async function mirrorPushTokenToFirestore(uid: string, device: StoredPushDevice)
   }
 }
 
+function getCallActionHmacSecret(): string {
+  return FCM_ACCOUNT?.privateKey || FIREBASE_PROJECT_ID || 'rocket-call-fallback';
+}
+
+function signCallDeclineToken(callId: string, calleeUid: string): string {
+  return crypto
+    .createHmac('sha256', getCallActionHmacSecret())
+    .update(`${callId}:${calleeUid}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+function verifyCallDeclineToken(callId: string, calleeUid: string, sig: string): boolean {
+  if (!callId || !calleeUid || !sig) return false;
+  const expected = signCallDeclineToken(callId, calleeUid);
+  if (expected.length !== sig.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig));
+}
+
 interface FcmPushPayload {
   title: string;
   body: string;
@@ -1005,6 +1040,7 @@ interface FcmPushPayload {
   tag?: string;
   priority?: 'HIGH' | 'NORMAL';
   ttlSec?: number;
+  dataOnly?: boolean;
   data: Record<string, string>;
 }
 
@@ -1023,21 +1059,15 @@ async function sendFcmToUsers(uids: string[], payload: FcmPushPayload): Promise<
       const devices = pushTokensByUid.get(uid) || [];
       return devices.map(async (device) => {
         try {
-          const resp = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              message: {
-                token: device.token,
-                notification: {
-                  title: payload.title.slice(0, 120),
-                  body: payload.body.slice(0, 240),
-                },
-                data: payload.data,
-                android: {
+          const messageBody: Record<string, unknown> = {
+            token: device.token,
+            data: payload.data,
+            android: payload.dataOnly
+              ? {
+                  priority: payload.priority || 'HIGH',
+                  ttl: `${Math.max(10, Math.min(86400, payload.ttlSec || 45))}s`,
+                }
+              : {
                   priority: payload.priority || 'HIGH',
                   ttl: `${Math.max(10, Math.min(86400, payload.ttlSec || 3600))}s`,
                   notification: {
@@ -1048,7 +1078,21 @@ async function sendFcmToUsers(uids: string[], payload: FcmPushPayload): Promise<
                     ...(payload.tag ? { tag: payload.tag.slice(0, 64) } : {}),
                   },
                 },
-              },
+          };
+          if (!payload.dataOnly) {
+            messageBody.notification = {
+              title: payload.title.slice(0, 120),
+              body: payload.body.slice(0, 240),
+            };
+          }
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              message: messageBody,
             }),
           });
           if (resp.ok) {
@@ -2266,6 +2310,7 @@ async function startServer() {
       return;
     }
 
+    const declineSig = signCallDeclineToken(callId, calleeUid);
     const sent = await sendFcmToUsers([calleeUid], {
       title: callerName,
       body: `Incoming ${kind === 'video' ? 'video' : 'voice'} call...`,
@@ -2273,16 +2318,34 @@ async function startServer() {
       tag: callId,
       priority: 'HIGH',
       ttlSec: 45,
+      dataOnly: true,
       data: {
         type: 'call',
         callId,
         kind,
         callerUid: uid,
+        calleeUid,
         callerName,
         callerPhotoUrl,
+        declineSig,
       },
     });
     res.json({ ok: true, sent, enabled: true });
+  });
+
+  app.post('/api/push/call-decline', (req, res) => {
+    const callId = typeof req.body?.callId === 'string' ? req.body.callId.trim().slice(0, 120) : '';
+    const calleeUid = typeof req.body?.uid === 'string' ? req.body.uid.trim().slice(0, 128) : '';
+    const sig = typeof req.body?.sig === 'string' ? req.body.sig.trim().slice(0, 64) : '';
+    if (!verifyCallDeclineToken(callId, calleeUid, sig)) {
+      res.status(403).json({ error: 'Invalid call decline signature.' });
+      return;
+    }
+    const call = directCalls.get(callId);
+    if (call && call.calleeUid === calleeUid && call.status === 'ringing') {
+      endDirectCall(call, 'Call declined', true, 'declined');
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/push/test', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -3801,8 +3864,10 @@ export class ErrorOverlay {}
           });
         }
 
-        // Wake up callee's closed/backgrounded Android phone with high-priority FCM push alert
+        // Wake up callee's closed/backgrounded Android phone with data-only high-priority FCM push
+        // so RocketMessagingService shows native Answer/Decline actions + continuous ringtone & vibration
         if (!calleeHasForeground && FCM_ACCOUNT && calleePushCount > 0) {
+          const declineSig = signCallDeclineToken(callId, calleeUid);
           void sendFcmToUsers([calleeUid], {
             title: client.displayName,
             body: `Incoming ${kind === 'video' ? 'video' : 'voice'} call...`,
@@ -3810,13 +3875,16 @@ export class ErrorOverlay {}
             tag: callId,
             priority: 'HIGH',
             ttlSec: 45,
+            dataOnly: true,
             data: {
               type: 'call',
               callId,
               kind,
               callerUid: client.uid,
+              calleeUid,
               callerName: client.displayName,
               callerPhotoUrl: callerPhotoUrl || '',
+              declineSig,
             },
           });
         }

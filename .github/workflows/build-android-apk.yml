@@ -139,12 +139,15 @@ jobs:
             echo "Verified persistent signing keystore from GitHub secret."
           fi
 
-      - name: Patch AndroidManifest.xml with native permissions
+      - name: Patch AndroidManifest.xml with native permissions & call notification service
         run: |
           node <<'EOF'
           const fs = require('fs');
           const file = 'android/app/src/main/AndroidManifest.xml';
           let xml = fs.readFileSync(file, 'utf8');
+          if (!xml.includes('xmlns:tools=')) {
+            xml = xml.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ');
+          }
           const perms = [
             'android.permission.INTERNET',
             'android.permission.CAMERA',
@@ -156,6 +159,7 @@ jobs:
             'android.permission.POST_NOTIFICATIONS',
             'android.permission.WAKE_LOCK',
             'android.permission.VIBRATE',
+            'android.permission.USE_FULL_SCREEN_INTENT',
           ];
           for (const p of perms) {
             if (!xml.includes(p)) {
@@ -174,6 +178,12 @@ jobs:
               '        <meta-data\n            android:name="com.google.firebase.messaging.default_notification_channel_id"\n            android:value="messages" />\n        <meta-data\n            android:name="com.google.firebase.messaging.default_notification_color"\n            android:resource="@color/colorAccent" />\n    </application>'
             );
           }
+          if (!xml.includes('kowshik.rocket.RocketMessagingService')) {
+            xml = xml.replace(
+              '</application>',
+              '        <service\n            android:name="com.capacitorjs.plugins.pushnotifications.MessagingService"\n            tools:node="remove" />\n        <service\n            android:name="kowshik.rocket.RocketMessagingService"\n            android:exported="false">\n            <intent-filter>\n                <action android:name="com.google.firebase.MESSAGING_EVENT" />\n            </intent-filter>\n        </service>\n        <receiver\n            android:name="kowshik.rocket.RocketCallReceiver"\n            android:exported="false" />\n    </application>'
+            );
+          }
           if (xml.includes('android:windowSoftInputMode=')) {
             xml = xml.replace(/android:windowSoftInputMode="[^"]*"/, 'android:windowSoftInputMode="adjustResize"');
           } else {
@@ -182,8 +192,649 @@ jobs:
               'android:name=".MainActivity"\n            android:windowSoftInputMode="adjustResize"'
             );
           }
+          if (!xml.includes('android:showWhenLocked=')) {
+            xml = xml.replace(
+              'android:name=".MainActivity"',
+              'android:name=".MainActivity"\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"'
+            );
+          }
           fs.writeFileSync(file, xml, 'utf8');
           console.log('Patched AndroidManifest.xml successfully');
+          EOF
+
+      - name: Install native Android call ringtone, Answer/Decline notification & volume-silence handlers
+        env:
+          VITE_SERVER_URL: ${{ github.event.inputs.server_url || secrets.VITE_SERVER_URL || '' }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const dir = path.join('android', 'app', 'src', 'main', 'java', 'kowshik', 'rocket');
+          fs.mkdirSync(dir, { recursive: true });
+          const serverUrl = (process.env.VITE_SERVER_URL || '').trim().replace(/\/+$/, '');
+          const escapedServerUrl = serverUrl.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+          fs.writeFileSync(
+            path.join(dir, 'RocketCallConfig.java'),
+          `package kowshik.rocket;
+
+          public final class RocketCallConfig {
+              public static final String SERVER_URL = "${escapedServerUrl}";
+              private RocketCallConfig() {}
+          }
+          `
+          );
+
+          fs.writeFileSync(
+            path.join(dir, 'RocketCallAlertManager.java'),
+          `package kowshik.rocket;
+
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.media.AudioAttributes;
+          import android.media.AudioManager;
+          import android.media.MediaPlayer;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import androidx.core.app.NotificationCompat;
+          import androidx.core.content.ContextCompat;
+
+          public final class RocketCallAlertManager {
+              public static final String CHANNEL_ID = "calls_ring_v3";
+              public static final int CALL_NOTIF_ID = 94102;
+              public static final String ACTION_DECLINE_CALL = "kowshik.rocket.ACTION_DECLINE_CALL";
+
+              private static MediaPlayer mediaPlayer;
+              private static Vibrator vibrator;
+              private static BroadcastReceiver volumeReceiver;
+              private static String activeCallId;
+              private static boolean ringing = false;
+              private static long ringStartedAtMs = 0L;
+              private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+              private static Runnable autoStopRunnable;
+
+              private RocketCallAlertManager() {}
+
+              public static synchronized boolean isRinging() {
+                  return ringing;
+              }
+
+              public static synchronized void startIncomingCall(
+                  Context context,
+                  String callId,
+                  String kind,
+                  String callerUid,
+                  String calleeUid,
+                  String callerName,
+                  String callerPhotoUrl,
+                  String declineSig,
+                  boolean showNotification
+              ) {
+                  Context appCtx = context.getApplicationContext();
+                  if (callId == null || callId.isEmpty()) return;
+
+                  if (callId.equals(activeCallId) && ringing) {
+                      if (showNotification) {
+                          postCallNotification(appCtx, callId, kind, callerUid, calleeUid, callerName, callerPhotoUrl, declineSig);
+                      }
+                      return;
+                  }
+
+                  stop(appCtx);
+                  activeCallId = callId;
+                  ringing = true;
+                  ringStartedAtMs = System.currentTimeMillis();
+
+                  AudioManager am = (AudioManager) appCtx.getSystemService(Context.AUDIO_SERVICE);
+                  int ringerMode = am != null ? am.getRingerMode() : AudioManager.RINGER_MODE_NORMAL;
+
+                  if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
+                      startRingtone(appCtx);
+                  }
+                  if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
+                      startVibration(appCtx);
+                  }
+
+                  registerVolumeSilencer(appCtx);
+
+                  if (showNotification) {
+                      postCallNotification(appCtx, callId, kind, callerUid, calleeUid, callerName, callerPhotoUrl, declineSig);
+                  }
+
+                  autoStopRunnable = () -> stopIfMatching(appCtx, callId);
+                  mainHandler.postDelayed(autoStopRunnable, 45000L);
+              }
+
+              private static void startRingtone(Context appCtx) {
+                  try {
+                      Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                      if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                      if (uri == null) return;
+                      MediaPlayer mp = new MediaPlayer();
+                      mp.setDataSource(appCtx, uri);
+                      mp.setAudioAttributes(
+                          new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build()
+                      );
+                      mp.setLooping(true);
+                      mp.prepare();
+                      mp.start();
+                      mediaPlayer = mp;
+                  } catch (Throwable ignored) {}
+              }
+
+              @SuppressWarnings("deprecation")
+              private static void startVibration(Context appCtx) {
+                  try {
+                      Vibrator v = (Vibrator) appCtx.getSystemService(Context.VIBRATOR_SERVICE);
+                      if (v == null || !v.hasVibrator()) return;
+                      long[] pattern = new long[] { 0L, 800L, 600L };
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          v.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                      } else {
+                          v.vibrate(pattern, 0);
+                      }
+                      vibrator = v;
+                  } catch (Throwable ignored) {}
+              }
+
+              private static void registerVolumeSilencer(Context appCtx) {
+                  try {
+                      unregisterVolumeSilencer(appCtx);
+                      IntentFilter filter = new IntentFilter();
+                      filter.addAction("android.media.VOLUME_CHANGED_ACTION");
+                      filter.addAction(AudioManager.RINGER_MODE_CHANGED_ACTION);
+                      volumeReceiver = new BroadcastReceiver() {
+                          @Override
+                          public void onReceive(Context ctx, Intent intent) {
+                              if (!ringing) return;
+                              if (System.currentTimeMillis() - ringStartedAtMs < 450L) return;
+                              silence(ctx);
+                              MainActivity act = MainActivity.getActiveInstance();
+                              if (act != null) {
+                                  act.notifyCallSilencedToWeb();
+                              }
+                          }
+                      };
+                      ContextCompat.registerReceiver(appCtx, volumeReceiver, filter, ContextCompat.RECEIVER_EXPORTED);
+                  } catch (Throwable ignored) {}
+              }
+
+              private static void unregisterVolumeSilencer(Context appCtx) {
+                  if (volumeReceiver != null) {
+                      try {
+                          appCtx.unregisterReceiver(volumeReceiver);
+                      } catch (Throwable ignored) {}
+                      volumeReceiver = null;
+                  }
+              }
+
+              private static void postCallNotification(
+                  Context appCtx,
+                  String callId,
+                  String kind,
+                  String callerUid,
+                  String calleeUid,
+                  String callerName,
+                  String callerPhotoUrl,
+                  String declineSig
+              ) {
+                  NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (nm == null) return;
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel ch = new NotificationChannel(
+                          CHANNEL_ID,
+                          "Incoming Calls (Ring)",
+                          NotificationManager.IMPORTANCE_HIGH
+                      );
+                      ch.setDescription("Incoming Rocket voice and video calls with Answer and Decline actions");
+                      ch.setSound(null, null);
+                      ch.enableVibration(false);
+                      ch.setLockscreenVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                      nm.createNotificationChannel(ch);
+                  }
+
+                  String safeName = (callerName != null && !callerName.isEmpty()) ? callerName : "Friend";
+                  String safeKind = "video".equals(kind) ? "video" : "voice";
+
+                  Intent openIntent = new Intent(appCtx, MainActivity.class);
+                  openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  openIntent.putExtra("rocketCallAction", "open");
+                  openIntent.putExtra("callId", callId);
+                  openIntent.putExtra("kind", safeKind);
+                  openIntent.putExtra("callerUid", callerUid != null ? callerUid : "");
+                  openIntent.putExtra("callerName", safeName);
+                  openIntent.putExtra("callerPhotoUrl", callerPhotoUrl != null ? callerPhotoUrl : "");
+                  PendingIntent openPending = PendingIntent.getActivity(
+                      appCtx,
+                      101,
+                      openIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  Intent answerIntent = new Intent(appCtx, MainActivity.class);
+                  answerIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  answerIntent.putExtra("rocketCallAction", "answer");
+                  answerIntent.putExtra("callId", callId);
+                  answerIntent.putExtra("kind", safeKind);
+                  answerIntent.putExtra("callerUid", callerUid != null ? callerUid : "");
+                  answerIntent.putExtra("callerName", safeName);
+                  answerIntent.putExtra("callerPhotoUrl", callerPhotoUrl != null ? callerPhotoUrl : "");
+                  PendingIntent answerPending = PendingIntent.getActivity(
+                      appCtx,
+                      102,
+                      answerIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  Intent declineIntent = new Intent(appCtx, RocketCallReceiver.class);
+                  declineIntent.setAction(ACTION_DECLINE_CALL);
+                  declineIntent.putExtra("callId", callId);
+                  declineIntent.putExtra("kind", safeKind);
+                  declineIntent.putExtra("callerUid", callerUid != null ? callerUid : "");
+                  declineIntent.putExtra("calleeUid", calleeUid != null ? calleeUid : "");
+                  declineIntent.putExtra("callerName", safeName);
+                  declineIntent.putExtra("callerPhotoUrl", callerPhotoUrl != null ? callerPhotoUrl : "");
+                  declineIntent.putExtra("declineSig", declineSig != null ? declineSig : "");
+                  PendingIntent declinePending = PendingIntent.getBroadcast(
+                      appCtx,
+                      103,
+                      declineIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                  );
+
+                  NotificationCompat.Builder builder = new NotificationCompat.Builder(appCtx, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.sym_call_incoming)
+                      .setContentTitle(safeName)
+                      .setContentText("video".equals(safeKind) ? "Incoming video call..." : "Incoming voice call...")
+                      .setCategory(NotificationCompat.CATEGORY_CALL)
+                      .setPriority(NotificationCompat.PRIORITY_MAX)
+                      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                      .setOngoing(true)
+                      .setAutoCancel(false)
+                      .setTimeoutAfter(45000L)
+                      .setContentIntent(openPending)
+                      .setFullScreenIntent(openPending, true)
+                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declinePending)
+                      .addAction(android.R.drawable.ic_menu_call, "Answer", answerPending);
+
+                  nm.notify(CALL_NOTIF_ID, builder.build());
+              }
+
+              public static synchronized void silence(Context context) {
+                  Context appCtx = context.getApplicationContext();
+                  ringing = false;
+                  unregisterVolumeSilencer(appCtx);
+                  if (mediaPlayer != null) {
+                      try {
+                          if (mediaPlayer.isPlaying()) mediaPlayer.stop();
+                      } catch (Throwable ignored) {}
+                      try {
+                          mediaPlayer.release();
+                      } catch (Throwable ignored) {}
+                      mediaPlayer = null;
+                  }
+                  if (vibrator != null) {
+                      try {
+                          vibrator.cancel();
+                      } catch (Throwable ignored) {}
+                      vibrator = null;
+                  }
+              }
+
+              public static synchronized void stop(Context context) {
+                  Context appCtx = context.getApplicationContext();
+                  silence(appCtx);
+                  if (autoStopRunnable != null) {
+                      mainHandler.removeCallbacks(autoStopRunnable);
+                      autoStopRunnable = null;
+                  }
+                  activeCallId = null;
+                  NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (nm != null) {
+                      nm.cancel(CALL_NOTIF_ID);
+                  }
+              }
+
+              public static synchronized void stopIfMatching(Context context, String callId) {
+                  if (callId == null || callId.isEmpty() || callId.equals(activeCallId)) {
+                      stop(context);
+                  }
+              }
+          }
+          `
+          );
+
+          fs.writeFileSync(
+            path.join(dir, 'RocketCallReceiver.java'),
+          `package kowshik.rocket;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import org.json.JSONObject;
+
+          public class RocketCallReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (intent == null) return;
+                  if (!RocketCallAlertManager.ACTION_DECLINE_CALL.equals(intent.getAction())) return;
+
+                  String callId = intent.getStringExtra("callId");
+                  String kind = intent.getStringExtra("kind");
+                  String callerUid = intent.getStringExtra("callerUid");
+                  String calleeUid = intent.getStringExtra("calleeUid");
+                  String callerName = intent.getStringExtra("callerName");
+                  String callerPhotoUrl = intent.getStringExtra("callerPhotoUrl");
+                  String declineSig = intent.getStringExtra("declineSig");
+
+                  RocketCallAlertManager.stop(context);
+
+                  MainActivity act = MainActivity.getActiveInstance();
+                  if (act != null) {
+                      act.dispatchCallActionToWeb("decline", callId, kind, callerUid, callerName, callerPhotoUrl);
+                  }
+
+                  if (
+                      RocketCallConfig.SERVER_URL != null &&
+                      !RocketCallConfig.SERVER_URL.isEmpty() &&
+                      callId != null &&
+                      !callId.isEmpty() &&
+                      calleeUid != null &&
+                      !calleeUid.isEmpty() &&
+                      declineSig != null &&
+                      !declineSig.isEmpty()
+                  ) {
+                      final PendingResult pr = goAsync();
+                      new Thread(() -> {
+                          HttpURLConnection conn = null;
+                          try {
+                              URL url = new URL(RocketCallConfig.SERVER_URL + "/api/push/call-decline");
+                              conn = (HttpURLConnection) url.openConnection();
+                              conn.setRequestMethod("POST");
+                              conn.setConnectTimeout(4000);
+                              conn.setReadTimeout(4000);
+                              conn.setDoOutput(true);
+                              conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                              JSONObject body = new JSONObject();
+                              body.put("callId", callId);
+                              body.put("uid", calleeUid);
+                              body.put("sig", declineSig);
+                              byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                              try (OutputStream os = conn.getOutputStream()) {
+                                  os.write(bytes);
+                              }
+                              conn.getResponseCode();
+                          } catch (Throwable ignored) {
+                          } finally {
+                              if (conn != null) conn.disconnect();
+                              pr.finish();
+                          }
+                      }).start();
+                  }
+              }
+          }
+          `
+          );
+
+          fs.writeFileSync(
+            path.join(dir, 'RocketMessagingService.java'),
+          `package kowshik.rocket;
+
+          import androidx.annotation.NonNull;
+          import com.capacitorjs.plugins.pushnotifications.PushNotificationsPlugin;
+          import com.google.firebase.messaging.FirebaseMessagingService;
+          import com.google.firebase.messaging.RemoteMessage;
+          import java.util.Map;
+
+          public class RocketMessagingService extends FirebaseMessagingService {
+              @Override
+              public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
+                  super.onMessageReceived(remoteMessage);
+                  Map<String, String> data = remoteMessage.getData();
+                  String type = data != null ? data.get("type") : null;
+                  String subtype = data != null ? data.get("subtype") : null;
+
+                  if ("call".equals(type) && !"missed".equals(subtype)) {
+                      String callId = data.get("callId");
+                      String kind = data.get("kind");
+                      String callerUid = data.get("callerUid");
+                      String calleeUid = data.get("calleeUid");
+                      String callerName = data.get("callerName");
+                      String callerPhotoUrl = data.get("callerPhotoUrl");
+                      String declineSig = data.get("declineSig");
+                      RocketCallAlertManager.startIncomingCall(
+                          getApplicationContext(),
+                          callId,
+                          kind,
+                          callerUid,
+                          calleeUid,
+                          callerName,
+                          callerPhotoUrl,
+                          declineSig,
+                          !MainActivity.isAppInForeground()
+                      );
+                      PushNotificationsPlugin.sendRemoteMessage(remoteMessage);
+                      return;
+                  }
+
+                  if ("call_cancel".equals(type)) {
+                      RocketCallAlertManager.stopIfMatching(getApplicationContext(), data.get("callId"));
+                      return;
+                  }
+
+                  PushNotificationsPlugin.sendRemoteMessage(remoteMessage);
+              }
+
+              @Override
+              public void onNewToken(@NonNull String token) {
+                  super.onNewToken(token);
+                  PushNotificationsPlugin.onNewToken(token);
+              }
+          }
+          `
+          );
+
+          fs.writeFileSync(
+            path.join(dir, 'MainActivity.java'),
+          `package kowshik.rocket;
+
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.view.KeyEvent;
+          import android.webkit.JavascriptInterface;
+          import com.getcapacitor.BridgeActivity;
+          import org.json.JSONObject;
+
+          public class MainActivity extends BridgeActivity {
+              private static volatile MainActivity activeInstance;
+              private static volatile boolean appInForeground = false;
+              private static volatile String pendingCallActionJson;
+
+              public static MainActivity getActiveInstance() {
+                  return activeInstance;
+              }
+
+              public static boolean isAppInForeground() {
+                  return appInForeground;
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  activeInstance = this;
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      getBridge().getWebView().addJavascriptInterface(new RocketNativeCallBridge(), "RocketNativeCall");
+                  }
+                  handleCallIntent(getIntent());
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  activeInstance = this;
+                  appInForeground = true;
+              }
+
+              @Override
+              protected void onPause() {
+                  appInForeground = false;
+                  super.onPause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (activeInstance == this) {
+                      activeInstance = null;
+                  }
+                  super.onDestroy();
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  handleCallIntent(intent);
+              }
+
+              private void handleCallIntent(Intent intent) {
+                  if (intent == null) return;
+                  String action = intent.getStringExtra("rocketCallAction");
+                  String callId = intent.getStringExtra("callId");
+                  if (action == null || callId == null || callId.isEmpty()) return;
+
+                  if ("answer".equals(action) || "decline".equals(action)) {
+                      RocketCallAlertManager.stop(this);
+                  }
+                  dispatchCallActionToWeb(
+                      action,
+                      callId,
+                      intent.getStringExtra("kind"),
+                      intent.getStringExtra("callerUid"),
+                      intent.getStringExtra("callerName"),
+                      intent.getStringExtra("callerPhotoUrl")
+                  );
+                  intent.removeExtra("rocketCallAction");
+              }
+
+              public void dispatchCallActionToWeb(
+                  String action,
+                  String callId,
+                  String kind,
+                  String callerUid,
+                  String callerName,
+                  String callerPhotoUrl
+              ) {
+                  try {
+                      JSONObject obj = new JSONObject();
+                      obj.put("action", action != null ? action : "open");
+                      obj.put("callId", callId != null ? callId : "");
+                      obj.put("kind", "video".equals(kind) ? "video" : "voice");
+                      obj.put("callerUid", callerUid != null ? callerUid : "");
+                      obj.put("callerName", callerName != null && !callerName.isEmpty() ? callerName : "Friend");
+                      if (callerPhotoUrl != null && callerPhotoUrl.startsWith("https://")) {
+                          obj.put("callerPhotoUrl", callerPhotoUrl);
+                      }
+                      final String json = obj.toString();
+                      pendingCallActionJson = json;
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          final String js = "window.dispatchEvent(new CustomEvent('rocket-call-action',{detail:" + json + "}));";
+                          runOnUiThread(() -> {
+                              try {
+                                  if (getBridge() != null && getBridge().getWebView() != null) {
+                                      getBridge().getWebView().evaluateJavascript(js, null);
+                                  }
+                              } catch (Throwable ignored) {}
+                          });
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              public void notifyCallSilencedToWeb() {
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      runOnUiThread(() -> {
+                          try {
+                              if (getBridge() != null && getBridge().getWebView() != null) {
+                                  getBridge().getWebView().evaluateJavascript("window.dispatchEvent(new CustomEvent('rocket-call-silenced'));", null);
+                              }
+                          } catch (Throwable ignored) {}
+                      });
+                  }
+              }
+
+              @Override
+              public boolean dispatchKeyEvent(KeyEvent event) {
+                  if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+                      int code = event.getKeyCode();
+                      if (
+                          (code == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                              code == KeyEvent.KEYCODE_VOLUME_UP ||
+                              code == KeyEvent.KEYCODE_VOLUME_MUTE) &&
+                          RocketCallAlertManager.isRinging()
+                      ) {
+                          RocketCallAlertManager.silence(this);
+                          notifyCallSilencedToWeb();
+                          return true;
+                      }
+                  }
+                  return super.dispatchKeyEvent(event);
+              }
+
+              public class RocketNativeCallBridge {
+                  @JavascriptInterface
+                  public void startRinging(String callId, String callerName, String kind) {
+                      RocketCallAlertManager.startIncomingCall(
+                          MainActivity.this,
+                          callId,
+                          kind,
+                          "",
+                          "",
+                          callerName,
+                          "",
+                          "",
+                          false
+                      );
+                  }
+
+                  @JavascriptInterface
+                  public void stopRinging() {
+                      RocketCallAlertManager.stop(MainActivity.this);
+                  }
+
+                  @JavascriptInterface
+                  public void silence() {
+                      RocketCallAlertManager.silence(MainActivity.this);
+                  }
+
+                  @JavascriptInterface
+                  public String consumePendingCallAction() {
+                      String val = pendingCallActionJson;
+                      pendingCallActionJson = null;
+                      return val;
+                  }
+              }
+          }
+          `
+          );
+
+          console.log('Wrote native Android call notification & ringtone handlers to ' + dir);
           EOF
 
       - name: Style Android native system bars and theme

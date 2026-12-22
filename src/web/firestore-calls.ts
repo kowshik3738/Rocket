@@ -109,6 +109,37 @@ export function subscribeIncomingFirestoreCalls(
   };
 }
 
+export async function fetchFirestoreIncomingCall(
+  collectionName: 'calls' | 'videoCalls',
+  callId: string,
+): Promise<FirestoreIncomingCall | null> {
+  if (!callId) return null;
+  try {
+    const snap = await getDoc(doc(db, collectionName, callId));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    if (d.phase !== 'ringing' || typeof d.offerSdp !== 'string' || !d.offerSdp) {
+      return null;
+    }
+    const createdAtMs =
+      d.createdAt && typeof d.createdAt.toMillis === 'function'
+        ? (d.createdAt.toMillis() as number)
+        : Date.now();
+    return {
+      callId: snap.id,
+      collectionName,
+      conversationId: String(d.conversationId || ''),
+      callerId: String(d.callerId || ''),
+      calleeId: String(d.calleeId || ''),
+      kind: collectionName === 'videoCalls' ? 'video' : 'voice',
+      offerSdp: d.offerSdp,
+      createdAtMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureConversationForCall(myUid: string, peerUid: string): Promise<string> {
   const convId = getConversationIdForPair(myUid, peerUid);
   const convRef = doc(db, 'conversations', convId);

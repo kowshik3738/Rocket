@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Phone, PhoneOff, Video, VideoOff } from 'lucide-react';
+import { Mic, MicOff, Phone, PhoneOff, Video, VideoOff, VolumeX } from 'lucide-react';
 import { useTogether } from '../together-client';
 import { RocketAvatar } from './ui';
 
@@ -17,9 +17,11 @@ export function CallOverlay() {
     remoteCallStream,
     isCallMicMuted,
     isCallCameraOff,
+    isIncomingSilenced,
     acceptCall,
     declineCall,
     endCall,
+    silenceIncomingCall,
     toggleCallMic,
     toggleCallCamera,
   } = useTogether();
@@ -66,50 +68,91 @@ export function CallOverlay() {
     isVideo &&
     Boolean(remoteCallStream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled));
 
-  // ==================== INCOMING CALL BANNER ====================
+  // ==================== FULL-SCREEN INCOMING CALL SCREEN ====================
   if (activeCall.status === 'incoming') {
     return (
-      <div
-        className="fixed left-1/2 -translate-x-1/2 z-[60] w-[92%] max-w-[460px] rounded-2xl border border-[#10B981]/50 bg-[#0F1629] p-4 shadow-2xl flex items-center justify-between gap-3"
-        style={{ top: 'calc(0.75rem + env(safe-area-inset-top, 0px))' }}
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="relative shrink-0">
+      <div className="fixed inset-0 z-[75] bg-gradient-to-b from-[#0C1222] via-[#080B14] to-[#05070D] flex flex-col justify-between">
+        <div
+          className="px-6 text-center space-y-2"
+          style={{ paddingTop: 'calc(3rem + env(safe-area-inset-top, 0px))' }}
+        >
+          <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-widest text-[#10B981]">
+            {isVideo ? <Video size={14} /> : <Phone size={14} />}
+            Incoming {isVideo ? 'Video' : 'Voice'} Call
+          </div>
+          <h2 className="text-3xl font-extrabold text-white truncate">
+            {activeCall.peerName}
+          </h2>
+          <p className="text-xs font-medium text-slate-400">
+            {isIncomingSilenced
+              ? 'Ringer silenced — tap Answer or Decline'
+              : 'Ringing... Press volume key to silence'}
+          </p>
+        </div>
+
+        <div className="flex-1 flex flex-col items-center justify-center">
+          <div className="relative">
+            {!isIncomingSilenced ? (
+              <>
+                <span className="absolute inset-0 -m-6 rounded-full border-2 border-[#10B981]/35 animate-ping" />
+                <span className="absolute inset-0 -m-3 rounded-full border-2 border-[#10B981]/60 animate-pulse" />
+              </>
+            ) : null}
             <RocketAvatar
               uid={activeCall.peerUid}
               name={activeCall.peerName}
               photoUrl={activeCall.peerPhotoUrl}
-              size={44}
+              size={132}
             />
-            <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#10B981] border-2 border-[#0F1629] animate-pulse" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-[#10B981]">
-              Incoming {isVideo ? 'Video' : 'Voice'} Call
-            </div>
-            <div className="text-sm font-extrabold text-white truncate">
-              {activeCall.peerName}
-            </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={declineCall}
-            className="w-10 h-10 rounded-full bg-red-500 text-white flex items-center justify-center cursor-pointer active:scale-95"
-            aria-label="Decline call"
-          >
-            <PhoneOff size={18} />
-          </button>
-          <button
-            type="button"
-            onClick={() => void acceptCall()}
-            className="w-10 h-10 rounded-full bg-[#10B981] text-white flex items-center justify-center cursor-pointer active:scale-95"
-            aria-label="Accept call"
-          >
-            {isVideo ? <Video size={18} /> : <Phone size={18} />}
-          </button>
+        <div
+          className="px-8 flex items-center justify-center gap-8"
+          style={{ paddingBottom: 'calc(3rem + env(safe-area-inset-bottom, 0px))' }}
+        >
+          <div className="flex flex-col items-center gap-2">
+            <button
+              type="button"
+              onClick={declineCall}
+              className="w-16 h-16 rounded-full bg-red-500 text-white flex items-center justify-center shadow-xl shadow-red-500/30 cursor-pointer active:scale-95"
+              aria-label="Decline call"
+            >
+              <PhoneOff size={24} />
+            </button>
+            <span className="text-xs font-semibold text-slate-300">Decline</span>
+          </div>
+
+          <div className="flex flex-col items-center gap-2">
+            <button
+              type="button"
+              onClick={silenceIncomingCall}
+              disabled={isIncomingSilenced}
+              className={`w-13 h-13 rounded-full flex items-center justify-center border cursor-pointer transition-colors ${
+                isIncomingSilenced
+                  ? 'bg-white/20 text-white border-white/40'
+                  : 'bg-white/10 text-slate-200 border-white/20'
+              }`}
+              aria-label="Silence ringtone"
+            >
+              <VolumeX size={20} />
+            </button>
+            <span className="text-[11px] font-semibold text-slate-400">
+              {isIncomingSilenced ? 'Silenced' : 'Silence'}
+            </span>
+          </div>
+
+          <div className="flex flex-col items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void acceptCall()}
+              className="w-16 h-16 rounded-full bg-[#10B981] text-white flex items-center justify-center shadow-xl shadow-[#10B981]/35 cursor-pointer active:scale-95"
+              aria-label="Answer call"
+            >
+              {isVideo ? <Video size={24} /> : <Phone size={24} />}
+            </button>
+            <span className="text-xs font-semibold text-[#10B981]">Answer</span>
+          </div>
         </div>
       </div>
     );
