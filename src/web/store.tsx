@@ -1200,26 +1200,29 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
         setMessagesByChat((prev) => ({ ...prev, [chatKey]: list }));
 
-        // Track receipt state for latest message on this chat (for Chats list ticks)
+        // Track receipt state for latest message on this chat (skip call logs so ticks only apply to real messages)
         if (!activeChatIsGroup && list.length > 0) {
-          const last = list[list.length - 1];
-          setReceiptSummaryByChat((prev) => ({
-            ...prev,
-            [activeChatId]: {
-              senderId: last.senderId,
-              delivered: Boolean(last.deliveredAt || last.seenAt),
-              seen: Boolean(last.seenAt),
-            },
-          }));
+          const latestRealMsg = [...list].reverse().find((m) => !m.callLog && !m.deleted);
+          if (latestRealMsg) {
+            setReceiptSummaryByChat((prev) => ({
+              ...prev,
+              [activeChatId]: {
+                senderId: latestRealMsg.senderId,
+                delivered: Boolean(latestRealMsg.deliveredAt || latestRealMsg.seenAt),
+                seen: Boolean(latestRealMsg.seenAt),
+              },
+            }));
+          }
         }
 
-        // Automatically mark incoming direct messages delivered & seen (blue ticks!) when viewing the chat
+        // Automatically mark incoming direct messages delivered & seen (blue ticks!) when viewing the chat.
+        // Also stamp seenAt on call log docs so any previously un-stamped call logs clear cleanly.
         const markVisibleReceipts = () => {
           if (activeChatIsGroup) return;
           if (document.visibilityState !== 'visible') return;
           for (const msg of list) {
-            if (msg.senderId === signedInUid || msg.callLog) continue;
-            const needDelivered = !msg.deliveredAt && !markedDeliveredIdsRef.current.has(msg.id);
+            if (msg.senderId === signedInUid) continue;
+            const needDelivered = !msg.callLog && !msg.deliveredAt && !markedDeliveredIdsRef.current.has(msg.id);
             const needSeen = !msg.seenAt && !markedSeenIdsRef.current.has(msg.id);
             if (!needDelivered && !needSeen) continue;
             if (needDelivered) markedDeliveredIdsRef.current.add(msg.id);
@@ -1280,9 +1283,11 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         document.visibilityState === 'visible';
 
       const prevAlertTs = seenAlertTimestampRef.current[c.id] || 0;
+      const isLastCallLog = Boolean(c.lastMessage && parseCallLogMessageText(c.lastMessage));
       if (
         !isInitialBootstrap &&
         !isOpen &&
+        !isLastCallLog &&
         c.lastSenderUid &&
         c.lastSenderUid !== signedInUid &&
         c.lastMessageAt > prevAlertTs
@@ -1318,18 +1323,21 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         .then((snap) => {
           if (snap.empty) return;
           let unread = 0;
-          const newest = snap.docs[0].data();
-          setReceiptSummaryByChat((prev) => ({
-            ...prev,
-            [c.id]: {
-              senderId: String(newest.senderId || newest.callerId || ''),
-              delivered: Boolean(newest.deliveredAt || newest.seenAt),
-              seen: Boolean(newest.seenAt),
-            },
-          }));
+          let latestRealReceipt: { senderId: string; delivered: boolean; seen: boolean } | null = null;
           snap.forEach((docSnap) => {
             const d = docSnap.data();
-            if (d.callId) return;
+            const isCallLogDoc =
+              Boolean(d.callId) ||
+              docSnap.id.startsWith('calllog_') ||
+              Boolean(typeof d.text === 'string' && parseCallLogMessageText(d.text));
+            if (isCallLogDoc) return;
+            if (!latestRealReceipt) {
+              latestRealReceipt = {
+                senderId: String(d.senderId || ''),
+                delivered: Boolean(d.deliveredAt || d.seenAt),
+                seen: Boolean(d.seenAt),
+              };
+            }
             if (d.recipientId !== signedInUid) return;
             if (!d.seenAt) {
               unread += 1;
@@ -1343,6 +1351,12 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               });
             }
           });
+          if (latestRealReceipt) {
+            setReceiptSummaryByChat((prev) => ({
+              ...prev,
+              [c.id]: latestRealReceipt!,
+            }));
+          }
           setUnreadCountByChat((prev) =>
             prev[c.id] === unread ? prev : { ...prev, [c.id]: unread },
           );
@@ -1441,8 +1455,13 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           activeChatTarget?.id === c.id &&
           !activeChatTarget.isGroup;
         const lastRead = localPrefs.lastReadAtByChat[c.id] || 0;
+        const isLastCallLog = Boolean(c.lastMessage && parseCallLogMessageText(c.lastMessage));
         const fallbackUnread =
-          !isOpen && c.lastSenderUid && c.lastSenderUid !== signedInUid && c.lastMessageAt > lastRead
+          !isOpen &&
+          !isLastCallLog &&
+          c.lastSenderUid &&
+          c.lastSenderUid !== signedInUid &&
+          c.lastMessageAt > lastRead
             ? 1
             : 0;
         const unreadCount = isOpen

@@ -10,7 +10,7 @@ function formatDuration(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-export function CallOverlay() {
+export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
   const {
     activeCall,
     localCallStream,
@@ -18,6 +18,9 @@ export function CallOverlay() {
     isCallMicMuted,
     isCallCameraOff,
     isIncomingSilenced,
+    isIncomingCallExpanded,
+    expandIncomingCall,
+    collapseIncomingCall,
     acceptCall,
     declineCall,
     endCall,
@@ -68,14 +71,77 @@ export function CallOverlay() {
     isVideo &&
     Boolean(remoteCallStream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled));
 
-  // ==================== FULL-SCREEN INCOMING CALL SCREEN ====================
+  // ==================== INCOMING CALL (IN-CHAT FIRST -> FULL SCREEN ON TAP) ====================
   if (activeCall.status === 'incoming') {
-    return (
-      <div className="fixed inset-0 z-[75] bg-gradient-to-b from-[#0C1222] via-[#080B14] to-[#05070D] flex flex-col justify-between">
+    // When on the Chats tab and not expanded, render incoming call inside chat UI only (ChatsScreen)
+    if (!isIncomingCallExpanded) {
+      if (inChatsTab) return null;
+      return (
         <div
-          className="px-6 text-center space-y-2"
+          className="fixed left-1/2 -translate-x-1/2 z-[65] w-[92%] max-w-[480px] rounded-2xl border p-3 shadow-2xl flex items-center justify-between gap-3 bg-[#0E1525] border-[#10B981]/60"
+          style={{ top: 'calc(0.75rem + env(safe-area-inset-top, 0px))' }}
+        >
+          <button
+            type="button"
+            onClick={expandIncomingCall}
+            className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+          >
+            <div className="relative shrink-0">
+              {!isIncomingSilenced ? (
+                <span className="absolute inset-0 -m-1 rounded-full border-2 border-[#10B981] animate-ping" />
+              ) : null}
+              <RocketAvatar
+                uid={activeCall.peerUid}
+                name={activeCall.peerName}
+                photoUrl={activeCall.peerPhotoUrl}
+                size={42}
+              />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-extrabold text-[#10B981] flex items-center gap-1">
+                {isVideo ? <Video size={12} /> : <Phone size={12} />}
+                Incoming {isVideo ? 'video' : 'voice'} call
+              </div>
+              <div className="text-sm font-bold text-white truncate">{activeCall.peerName}</div>
+              <div className="text-[11px] text-slate-400 truncate">Tap to open full screen</div>
+            </div>
+          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={declineCall}
+              className="w-10 h-10 rounded-full bg-red-500 text-white flex items-center justify-center cursor-pointer active:scale-95"
+              aria-label="Decline call"
+            >
+              <PhoneOff size={17} />
+            </button>
+            <button
+              type="button"
+              onClick={expandIncomingCall}
+              className="w-10 h-10 rounded-full bg-[#10B981] text-white flex items-center justify-center cursor-pointer active:scale-95"
+              aria-label="Open incoming call"
+            >
+              {isVideo ? <Video size={17} /> : <Phone size={17} />}
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="fixed inset-0 z-[75] bg-gradient-to-b from-[#0C1222] via-[#080B14] to-[#05070D] flex flex-col justify-between overflow-hidden">
+        <div
+          className="px-6 text-center space-y-2 relative"
           style={{ paddingTop: 'calc(3rem + env(safe-area-inset-top, 0px))' }}
         >
+          <button
+            type="button"
+            onClick={collapseIncomingCall}
+            className="absolute left-4 text-xs font-bold text-slate-300 px-3 py-1.5 rounded-full bg-white/10 border border-white/15 cursor-pointer"
+            style={{ top: 'calc(1rem + env(safe-area-inset-top, 0px))' }}
+          >
+            Back to chat
+          </button>
           <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-widest text-[#10B981]">
             {isVideo ? <Video size={14} /> : <Phone size={14} />}
             Incoming {isVideo ? 'Video' : 'Voice'} Call

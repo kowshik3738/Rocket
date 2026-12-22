@@ -46,6 +46,7 @@ import {
   formatFileSize,
   formatPlaybackTime,
   GroupChat,
+  parseCallLogMessageText,
   ReplyPreview,
   WATCH_SOURCE_CONFIG,
 } from '../types';
@@ -171,7 +172,13 @@ export function ChatsScreen({
   const [activeFilter, setActiveFilter] = useState<FilterType>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [showArchivedView, setShowArchivedView] = useState(false);
-  const { startCall } = useTogether();
+  const {
+    startCall,
+    activeCall,
+    expandIncomingCall,
+    declineCall,
+    isIncomingSilenced,
+  } = useTogether();
   const [activeChat, setActiveChat] = useState<{ id: string; isGroup: boolean } | null>(
     initialActiveChat,
   );
@@ -242,8 +249,10 @@ export function ChatsScreen({
     if (!activeChat) return;
 
     const prevOverflow = document.body.style.overflow;
+    const prevOverflowX = document.documentElement.style.overflowX;
     const prevOverscroll = document.body.style.overscrollBehavior;
     document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflowX = 'hidden';
     document.body.style.overscrollBehavior = 'none';
 
     const updateViewport = () => {
@@ -268,6 +277,7 @@ export function ChatsScreen({
 
     return () => {
       document.body.style.overflow = prevOverflow;
+      document.documentElement.style.overflowX = prevOverflowX;
       document.body.style.overscrollBehavior = prevOverscroll;
       vv?.removeEventListener('resize', updateViewport);
       vv?.removeEventListener('scroll', updateViewport);
@@ -810,7 +820,7 @@ export function ChatsScreen({
 
     return (
       <div
-        className="fixed left-1/2 -translate-x-1/2 w-full max-w-[540px] z-20 flex flex-col sm:border-x overflow-hidden"
+        className="fixed inset-x-0 mx-auto w-full max-w-[540px] z-20 flex flex-col sm:border-x overflow-hidden overscroll-x-none"
         style={{
           top: `${viewportBox.top}px`,
           height: `${viewportBox.height}px`,
@@ -937,6 +947,48 @@ export function ChatsScreen({
           </div>
         </header>
 
+        {/* In-Chat Incoming Call Banner — click anywhere on it to open full-screen call screen */}
+        {activeCall?.status === 'incoming' ? (
+          <div
+            className="shrink-0 px-3 py-2.5 border-b flex items-center justify-between gap-2.5"
+            style={{
+              backgroundColor: 'rgba(16, 185, 129, 0.14)',
+              borderColor: 'rgba(16, 185, 129, 0.45)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={expandIncomingCall}
+              className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
+            >
+              <div className="relative shrink-0">
+                {!isIncomingSilenced ? (
+                  <span className="absolute inset-0 -m-0.5 rounded-full border-2 border-[#10B981] animate-ping" />
+                ) : null}
+                <div className="w-9 h-9 rounded-full bg-[#10B981] text-white flex items-center justify-center">
+                  {activeCall.kind === 'video' ? <Video size={17} /> : <PhoneCall size={17} />}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-[#34D399] truncate">
+                  Incoming {activeCall.kind === 'video' ? 'video' : 'voice'} call · {activeCall.peerName}
+                </div>
+                <div className="text-[11px] font-semibold truncate" style={{ color: 'var(--rk-text-secondary)' }}>
+                  Tap here to open full-screen call &amp; answer
+                </div>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={declineCall}
+              className="w-8 h-8 rounded-full bg-red-500 text-white flex items-center justify-center shrink-0 cursor-pointer active:scale-95"
+              aria-label="Decline call"
+            >
+              <PhoneOff size={15} />
+            </button>
+          </div>
+        ) : null}
+
         {/* Messages */}
         <div
           ref={messagesScrollRef}
@@ -945,9 +997,9 @@ export function ChatsScreen({
             const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
             isNearBottomRef.current = distanceFromBottom < 180;
           }}
-          className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 pt-4 pb-3"
+          className="flex-1 min-h-0 min-w-0 w-full overflow-y-auto overflow-x-hidden overscroll-x-none overscroll-contain touch-pan-y px-4 pt-4 pb-3"
         >
-          <div ref={messagesContentRef} className="space-y-3">
+          <div ref={messagesContentRef} className="w-full max-w-full min-w-0 space-y-3 overflow-x-hidden">
           {messages.length === 0 ? (
             <div className="text-center py-16 text-sm" style={{ color: 'var(--rk-text-muted)' }}>
               Say hello to start your conversation with {title}.
@@ -1011,7 +1063,7 @@ export function ChatsScreen({
                     className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
                   >
                     <div
-                      className="flex items-center gap-3 rounded-2xl border px-3.5 py-2.5 max-w-[86%] shadow-sm"
+                      className="flex items-center gap-3 rounded-2xl border px-3.5 py-2.5 max-w-[92%] min-w-0 overflow-hidden shadow-sm"
                       style={{
                         backgroundColor: 'var(--rk-surface)',
                         borderColor: isBad
@@ -1080,7 +1132,7 @@ export function ChatsScreen({
                     </span>
                   ) : null}
 
-                  <div className="group flex items-end gap-1.5 max-w-[82%]">
+                  <div className="group flex items-end gap-1.5 max-w-[84%] min-w-0">
                     {isMe && !msg.deleted ? (
                       <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
                         <button
@@ -1114,7 +1166,7 @@ export function ChatsScreen({
                       onClick={() =>
                         setReactionTargetId((prev) => (prev === msg.id ? null : msg.id))
                       }
-                      className="rounded-2xl px-3.5 py-2.5 text-sm cursor-pointer border"
+                      className="rounded-2xl px-3.5 py-2.5 text-sm cursor-pointer border min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere]"
                       style={{
                         backgroundColor: msg.deleted
                           ? 'transparent'
@@ -1226,7 +1278,7 @@ export function ChatsScreen({
                             <VoiceMessagePlayer attachment={msg.attachment} isMe={isMe} />
                           ) : msg.attachment.kind === 'audio' ? (
                             <div
-                              className="rounded-xl p-2.5 border space-y-1.5 min-w-[220px]"
+                              className="rounded-xl p-2.5 border space-y-1.5 w-full max-w-[260px] min-w-0"
                               style={{
                                 backgroundColor: isMe
                                   ? 'rgba(0, 0, 0, 0.2)'
@@ -1273,7 +1325,7 @@ export function ChatsScreen({
                                       msg.attachment!.name,
                                     )
                                   }
-                                  className="w-full text-left flex items-center gap-3 rounded-xl p-2.5 border transition-opacity hover:opacity-90 min-w-[220px] cursor-pointer"
+                                  className="w-full max-w-[260px] min-w-0 text-left flex items-center gap-2.5 rounded-xl p-2.5 border transition-opacity hover:opacity-90 cursor-pointer"
                                   style={{
                                     backgroundColor: isMe
                                       ? 'rgba(0, 0, 0, 0.22)'
@@ -1319,7 +1371,7 @@ export function ChatsScreen({
                       ) : null}
 
                       {msg.text ? (
-                        <p className={msg.deleted ? 'italic text-xs' : 'leading-relaxed'}>
+                        <p className={`${msg.deleted ? 'italic text-xs' : 'leading-relaxed'} break-words [overflow-wrap:anywhere] whitespace-pre-wrap`}>
                           {msg.text}
                         </p>
                       ) : null}
@@ -1764,7 +1816,10 @@ export function ChatsScreen({
 
   // Chats List View
   return (
-    <div className="pb-28" style={{ paddingBottom: 'calc(7rem + env(safe-area-inset-bottom, 0px))' }}>
+    <div
+      className="pb-28 w-full max-w-full overflow-x-hidden overscroll-x-none"
+      style={{ paddingBottom: 'calc(7rem + env(safe-area-inset-bottom, 0px))' }}
+    >
       {/* Header */}
       <header
         className="flex items-center justify-between px-4 pt-3 pb-2"
@@ -1965,8 +2020,68 @@ export function ChatsScreen({
         ) : null}
       </div>
 
+      {/* Incoming Call Banner Inside Messages List (tap to open full-screen call screen) */}
+      {activeCall?.status === 'incoming' ? (
+        <div className="px-4 mt-3">
+          <div
+            className="w-full rounded-2xl border p-3 flex items-center justify-between gap-2.5 shadow-lg"
+            style={{
+              backgroundColor: 'rgba(16, 185, 129, 0.14)',
+              borderColor: 'rgba(16, 185, 129, 0.5)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={expandIncomingCall}
+              className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+            >
+              <div className="relative shrink-0">
+                {!isIncomingSilenced ? (
+                  <span className="absolute inset-0 -m-1 rounded-full border-2 border-[#10B981] animate-ping" />
+                ) : null}
+                <RocketAvatar
+                  uid={activeCall.peerUid}
+                  name={activeCall.peerName}
+                  photoUrl={activeCall.peerPhotoUrl}
+                  size={44}
+                />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-[#34D399] flex items-center gap-1">
+                  {activeCall.kind === 'video' ? <Video size={13} /> : <PhoneCall size={13} />}
+                  Incoming {activeCall.kind === 'video' ? 'video' : 'voice'} call
+                </div>
+                <div className="text-sm font-extrabold truncate" style={{ color: 'var(--rk-text)' }}>
+                  {activeCall.peerName}
+                </div>
+                <div className="text-[11px] truncate" style={{ color: 'var(--rk-text-secondary)' }}>
+                  Tap to open full-screen &amp; answer
+                </div>
+              </div>
+            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={declineCall}
+                className="w-9 h-9 rounded-full bg-red-500 text-white flex items-center justify-center cursor-pointer active:scale-95"
+                aria-label="Decline call"
+              >
+                <PhoneOff size={16} />
+              </button>
+              <button
+                type="button"
+                onClick={expandIncomingCall}
+                className="px-3 h-9 rounded-full bg-[#10B981] text-white text-xs font-extrabold flex items-center gap-1 cursor-pointer active:scale-95"
+              >
+                Open
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {/* Chat Rows */}
-      <div className="mt-3">
+      <div className="mt-3 w-full max-w-full overflow-x-hidden">
         {listItems.length === 0 ? (
           <div className="text-center py-14 px-6 space-y-3">
             <div className="font-bold text-base" style={{ color: 'var(--rk-text)' }}>
@@ -1997,8 +2112,9 @@ export function ChatsScreen({
             const isLastFromMe = isGroup
               ? item.group.lastSenderUid === currentUser.uid
               : item.conversation.lastSenderUid === currentUser.uid;
-            const isLastSeen = !isGroup && Boolean(item.conversation.lastMessageSeen);
-            const isLastDelivered = !isGroup && Boolean(item.conversation.lastMessageDelivered);
+            const isLastCallLog = Boolean(!isGroup && parseCallLogMessageText(preview));
+            const isLastSeen = !isGroup && !isLastCallLog && Boolean(item.conversation.lastMessageSeen);
+            const isLastDelivered = !isGroup && !isLastCallLog && Boolean(item.conversation.lastMessageDelivered);
 
             return (
               <div
@@ -2011,7 +2127,17 @@ export function ChatsScreen({
               >
                 <button
                   type="button"
-                  onClick={() => setActiveChat({ id, isGroup })}
+                  onClick={() => {
+                    if (
+                      activeCall?.status === 'incoming' &&
+                      !isGroup &&
+                      activeCall.peerUid === item.conversation.otherUid
+                    ) {
+                      expandIncomingCall();
+                      return;
+                    }
+                    setActiveChat({ id, isGroup });
+                  }}
                   className="flex-1 flex items-center gap-3 min-w-0 text-left cursor-pointer"
                 >
                   <RocketAvatar
@@ -2048,7 +2174,7 @@ export function ChatsScreen({
                     </div>
                     <div className="flex items-center justify-between gap-2 mt-0.5">
                       <div className="flex items-center gap-1 min-w-0">
-                        {isLastFromMe && !isUnread ? (
+                        {isLastFromMe && !isUnread && !isLastCallLog ? (
                           isGroup ? (
                             <Check
                               size={13}

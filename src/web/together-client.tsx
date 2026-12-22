@@ -107,6 +107,9 @@ interface TogetherContextValue {
   isCallMicMuted: boolean;
   isCallCameraOff: boolean;
   isIncomingSilenced: boolean;
+  isIncomingCallExpanded: boolean;
+  expandIncomingCall: () => void;
+  collapseIncomingCall: () => void;
   startCall: (input: { peerUid: string; peerName: string; peerPhotoUrl?: string | null; kind: DirectCallKind }) => Promise<void>;
   acceptCall: () => Promise<void>;
   declineCall: () => void;
@@ -186,6 +189,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const [isCallMicMuted, setIsCallMicMuted] = useState(false);
   const [isCallCameraOff, setIsCallCameraOff] = useState(false);
   const [isIncomingSilenced, setIsIncomingSilenced] = useState(false);
+  const [isIncomingCallExpanded, setIsIncomingCallExpanded] = useState(false);
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
   const [lastPlaybackActor, setLastPlaybackActor] = useState<string | null>(null);
 
@@ -311,6 +315,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     setRemoteCallStream(null);
     setIsCallMicMuted(false);
     setIsCallCameraOff(false);
+    setIsIncomingCallExpanded(false);
     setActiveCall(null);
   }, []);
 
@@ -942,6 +947,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           ) {
             return;
           }
+          if (activeCallRef.current?.callId !== incomingId) {
+            setIsIncomingCallExpanded(false);
+          }
           setActiveCall({
             callId: incomingId,
             kind: msg.kind === 'video' ? 'video' : 'voice',
@@ -1150,9 +1158,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         if (wsRef.current !== ws) return;
         wsAuthedRef.current = false;
         setConnected(false);
-        if (activeCallRef.current?.transport === 'ws') {
-          cleanupDirectCall();
-        }
+        // Do NOT tear down active direct calls on transient WS blips; the server gives a 15s reconnect
+        // grace window and replays/reattaches live calls on auth:ok.
         if (!disposed) {
           attempt += 1;
           if (attempt >= 2) {
@@ -1240,6 +1247,16 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     if (activeCall?.status === 'incoming') {
       stopOutgoingRingback();
       startIncomingCallAlert(activeCall.callId, activeCall.peerName, activeCall.kind);
+      const staleId = activeCall.callId;
+      const safetyTimer = window.setTimeout(() => {
+        if (
+          activeCallRef.current?.callId === staleId &&
+          activeCallRef.current.status === 'incoming'
+        ) {
+          cleanupDirectCall();
+        }
+      }, 50_000);
+      return () => window.clearTimeout(safetyTimer);
     } else if (activeCall?.status === 'outgoing') {
       stopIncomingCallAlert();
       startOutgoingRingback();
@@ -1247,7 +1264,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       stopIncomingCallAlert();
       stopOutgoingRingback();
     }
-  }, [activeCall?.callId, activeCall?.status, activeCall?.peerName, activeCall?.kind]);
+  }, [activeCall?.callId, activeCall?.status, activeCall?.peerName, activeCall?.kind, cleanupDirectCall]);
 
   // Only tear down direct call when signing out or unmounting
   useEffect(() => {
@@ -1286,6 +1303,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         const caller = usersRef.current[incoming.callerId];
+        setIsIncomingCallExpanded(false);
         setActiveCall({
           callId: incoming.callId,
           kind: incoming.kind,
@@ -1772,6 +1790,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       isCallMicMuted,
       isCallCameraOff,
       isIncomingSilenced,
+      isIncomingCallExpanded,
+      expandIncomingCall: () => setIsIncomingCallExpanded(true),
+      collapseIncomingCall: () => setIsIncomingCallExpanded(false),
       startCall: async ({ peerUid, peerName, peerPhotoUrl, kind }) => {
         if (activeCallRef.current) {
           showToast('You are already on another call.');
@@ -1990,7 +2011,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
-        // Switch UI immediately so user sees Connecting right away instead of a frozen Incoming banner
+        // Switch UI immediately to full-screen Connecting instead of waiting for camera/mic permission
+        setIsIncomingCallExpanded(true);
         setActiveCall({
           ...cur,
           transport: isFirestoreCall ? 'firestore' : cur.transport,
@@ -2197,6 +2219,10 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           activeCallRef.current = nextCall;
           setActiveCall(nextCall);
         }
+        // Tapping an OS notification or Answer action opens the full-screen call screen directly
+        if (payload.autoAction === 'answer' || document.visibilityState !== 'visible') {
+          setIsIncomingCallExpanded(true);
+        }
 
         if (!wsAuthedRef.current && !isMissingNativeServerUrl && nextTransport === 'ws') {
           if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
@@ -2256,6 +2282,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       isCallMicMuted,
       isCallCameraOff,
       isIncomingSilenced,
+      isIncomingCallExpanded,
       sendWs,
       cleanupAllPeers,
       cleanupDirectCall,

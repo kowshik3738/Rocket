@@ -70,8 +70,8 @@ export function subscribeIncomingFirestoreCalls(
               d.createdAt && typeof d.createdAt.toMillis === 'function'
                 ? (d.createdAt.toMillis() as number)
                 : Date.now();
-            // Ignore stale ringing docs older than 90 seconds
-            if (Date.now() - createdAtMs > 90_000) return;
+            // Ignore only clearly stale ringing docs (> 5 min old), tolerating device clock skew
+            if (Date.now() - createdAtMs > 300_000) return;
             activeIds.add(docSnap.id);
             if (!seen.has(docSnap.id)) {
               seen.set(docSnap.id, collectionName);
@@ -87,10 +87,13 @@ export function subscribeIncomingFirestoreCalls(
               });
             }
           });
-          for (const [id, col] of Array.from(seen.entries())) {
-            if (col === collectionName && !activeIds.has(id)) {
-              seen.delete(id);
-              onDismiss(id);
+          // Only dismiss when the snapshot is authoritative (from server), never from a transient empty cache read
+          if (!snap.metadata.fromCache) {
+            for (const [id, col] of Array.from(seen.entries())) {
+              if (col === collectionName && !activeIds.has(id)) {
+                seen.delete(id);
+                onDismiss(id);
+              }
             }
           }
         },

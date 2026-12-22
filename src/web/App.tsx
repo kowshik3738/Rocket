@@ -127,16 +127,16 @@ function RocketShell() {
 
   return (
     <div
-      className="min-h-screen w-full flex justify-center"
+      className="min-h-screen w-full max-w-full overflow-x-hidden flex justify-center"
       style={{ backgroundColor: 'var(--rk-bg)' }}
     >
       {/* Centered Responsive Orbit Column */}
       <main
-        className="w-full max-w-[540px] min-h-screen relative sm:border-x"
+        className="w-full max-w-[540px] min-w-0 min-h-screen relative overflow-x-hidden sm:border-x"
         style={{ borderColor: 'var(--rk-border-subtle)' }}
       >
         {/* Live 1-on-1 Voice & Video Calls */}
-        <CallOverlay />
+        <CallOverlay inChatsTab={activeTab === 'chats' && !showFriends && !viewingUserUid} />
 
         {/* Offline Connectivity Indicator */}
         <OfflineIndicator />

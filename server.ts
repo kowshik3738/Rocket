@@ -250,6 +250,8 @@ function endDirectCall(
     clearTimeout(call.ringTimer);
     call.ringTimer = null;
   }
+  clearDirectCallDisconnectTimer(`caller:${call.id}`);
+  clearDirectCallDisconnectTimer(`callee:${call.id}`);
   directCalls.delete(call.id);
   if (!notifyAll) return;
 
@@ -344,19 +346,104 @@ function endDirectCall(
   }
 }
 
+const directCallDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearDirectCallDisconnectTimer(key: string) {
+  const timer = directCallDisconnectTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    directCallDisconnectTimers.delete(key);
+  }
+}
+
+function reattachDirectCallsForClient(client: ConnectedClient) {
+  for (const call of directCalls.values()) {
+    if (call.callerUid === client.uid) {
+      clearDirectCallDisconnectTimer(`caller:${call.id}`);
+      const oldCaller = clients.get(call.callerSocketId);
+      if (!oldCaller || !oldCaller.authenticated) {
+        call.callerSocketId = client.socketId;
+      }
+      if (call.status === 'ringing') {
+        sendJson(client.ws, {
+          type: 'call:outgoing',
+          callId: call.id,
+          kind: call.kind,
+          peerUid: call.calleeUid,
+          peerName: call.calleeName,
+          peerPhotoUrl: null,
+          startedAt: call.createdAt,
+          delivery: getAuthenticatedClientsByUid(call.calleeUid).some((c) =>
+            isClientActivelyForeground(c),
+          )
+            ? 'ringing'
+            : 'notifying',
+        });
+      }
+    }
+    if (call.calleeUid === client.uid) {
+      clearDirectCallDisconnectTimer(`callee:${call.id}`);
+      if (call.status === 'ringing') {
+        // Re-deliver incoming call when callee socket connects/reconnects during the 45s ring window
+        sendJson(client.ws, {
+          type: 'call:incoming',
+          callId: call.id,
+          kind: call.kind,
+          peerUid: call.callerUid,
+          peerName: call.callerName,
+          peerPhotoUrl: call.callerPhotoUrl,
+          startedAt: call.createdAt,
+        });
+      } else if (call.status === 'accepted') {
+        const oldCallee = call.calleeSocketId ? clients.get(call.calleeSocketId) : null;
+        if (!oldCallee || !oldCallee.authenticated) {
+          call.calleeSocketId = client.socketId;
+        }
+      }
+    }
+  }
+}
+
 function cleanupDirectCallsForSocket(client: ConnectedClient) {
   for (const call of Array.from(directCalls.values())) {
     if (call.callerSocketId === client.socketId) {
-      endDirectCall(
-        call,
-        call.status === 'accepted' ? 'Call ended' : 'Call cancelled',
-        true,
-        call.status === 'accepted' ? 'completed' : 'cancelled',
-      );
+      // Allow a 15s reconnect grace period so brief mobile Wi-Fi/background blips don't drop a live call
+      const key = `caller:${call.id}`;
+      clearDirectCallDisconnectTimer(key);
+      const timer = setTimeout(() => {
+        directCallDisconnectTimers.delete(key);
+        const live = directCalls.get(call.id);
+        if (!live) return;
+        const stillOnline = getAuthenticatedClientsByUid(live.callerUid)[0];
+        if (stillOnline) {
+          live.callerSocketId = stillOnline.socketId;
+          return;
+        }
+        endDirectCall(
+          live,
+          live.status === 'accepted' ? 'Call ended' : 'Call cancelled',
+          true,
+          live.status === 'accepted' ? 'completed' : 'cancelled',
+        );
+      }, 15000);
+      directCallDisconnectTimers.set(key, timer);
       continue;
     }
-    if (call.calleeSocketId === client.socketId) {
-      endDirectCall(call, 'Call ended', true, 'completed');
+    if (call.calleeSocketId === client.socketId && call.status === 'accepted') {
+      const key = `callee:${call.id}`;
+      clearDirectCallDisconnectTimer(key);
+      const timer = setTimeout(() => {
+        directCallDisconnectTimers.delete(key);
+        const live = directCalls.get(call.id);
+        if (!live) return;
+        const stillOnline = getAuthenticatedClientsByUid(live.calleeUid)[0];
+        if (stillOnline) {
+          live.calleeSocketId = stillOnline.socketId;
+          return;
+        }
+        endDirectCall(live, 'Call ended', true, 'completed');
+      }, 15000);
+      directCallDisconnectTimers.set(key, timer);
       continue;
     }
     // Keep ringing calls alive when a callee socket drops (e.g. Android background/reconnect);
@@ -2717,20 +2804,8 @@ export class ErrorOverlay {}
           serverTime: Date.now(),
         });
 
-        // Replay any active ringing incoming call for this user (e.g. waking up from closed app / notification tap)
-        for (const call of directCalls.values()) {
-          if (call.status === 'ringing' && call.calleeUid === verified.uid) {
-            sendJson(ws, {
-              type: 'call:incoming',
-              callId: call.id,
-              kind: call.kind,
-              peerUid: call.callerUid,
-              peerName: call.callerName,
-              peerPhotoUrl: call.callerPhotoUrl,
-              startedAt: call.createdAt,
-            });
-          }
-        }
+        // Reattach active outgoing/accepted calls and replay ringing incoming calls after wake-up or reconnect
+        reattachDirectCallsForClient(client);
         return;
       }
 
