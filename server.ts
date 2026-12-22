@@ -4057,17 +4057,30 @@ export class ErrorOverlay {}
         const signalType = typeof data.signalType === 'string' ? data.signalType : '';
         if (!callId || !VALID_DIRECT_CALL_SIGNALS.has(signalType)) return;
         const call = directCalls.get(callId);
-        if (!call || call.status !== 'accepted' || !call.calleeSocketId) return;
+        if (!call || call.status !== 'accepted') return;
 
-        let targetSocketId: string | null = null;
-        if (client.socketId === call.callerSocketId) {
-          targetSocketId = call.calleeSocketId;
-        } else if (client.socketId === call.calleeSocketId) {
-          targetSocketId = call.callerSocketId;
+        let targetUid: string | null = null;
+        let storedTargetSocketId: string | null = null;
+        if (client.uid === call.callerUid) {
+          call.callerSocketId = client.socketId;
+          targetUid = call.calleeUid;
+          storedTargetSocketId = call.calleeSocketId;
+        } else if (client.uid === call.calleeUid) {
+          call.calleeSocketId = client.socketId;
+          targetUid = call.callerUid;
+          storedTargetSocketId = call.callerSocketId;
         } else {
           return;
         }
-        const targetClient = clients.get(targetSocketId);
+
+        let targetClient = storedTargetSocketId ? clients.get(storedTargetSocketId) : undefined;
+        if (!targetClient || !targetClient.authenticated) {
+          targetClient = getAuthenticatedClientsByUid(targetUid)[0];
+          if (targetClient) {
+            if (targetUid === call.calleeUid) call.calleeSocketId = targetClient.socketId;
+            else call.callerSocketId = targetClient.socketId;
+          }
+        }
         if (!targetClient || !targetClient.authenticated) return;
         sendJson(targetClient.ws, {
           type: 'call:signal',

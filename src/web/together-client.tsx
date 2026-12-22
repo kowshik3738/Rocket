@@ -123,10 +123,12 @@ interface TogetherContextValue {
 const TogetherContext = createContext<TogetherContextValue | null>(null);
 
 const RTC_CONFIG: RTCConfiguration = {
+  iceCandidatePoolSize: 8,
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
 
@@ -219,6 +221,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const directCallPcRef = useRef<RTCPeerConnection | null>(null);
   const directCallLocalStreamRef = useRef<MediaStream | null>(null);
   const directCallPendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const directCallPendingOfferRef = useRef<{ callId: string; payload: RTCSessionDescriptionInit } | null>(null);
+  const directCallIceFailTimerRef = useRef<number | null>(null);
   const loggedCallIdsRef = useRef<Set<string>>(new Set());
   const firestoreCallUnsubsRef = useRef<Array<() => void>>([]);
   const firestoreIncomingMapRef = useRef<Map<string, FirestoreIncomingCall>>(new Map());
@@ -310,6 +314,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       }
       directCallLocalStreamRef.current = null;
     }
+    if (directCallIceFailTimerRef.current !== null) {
+      window.clearTimeout(directCallIceFailTimerRef.current);
+      directCallIceFailTimerRef.current = null;
+    }
+    directCallPendingOfferRef.current = null;
     directCallPendingCandidatesRef.current = [];
     setLocalCallStream(null);
     setRemoteCallStream(null);
@@ -1002,7 +1011,49 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             const [remoteStream] = event.streams;
             if (remoteStream) {
               setRemoteCallStream(remoteStream);
+            } else if (event.track) {
+              setRemoteCallStream(new MediaStream([event.track]));
             }
+            // Some Android WebViews deliver live media tracks before connectionState flips to 'connected'
+            setActiveCall((prev) =>
+              prev && prev.callId === callId && prev.status === 'connecting'
+                ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
+                : prev,
+            );
+          };
+
+          const markConnected = () => {
+            if (directCallIceFailTimerRef.current !== null) {
+              window.clearTimeout(directCallIceFailTimerRef.current);
+              directCallIceFailTimerRef.current = null;
+            }
+            setActiveCall((prev) =>
+              prev && prev.callId === callId
+                ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
+                : prev,
+            );
+          };
+
+          const handleIceFailure = () => {
+            if (directCallIceFailTimerRef.current !== null) return;
+            try {
+              pc.restartIce?.();
+            } catch {
+              // ignore if unsupported
+            }
+            directCallIceFailTimerRef.current = window.setTimeout(() => {
+              directCallIceFailTimerRef.current = null;
+              if (
+                directCallPcRef.current === pc &&
+                pc.iceConnectionState !== 'connected' &&
+                pc.iceConnectionState !== 'completed' &&
+                pc.connectionState !== 'connected'
+              ) {
+                showToastRef.current('Call could not connect on this network. Try switching Wi-Fi/data.');
+                sendWs({ type: 'call:end', callId });
+                cleanupDirectCall();
+              }
+            }, 8000);
           };
 
           pc.onicecandidate = (event) => {
@@ -1016,16 +1067,19 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             }
           };
 
+          pc.oniceconnectionstatechange = () => {
+            if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+              markConnected();
+            } else if (pc.iceConnectionState === 'failed') {
+              handleIceFailure();
+            }
+          };
+
           pc.onconnectionstatechange = () => {
             if (pc.connectionState === 'connected') {
-              setActiveCall((prev) =>
-                prev && prev.callId === callId
-                  ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
-                  : prev,
-              );
+              markConnected();
             } else if (pc.connectionState === 'failed') {
-              showToastRef.current('Call connection failed. Please try again.');
-              cleanupDirectCall();
+              handleIceFailure();
             }
           };
 
@@ -1045,6 +1099,28 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
                 cleanupDirectCall();
               }
             })();
+          } else if (directCallPendingOfferRef.current?.callId === callId) {
+            const bufferedOffer = directCallPendingOfferRef.current.payload;
+            directCallPendingOfferRef.current = null;
+            void (async () => {
+              try {
+                await pc.setRemoteDescription(new RTCSessionDescription(bufferedOffer));
+                for (const c of directCallPendingCandidatesRef.current) {
+                  await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => undefined);
+                }
+                directCallPendingCandidatesRef.current = [];
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                sendWs({
+                  type: 'call:signal',
+                  callId,
+                  signalType: 'answer',
+                  payload: answer,
+                });
+              } catch {
+                showToastRef.current('Could not negotiate incoming call audio.');
+              }
+            })();
           }
           return;
         }
@@ -1052,8 +1128,20 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         if (type === 'call:signal') {
           const callId = String(msg.callId || '');
           const signalType = String(msg.signalType || '');
+          if (activeCallRef.current?.callId !== callId) return;
           const pc = directCallPcRef.current;
-          if (!pc || activeCallRef.current?.callId !== callId) return;
+          if (!pc) {
+            // Buffer offer/candidates if they arrived slightly before call:accepted finished creating pc
+            if (signalType === 'offer' && msg.payload) {
+              directCallPendingOfferRef.current = {
+                callId,
+                payload: msg.payload as RTCSessionDescriptionInit,
+              };
+            } else if (signalType === 'candidate' && msg.payload) {
+              directCallPendingCandidatesRef.current.push(msg.payload as RTCIceCandidateInit);
+            }
+            return;
+          }
 
           void (async () => {
             try {
@@ -1840,6 +1928,12 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           pc.ontrack = (event) => {
             const [remoteStream] = event.streams;
             if (remoteStream) setRemoteCallStream(remoteStream);
+            else if (event.track) setRemoteCallStream(new MediaStream([event.track]));
+            setActiveCall((prev) =>
+              prev && prev.callId === callId && prev.status === 'connecting'
+                ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
+                : prev,
+            );
           };
 
           const offer = await pc.createOffer();
@@ -1876,6 +1970,19 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           pc.onicecandidate = (event) => {
             if (event.candidate) {
               void addFirestoreIceCandidate(collectionName, callId, 'caller', event.candidate.toJSON());
+            }
+          };
+          pc.oniceconnectionstatechange = () => {
+            if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+              setActiveCall((prev) =>
+                prev && prev.callId === callId
+                  ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
+                  : prev,
+              );
+            } else if (pc.iceConnectionState === 'failed') {
+              void transitionFirestoreCallPhase(collectionName, callId, 'failed', myUid);
+              showToastRef.current('Call connection failed on this network.');
+              cleanupDirectCall();
             }
           };
           pc.onconnectionstatechange = () => {
@@ -2059,10 +2166,29 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             pc.ontrack = (event) => {
               const [remoteStream] = event.streams;
               if (remoteStream) setRemoteCallStream(remoteStream);
+              else if (event.track) setRemoteCallStream(new MediaStream([event.track]));
+              setActiveCall((prev) =>
+                prev && prev.callId === cur.callId && prev.status === 'connecting'
+                  ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
+                  : prev,
+              );
             };
             pc.onicecandidate = (event) => {
               if (event.candidate) {
                 void addFirestoreIceCandidate(collectionName, cur.callId, 'callee', event.candidate.toJSON());
+              }
+            };
+            pc.oniceconnectionstatechange = () => {
+              if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+                setActiveCall((prev) =>
+                  prev && prev.callId === cur.callId
+                    ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
+                    : prev,
+                );
+              } else if (pc.iceConnectionState === 'failed') {
+                void transitionFirestoreCallPhase(collectionName, cur.callId, 'failed', myUid);
+                showToastRef.current('Call connection failed on this network.');
+                cleanupDirectCall();
               }
             };
             pc.onconnectionstatechange = () => {

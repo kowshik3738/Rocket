@@ -150,9 +150,12 @@ jobs:
           }
           const perms = [
             'android.permission.INTERNET',
+            'android.permission.ACCESS_NETWORK_STATE',
+            'android.permission.ACCESS_WIFI_STATE',
             'android.permission.CAMERA',
             'android.permission.RECORD_AUDIO',
             'android.permission.MODIFY_AUDIO_SETTINGS',
+            'android.permission.BLUETOOTH_CONNECT',
             'android.permission.READ_MEDIA_IMAGES',
             'android.permission.READ_MEDIA_VIDEO',
             'android.permission.READ_MEDIA_AUDIO',
@@ -668,6 +671,7 @@ jobs:
           import android.os.Bundle;
           import android.view.KeyEvent;
           import android.webkit.JavascriptInterface;
+          import androidx.activity.OnBackPressedCallback;
           import com.getcapacitor.BridgeActivity;
           import org.json.JSONObject;
 
@@ -691,6 +695,23 @@ jobs:
                   if (getBridge() != null && getBridge().getWebView() != null) {
                       getBridge().getWebView().addJavascriptInterface(new RocketNativeCallBridge(), "RocketNativeCall");
                   }
+                  getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                      @Override
+                      public void handleOnBackPressed() {
+                          if (getBridge() != null && getBridge().getWebView() != null) {
+                              getBridge().getWebView().evaluateJavascript(
+                                  "(function(){return !!(window.__rocketHandleBack && window.__rocketHandleBack());})()",
+                                  value -> {
+                                      if (!"true".equals(value)) {
+                                          moveTaskToBack(true);
+                                      }
+                                  }
+                              );
+                          } else {
+                              moveTaskToBack(true);
+                          }
+                      }
+                  });
                   handleCallIntent(getIntent());
               }
 

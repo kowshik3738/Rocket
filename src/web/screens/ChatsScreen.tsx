@@ -142,6 +142,7 @@ export function ChatsScreen({
   onOpenFriends,
   onOpenProfile,
   onJoinWatchParty,
+  backHandlerRef,
 }: {
   initialActiveChat: { id: string; isGroup: boolean } | null;
   onClearInitialChat: () => void;
@@ -150,6 +151,7 @@ export function ChatsScreen({
   onOpenFriends: () => void;
   onOpenProfile: () => void;
   onJoinWatchParty?: (roomId: string, code: string) => void;
+  backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }) {
   const {
     currentUser,
@@ -405,6 +407,63 @@ export function ChatsScreen({
       onClearInitialChat();
     }
   }, [initialActiveChat, onClearInitialChat]);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (lightboxImageUrl) {
+        setLightboxImageUrl(null);
+        return true;
+      }
+      if (createGroupOpen) {
+        setCreateGroupOpen(false);
+        return true;
+      }
+      if (menuChatId) {
+        setMenuChatId(null);
+        return true;
+      }
+      if (reactionTargetId) {
+        setReactionTargetId(null);
+        return true;
+      }
+      if (replyTo) {
+        setReplyTo(null);
+        return true;
+      }
+      if (activeChat) {
+        if (isRecording) {
+          recorderActionRef.current = 'cancel';
+          try {
+            mediaRecorderRef.current?.stop();
+          } catch {
+            cleanupVoiceRecorder();
+          }
+        }
+        setActiveChat(null);
+        setPendingFiles([]);
+        return true;
+      }
+      if (showArchivedView) {
+        setShowArchivedView(false);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [
+    backHandlerRef,
+    lightboxImageUrl,
+    createGroupOpen,
+    menuChatId,
+    reactionTargetId,
+    replyTo,
+    activeChat,
+    isRecording,
+    showArchivedView,
+  ]);
 
   const archivedCount = useMemo(() => {
     let count = 0;

@@ -38,6 +38,11 @@ function RocketShell() {
     joinGame,
     dismissGameInvite,
     openIncomingCallFromPush,
+    activeCall,
+    isIncomingCallExpanded,
+    collapseIncomingCall,
+    leaveRoom,
+    leaveGame,
   } = useTogether();
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [showFriends, setShowFriends] = useState(false);
@@ -45,6 +50,8 @@ function RocketShell() {
   const [pendingChat, setPendingChat] = useState<{ id: string; isGroup: boolean } | null>(null);
   const [chatThreadOpen, setChatThreadOpen] = useState(false);
   const activeChatRef = useRef<{ id: string; isGroup: boolean } | null>(null);
+  const chatBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const backHandlerImplRef = useRef<() => boolean>(() => false);
 
   useEffect(() => {
     setPushHandlers({
@@ -81,6 +88,75 @@ function RocketShell() {
       setActiveTab('together');
     }
   }, [activeRoom, activeGame]);
+
+  // Step-by-step Back navigation handler (Android hardware/gesture Back + browser/PWA popstate)
+  backHandlerImplRef.current = () => {
+    if (activeCall?.status === 'incoming' && isIncomingCallExpanded) {
+      collapseIncomingCall();
+      return true;
+    }
+    if (viewingUserUid) {
+      setViewingUserUid(null);
+      return true;
+    }
+    if (showFriends) {
+      setShowFriends(false);
+      return true;
+    }
+    if (activeTab === 'chats' && chatBackHandlerRef.current?.()) {
+      return true;
+    }
+    if (activeTab === 'together' && activeGame) {
+      leaveGame();
+      return true;
+    }
+    if (activeTab === 'together' && activeRoom) {
+      leaveRoom();
+      return true;
+    }
+    if (activeTab !== 'home') {
+      setActiveTab('home');
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    const win = window as unknown as { __rocketHandleBack?: () => boolean };
+    win.__rocketHandleBack = () => backHandlerImplRef.current();
+    return () => {
+      if (win.__rocketHandleBack) delete win.__rocketHandleBack;
+    };
+  }, []);
+
+  // Push a lightweight sentinel entry in browser/PWA history whenever not on Home root
+  const hasBackStep =
+    Boolean(viewingUserUid) ||
+    showFriends ||
+    chatThreadOpen ||
+    activeTab !== 'home' ||
+    Boolean(activeCall?.status === 'incoming' && isIncomingCallExpanded) ||
+    Boolean(activeRoom) ||
+    Boolean(activeGame);
+
+  useEffect(() => {
+    if (!signedIn) return;
+    if (hasBackStep && !window.history.state?.rocketBackGuard) {
+      window.history.pushState({ rocketBackGuard: true }, '');
+    }
+  }, [signedIn, hasBackStep]);
+
+  useEffect(() => {
+    if (!signedIn) return;
+    const onPopState = () => {
+      const handled = backHandlerImplRef.current();
+      if (handled) {
+        window.history.pushState({ rocketBackGuard: true }, '');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [signedIn]);
 
   if (!authReady) {
     return (
@@ -246,6 +322,7 @@ function RocketShell() {
             onOpenFriends={() => setShowFriends(true)}
             onOpenProfile={() => setActiveTab('profile')}
             onJoinWatchParty={handleJoinPartyFromChat}
+            backHandlerRef={chatBackHandlerRef}
           />
         ) : (
           <ProfileScreen
