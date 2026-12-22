@@ -819,8 +819,18 @@ interface FcmServiceAccount {
 }
 
 function loadFcmServiceAccount(): FcmServiceAccount | null {
-  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  let rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
   if (rawJson) {
+    if (!rawJson.startsWith('{') && /^[A-Za-z0-9+/=\s]+$/.test(rawJson)) {
+      try {
+        const decoded = Buffer.from(rawJson.replace(/\s+/g, ''), 'base64').toString('utf8');
+        if (decoded.trim().startsWith('{')) {
+          rawJson = decoded.trim();
+        }
+      } catch {
+        // keep rawJson
+      }
+    }
     try {
       const parsed = JSON.parse(rawJson) as {
         project_id?: unknown;
@@ -836,7 +846,7 @@ function loadFcmServiceAccount(): FcmServiceAccount | null {
         return { projectId, clientEmail, privateKey };
       }
     } catch {
-      console.warn('[Rocket Push] Invalid FIREBASE_SERVICE_ACCOUNT_JSON');
+      console.warn('[Rocket Push] Invalid service account JSON in FIREBASE_SERVICE_ACCOUNT_KEY / FIREBASE_SERVICE_ACCOUNT_JSON');
     }
   }
   const clientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
