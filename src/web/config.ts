@@ -10,6 +10,13 @@ export function apiUrl(path: string): string {
   return RAW_SERVER_URL ? `${RAW_SERVER_URL}${normalized}` : normalized;
 }
 
+export function resolveMediaUrl(url: string | null | undefined): string {
+  if (!url) return '';
+  if (/^(https?:|data:|blob:)/i.test(url)) return url;
+  if (url.startsWith('/')) return apiUrl(url);
+  return url;
+}
+
 export function wsUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
   if (RAW_SERVER_URL) {

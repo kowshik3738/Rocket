@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { ImagePlus, Link2, Trash2, Users, X } from 'lucide-react';
+import { apiUrl, resolveMediaUrl } from '../config';
 import { getIdTokenOrNull } from '../firebase';
 import { useRocket } from '../store';
 import { RocketAvatar } from '../components/ui';
@@ -30,7 +31,7 @@ export function CreatePostScreen({ onDone }: { onDone: () => void }) {
       if (!token) {
         throw new Error('Please sign in to upload photos.');
       }
-      const res = await fetch('/api/chats/upload', {
+      const res = await fetch(apiUrl('/api/chats/upload'), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -39,19 +40,25 @@ export function CreatePostScreen({ onDone }: { onDone: () => void }) {
         },
         body: file,
       });
+      const ctype = (res.headers.get('content-type') || '').toLowerCase();
       if (!res.ok) {
-        let msg = 'Failed to upload image.';
-        try {
-          const errBody = (await res.json()) as { error?: string };
-          if (errBody.error) msg = errBody.error;
-        } catch {
-          // ignore non-JSON error
+        let msg = `Failed to upload image (HTTP ${res.status}).`;
+        if (ctype.includes('application/json')) {
+          try {
+            const errBody = (await res.json()) as { error?: string };
+            if (errBody.error) msg = errBody.error;
+          } catch {
+            // ignore non-JSON error
+          }
         }
         throw new Error(msg);
       }
+      if (!ctype.includes('application/json')) {
+        throw new Error('Upload server returned an HTML page instead of JSON. Check VITE_SERVER_URL in the APK.');
+      }
       const data = (await res.json()) as { url?: string };
       if (!data.url) throw new Error('Invalid upload response.');
-      setImageUrl(data.url);
+      setImageUrl(resolveMediaUrl(data.url));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to upload image.');
     } finally {

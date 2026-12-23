@@ -16,6 +16,7 @@ import {
   Star,
   Sun,
 } from 'lucide-react';
+import { resolveMediaUrl } from '../config';
 import { useRocket } from '../store';
 import {
   checkPushDiagnostics,
@@ -297,7 +298,7 @@ export function ProfileScreen({
                   className="aspect-square overflow-hidden cursor-pointer"
                 >
                   <img
-                    src={post.imageUrl}
+                    src={resolveMediaUrl(post.imageUrl)}
                     alt={post.text || 'Post'}
                     className="w-full h-full object-cover"
                   />

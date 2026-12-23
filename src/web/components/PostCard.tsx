@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Bookmark, Heart, MessageCircle, Send, Trash2 } from 'lucide-react';
+import { resolveMediaUrl } from '../config';
 import { useRocket } from '../store';
 import { formatRelativeTime, Post } from '../types';
 import { ModalShell, RocketAvatar } from './ui';
@@ -113,7 +114,7 @@ export function PostCard({
             }}
           >
             <img
-              src={post.imageUrl}
+              src={resolveMediaUrl(post.imageUrl)}
               alt="Post attachment"
               className="w-full max-h-[420px] object-cover"
             />
