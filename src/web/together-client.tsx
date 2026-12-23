@@ -41,6 +41,21 @@ import {
   stopOutgoingRingback,
   subscribeIncomingSilence,
 } from './call-audio';
+import {
+  applyNativeCallAudioRoute,
+  detectWebAudioRoutes,
+  enterNativeCallAudio,
+  exitNativeCallAudio,
+  isNativeCallAudioRoutingSupported,
+  subscribeNativeCallAudioRoute,
+  type CallAudioRoute,
+} from './call-audio-route';
+import {
+  canCaptureScreen,
+  isNativeScreenShareSupported,
+  startNativeScreenShare,
+  type NativeScreenShareSession,
+} from './native-screen-share';
 
 export interface FloatingReaction {
   id: string;
@@ -108,6 +123,10 @@ interface TogetherContextValue {
   isCallCameraOff: boolean;
   isIncomingSilenced: boolean;
   isIncomingCallExpanded: boolean;
+  callAudioRoute: CallAudioRoute;
+  availableCallAudioRoutes: CallAudioRoute[];
+  bluetoothAudioName: string | null;
+  selectCallAudioRoute: (route: CallAudioRoute) => void;
   expandIncomingCall: () => void;
   collapseIncomingCall: () => void;
   startCall: (input: { peerUid: string; peerName: string; peerPhotoUrl?: string | null; kind: DirectCallKind }) => Promise<void>;
@@ -192,6 +211,12 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const [isCallCameraOff, setIsCallCameraOff] = useState(false);
   const [isIncomingSilenced, setIsIncomingSilenced] = useState(false);
   const [isIncomingCallExpanded, setIsIncomingCallExpanded] = useState(false);
+  const [callAudioRoute, setCallAudioRoute] = useState<CallAudioRoute>('earpiece');
+  const [availableCallAudioRoutes, setAvailableCallAudioRoutes] = useState<CallAudioRoute[]>([
+    'earpiece',
+    'speaker',
+  ]);
+  const [bluetoothAudioName, setBluetoothAudioName] = useState<string | null>(null);
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
   const [lastPlaybackActor, setLastPlaybackActor] = useState<string | null>(null);
 
@@ -210,9 +235,12 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const activeRoomRef = useRef<ServerWatchRoom | null>(null);
   const socketIdRef = useRef<string | null>(null);
   const localScreenStreamRef = useRef<MediaStream | null>(null);
+  const nativeScreenSessionRef = useRef<NativeScreenShareSession | null>(null);
   const localMicStreamRef = useRef<MediaStream | null>(null);
   const screenPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const audioPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const pendingRoomIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const callAudioEnteredForRef = useRef<string | null>(null);
   const pendingUrlCodeRef = useRef<string | null>(null);
   const pendingGameCodeRef = useRef<string | null>(null);
   const activeGameIdRef = useRef<string | null>(null);
@@ -325,6 +353,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     setIsCallMicMuted(false);
     setIsCallCameraOff(false);
     setIsIncomingCallExpanded(false);
+    if (callAudioEnteredForRef.current) {
+      callAudioEnteredForRef.current = null;
+      exitNativeCallAudio();
+    }
+    setCallAudioRoute('earpiece');
+    setAvailableCallAudioRoutes(['earpiece', 'speaker']);
+    setBluetoothAudioName(null);
     setActiveCall(null);
   }, []);
 
@@ -362,6 +397,12 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     screenPeersRef.current.clear();
     for (const pc of audioPeersRef.current.values()) pc.close();
     audioPeersRef.current.clear();
+    pendingRoomIceRef.current.clear();
+    if (nativeScreenSessionRef.current) {
+      const sess = nativeScreenSessionRef.current;
+      nativeScreenSessionRef.current = null;
+      sess.stop();
+    }
     if (localScreenStreamRef.current) {
       localScreenStreamRef.current.getTracks().forEach((t) => t.stop());
       localScreenStreamRef.current = null;
@@ -510,6 +551,14 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         };
 
         await pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
+        const iceKey = `${msg.kind}:${msg.fromSocketId}`;
+        const queuedIce = pendingRoomIceRef.current.get(iceKey);
+        if (queuedIce?.length) {
+          pendingRoomIceRef.current.delete(iceKey);
+          for (const c of queuedIce) {
+            await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => undefined);
+          }
+        }
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         sendWs({
@@ -527,17 +576,33 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         const pc = peerMap.get(msg.fromSocketId);
         if (pc) {
           await pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
+          const iceKey = `${msg.kind}:${msg.fromSocketId}`;
+          const queuedIce = pendingRoomIceRef.current.get(iceKey);
+          if (queuedIce?.length) {
+            pendingRoomIceRef.current.delete(iceKey);
+            for (const c of queuedIce) {
+              await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => undefined);
+            }
+          }
         }
         return;
       }
 
       if (msg.signalType === 'ice') {
         const pc = peerMap.get(msg.fromSocketId);
-        if (pc && msg.payload) {
-          try {
-            await pc.addIceCandidate(new RTCIceCandidate(msg.payload as RTCIceCandidateInit));
-          } catch {
-            // ignore stale candidate
+        const cand = msg.payload as RTCIceCandidateInit | undefined;
+        if (cand) {
+          if (pc && pc.remoteDescription) {
+            try {
+              await pc.addIceCandidate(new RTCIceCandidate(cand));
+            } catch {
+              // ignore stale candidate
+            }
+          } else {
+            const iceKey = `${msg.kind}:${msg.fromSocketId}`;
+            const list = pendingRoomIceRef.current.get(iceKey) || [];
+            if (list.length < 40) list.push(cand);
+            pendingRoomIceRef.current.set(iceKey, list);
           }
         }
       }
@@ -1458,6 +1523,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   }, [connected, signedIn, currentUser.uid, currentUser.displayName, currentUser.username, sendWs]);
 
   const stopScreenShare = useCallback(() => {
+    if (nativeScreenSessionRef.current) {
+      const sess = nativeScreenSessionRef.current;
+      nativeScreenSessionRef.current = null;
+      sess.stop();
+    }
     if (localScreenStreamRef.current) {
       localScreenStreamRef.current.getTracks().forEach((t) => t.stop());
       localScreenStreamRef.current = null;
@@ -1475,15 +1545,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   }, [sendWs]);
 
   const startScreenShare = useCallback(async (): Promise<boolean> => {
-    if (!navigator.mediaDevices?.getDisplayMedia) {
-      showToast('Live screen sharing needs a desktop browser (Chrome/Edge). Android WebView does not support capturing your screen.');
-      return false;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 30, max: 60 } },
-        audio: true,
-      });
+    const shareStreamToRoom = async (stream: MediaStream, isNativeAndroid: boolean) => {
       localScreenStreamRef.current = stream;
       setLocalScreenStream(stream);
 
@@ -1507,12 +1569,54 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           }
         }
       }
-      showToast('Sharing live tab/screen with the room');
-      return true;
-    } catch {
-      showToast('Screen share cancelled');
-      return false;
+      showToast(
+        isNativeAndroid
+          ? 'Sharing your phone screen live — turn on Mic if friends should hear you.'
+          : 'Sharing live tab/screen with the room',
+      );
+    };
+
+    if (navigator.mediaDevices?.getDisplayMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30, max: 60 } },
+          audio: true,
+        });
+        await shareStreamToRoom(stream, false);
+        return true;
+      } catch {
+        showToast('Screen share cancelled');
+        return false;
+      }
     }
+
+    if (isNativeScreenShareSupported()) {
+      try {
+        const session = await startNativeScreenShare({
+          onStopped: (reason) => {
+            if (nativeScreenSessionRef.current === session) {
+              nativeScreenSessionRef.current = null;
+            }
+            if (localScreenStreamRef.current === session.stream) {
+              stopScreenShare();
+              if (reason) showToast(reason);
+            }
+          },
+        });
+        nativeScreenSessionRef.current = session;
+        await shareStreamToRoom(session.stream, true);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Screen share cancelled';
+        showToast(msg);
+        return false;
+      }
+    }
+
+    if (!canCaptureScreen()) {
+      showToast('Update to the latest Rocket APK or open Rocket in Chrome/Edge to share your screen.');
+    }
+    return false;
   }, [createScreenSenderPeer, sendWs, showToast, stopScreenShare]);
 
   const toggleMic = useCallback(async () => {
@@ -1917,6 +2021,19 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       isCallCameraOff,
       isIncomingSilenced,
       isIncomingCallExpanded,
+      callAudioRoute,
+      availableCallAudioRoutes,
+      bluetoothAudioName,
+      selectCallAudioRoute: (route: CallAudioRoute) => {
+        if (isNativeCallAudioRoutingSupported()) {
+          const state = applyNativeCallAudioRoute(route);
+          setCallAudioRoute(state.route);
+          setAvailableCallAudioRoutes(state.available);
+          setBluetoothAudioName(state.bluetoothName ?? null);
+          return;
+        }
+        setCallAudioRoute(route);
+      },
       expandIncomingCall: () => setIsIncomingCallExpanded(true),
       collapseIncomingCall: () => setIsIncomingCallExpanded(false),
       startCall: async ({ peerUid, peerName, peerPhotoUrl, kind }) => {
@@ -2447,6 +2564,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       isCallCameraOff,
       isIncomingSilenced,
       isIncomingCallExpanded,
+      callAudioRoute,
+      availableCallAudioRoutes,
+      bluetoothAudioName,
       sendWs,
       cleanupAllPeers,
       cleanupDirectCall,
@@ -2460,6 +2580,59 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       uploadLocalVideo,
     ],
   );
+
+  // Enter native call audio mode (Bluetooth > wired > earpiece/speaker) during active calls
+  useEffect(() => {
+    const callId = activeCall?.callId || null;
+    const status = activeCall?.status || null;
+    const isAudioActive =
+      Boolean(callId) &&
+      (status === 'outgoing' || status === 'connecting' || status === 'connected');
+
+    if (!isAudioActive || !callId) {
+      if (callAudioEnteredForRef.current) {
+        callAudioEnteredForRef.current = null;
+        exitNativeCallAudio();
+      }
+      return;
+    }
+
+    const preferSpeaker = activeCall?.kind === 'video';
+    if (callAudioEnteredForRef.current !== callId) {
+      callAudioEnteredForRef.current = callId;
+      if (isNativeCallAudioRoutingSupported()) {
+        const state = enterNativeCallAudio(preferSpeaker);
+        setCallAudioRoute(state.route);
+        setAvailableCallAudioRoutes(state.available);
+        setBluetoothAudioName(state.bluetoothName ?? null);
+      } else {
+        setCallAudioRoute(preferSpeaker ? 'speaker' : 'earpiece');
+        void detectWebAudioRoutes().then((routes) => {
+          setAvailableCallAudioRoutes(routes);
+          if (routes.includes('bluetooth')) setCallAudioRoute('bluetooth');
+          else if (routes.includes('wired')) setCallAudioRoute('wired');
+        });
+      }
+    }
+
+    const unsub = subscribeNativeCallAudioRoute((state) => {
+      setCallAudioRoute(state.route);
+      setAvailableCallAudioRoutes(state.available);
+      setBluetoothAudioName(state.bluetoothName ?? null);
+    });
+    return () => {
+      unsub();
+    };
+  }, [activeCall?.callId, activeCall?.kind, activeCall?.status]);
+
+  useEffect(() => {
+    return () => {
+      if (callAudioEnteredForRef.current) {
+        callAudioEnteredForRef.current = null;
+        exitNativeCallAudio();
+      }
+    };
+  }, []);
 
   acceptCallFnRef.current = value.acceptCall;
   declineCallFnRef.current = value.declineCall;

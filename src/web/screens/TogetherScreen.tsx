@@ -45,6 +45,7 @@ import {
   TicTacToeBoard,
   WordGuessBoard,
 } from '../components/GameBoards';
+import { canCaptureScreen } from '../native-screen-share';
 import { TogetherPlayer } from '../components/TogetherPlayer';
 import { ModalShell, RocketAvatar } from '../components/ui';
 
@@ -263,11 +264,7 @@ export function TogetherScreen() {
     setSubmitting(false);
     setUploadProgress(null);
 
-    if (
-      selectedSource === 'screen_share' &&
-      typeof navigator !== 'undefined' &&
-      typeof navigator.mediaDevices?.getDisplayMedia === 'function'
-    ) {
+    if (selectedSource === 'screen_share' && canCaptureScreen()) {
       window.setTimeout(() => {
         void startScreenShare();
       }, 450);
@@ -1962,10 +1959,9 @@ export function TogetherScreen() {
                 color: 'var(--rk-text)',
               }}
             >
-              {typeof navigator !== 'undefined' &&
-              typeof navigator.mediaDevices?.getDisplayMedia === 'function'
-                ? 'Right after creating the room, pick your Netflix, Prime Video, Hotstar, or movie tab to stream live with audio to all friends who join.'
-                : 'Note: Android apps/WebView cannot capture your screen. You can create the room here and share the code with a friend on a desktop browser (Chrome/Edge) to stream live into this room.'}
+              {canCaptureScreen()
+                ? 'Right after creating the room, tap Start / Allow to share your screen live with all friends who join.'
+                : 'Update to the latest Rocket APK or open Chrome/Edge on a desktop browser to share your screen live into this room.'}
             </div>
           ) : selectedSource === 'local_file' ? (
             <div className="space-y-2">

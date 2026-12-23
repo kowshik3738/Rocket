@@ -1,6 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Phone, PhoneOff, Video, VideoOff, VolumeX } from 'lucide-react';
+import {
+  Bluetooth,
+  Check,
+  Headphones,
+  Mic,
+  MicOff,
+  Phone,
+  PhoneOff,
+  Video,
+  VideoOff,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { useTogether } from '../together-client';
+import {
+  applyWebAudioOutputRoute,
+  isNativeCallAudioRoutingSupported,
+  type CallAudioRoute,
+} from '../call-audio-route';
 import { RocketAvatar } from './ui';
 
 function formatDuration(ms: number): string {
@@ -19,6 +36,10 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
     isCallCameraOff,
     isIncomingSilenced,
     isIncomingCallExpanded,
+    callAudioRoute,
+    availableCallAudioRoutes,
+    bluetoothAudioName,
+    selectCallAudioRoute,
     expandIncomingCall,
     collapseIncomingCall,
     acceptCall,
@@ -33,6 +54,7 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
 
   useEffect(() => {
     if (localVideoRef.current) {
@@ -62,6 +84,17 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
     tick();
     const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
+  }, [activeCall]);
+
+  useEffect(() => {
+    if (!activeCall || isNativeCallAudioRoutingSupported()) return;
+    void applyWebAudioOutputRoute(remoteAudioRef.current, callAudioRoute);
+  }, [activeCall, callAudioRoute, remoteCallStream]);
+
+  useEffect(() => {
+    if (!activeCall || activeCall.status === 'incoming') {
+      setAudioMenuOpen(false);
+    }
   }, [activeCall]);
 
   if (!activeCall) return null;
@@ -312,11 +345,109 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
         </div>
       ) : null}
 
+      {/* Audio Output Picker (when Bluetooth or Wired headset is available) */}
+      {audioMenuOpen ? (
+        <div
+          className="fixed left-1/2 -translate-x-1/2 z-30 w-[86%] max-w-[320px] rounded-2xl border border-white/15 bg-[#111827]/95 backdrop-blur-md p-2 shadow-2xl space-y-1"
+          style={{ bottom: 'calc(7.5rem + env(safe-area-inset-bottom, 0px))' }}
+        >
+          <div className="px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+            Audio Output
+          </div>
+          {availableCallAudioRoutes.map((route) => {
+            const selected = callAudioRoute === route;
+            const meta: Record<CallAudioRoute, { label: string; icon: React.ReactNode }> = {
+              bluetooth: {
+                label: bluetoothAudioName || 'Bluetooth',
+                icon: <Bluetooth size={17} />,
+              },
+              wired: {
+                label: 'Headphones',
+                icon: <Headphones size={17} />,
+              },
+              speaker: {
+                label: 'Speaker',
+                icon: <Volume2 size={17} />,
+              },
+              earpiece: {
+                label: 'Phone (Earpiece)',
+                icon: <Phone size={17} />,
+              },
+            };
+            const item = meta[route];
+            return (
+              <button
+                key={route}
+                type="button"
+                onClick={() => {
+                  selectCallAudioRoute(route);
+                  setAudioMenuOpen(false);
+                }}
+                className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors ${
+                  selected ? 'bg-white/15 text-white' : 'text-slate-200 hover:bg-white/5'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  {item.icon}
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {selected ? <Check size={16} className="text-[#10B981] shrink-0" /> : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
       {/* Bottom Controls */}
       <div
-        className="relative z-10 pt-8 px-6 flex items-center justify-center gap-5 bg-gradient-to-t from-black/80 via-black/40 to-transparent"
+        className="relative z-10 pt-8 px-6 flex items-center justify-center gap-4 bg-gradient-to-t from-black/80 via-black/40 to-transparent"
         style={{ paddingBottom: 'calc(2.5rem + env(safe-area-inset-bottom, 0px))' }}
       >
+        <button
+          type="button"
+          onClick={() => {
+            const hasExternal =
+              availableCallAudioRoutes.includes('bluetooth') ||
+              availableCallAudioRoutes.includes('wired');
+            if (hasExternal) {
+              setAudioMenuOpen((v) => !v);
+            } else {
+              selectCallAudioRoute(callAudioRoute === 'speaker' ? 'earpiece' : 'speaker');
+            }
+          }}
+          className={`w-14 h-14 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+            callAudioRoute === 'speaker' || callAudioRoute === 'bluetooth' || callAudioRoute === 'wired'
+              ? 'bg-white text-slate-900'
+              : 'bg-white/15 text-white border border-white/20'
+          }`}
+          aria-label={
+            callAudioRoute === 'bluetooth'
+              ? 'Audio output: Bluetooth'
+              : callAudioRoute === 'wired'
+                ? 'Audio output: Headphones'
+                : callAudioRoute === 'speaker'
+                  ? 'Turn speaker off'
+                  : 'Turn speaker on'
+          }
+          title={
+            callAudioRoute === 'bluetooth'
+              ? bluetoothAudioName || 'Bluetooth'
+              : callAudioRoute === 'wired'
+                ? 'Headphones'
+                : callAudioRoute === 'speaker'
+                  ? 'Speaker on'
+                  : 'Earpiece'
+          }
+        >
+          {callAudioRoute === 'bluetooth' ? (
+            <Bluetooth size={22} />
+          ) : callAudioRoute === 'wired' ? (
+            <Headphones size={22} />
+          ) : (
+            <Volume2 size={22} />
+          )}
+        </button>
+
         <button
           type="button"
           onClick={toggleCallMic}

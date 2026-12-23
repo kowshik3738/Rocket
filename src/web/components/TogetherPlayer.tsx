@@ -12,6 +12,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { canCaptureScreen } from '../native-screen-share';
 import { FloatingReaction } from '../together-client';
 import {
   extractGoogleDriveEmbedUrl,
@@ -126,8 +127,7 @@ export function TogetherPlayer({
   const [ytReady, setYtReady] = useState(false);
   const [ytError, setYtError] = useState<string | null>(null);
 
-  const canScreenShare =
-    typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getDisplayMedia);
+  const canScreenShare = canCaptureScreen();
   const activeScreenStream = localScreenStream || remoteScreenStream;
   const ytId = room.sourceType === 'youtube' ? extractYouTubeId(room.mediaUrl) : null;
   const isHtml5Video = room.sourceType === 'video_url' || room.sourceType === 'local_file';
@@ -195,6 +195,7 @@ export function TogetherPlayer({
   useEffect(() => {
     if (screenVideoRef.current && activeScreenStream) {
       screenVideoRef.current.srcObject = activeScreenStream;
+      void screenVideoRef.current.play().catch(() => undefined);
     }
   }, [activeScreenStream]);
 
@@ -555,12 +556,12 @@ export function TogetherPlayer({
               <MonitorPlay size={28} />
             </div>
             <div className="text-white font-extrabold text-base">
-              {canScreenShare ? 'Share Any Tab or App Live' : 'Watch Live From Desktop'}
+              {canScreenShare ? 'Share Your Screen Live' : 'Watch Live From Desktop'}
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
               {canScreenShare
-                ? 'Share your Netflix, Prime Video, Hotstar, or movie player tab so everyone in this room watches together in real time with audio.'
-                : 'Android apps cannot capture your screen inside WebView. Start the screen share from Chrome or Edge on a laptop/desktop — it will stream live right here on your phone!'}
+                ? 'Share your screen or browser tab so everyone in this room watches together in real time. Turn on Mic if you want friends to hear your voice.'
+                : 'Update to the latest Rocket APK or open Chrome/Edge on a laptop/desktop to share your screen — live streams from friends appear right here.'}
             </p>
             {canScreenShare ? (
               <button
