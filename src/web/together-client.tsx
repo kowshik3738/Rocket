@@ -568,18 +568,31 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    let serverUrlIssue: string | null = null;
     let disposed = false;
     let reconnectTimer: number | null = null;
     let attempt = 0;
 
     // Immediately load live rooms via HTTP so the lobby is responsive before WS finishes connecting
     void (async () => {
+      if (isMissingNativeServerUrl) return;
       const token = await getIdTokenOrNull(false);
       if (disposed || !token) return;
       try {
         const res = await fetch(apiUrl('/api/together/rooms'), {
           headers: { Authorization: `Bearer ${token}` },
         });
+        const ctype = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ctype.includes('application/json')) {
+          serverUrlIssue =
+            res.status === 404
+              ? 'Rocket Together server returned 404 (not published yet). Publish Rocket and set VITE_SERVER_URL to the live public URL, then rebuild the APK.'
+              : 'Rocket Together server returned a login/HTML page instead of API JSON. Publish Rocket and use the public URL in VITE_SERVER_URL, then rebuild the APK.';
+          if (!disposed && !wsAuthedRef.current) {
+            setConnectionError(serverUrlIssue);
+          }
+          return;
+        }
         if (res.ok && !disposed) {
           const data = (await res.json()) as {
             rooms?: ServerWatchRoomSummary[];
@@ -641,6 +654,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         attempt = 0;
+        serverUrlIssue = null;
         wsAuthedRef.current = false;
         authRetriedRef.current = false;
         setConnected(false);
@@ -649,7 +663,9 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
 
       ws.onerror = () => {
         if (!disposed && !wsAuthedRef.current && attempt >= 1) {
-          setConnectionError('Real-time connection interrupted. Retrying automatically...');
+          setConnectionError(
+            serverUrlIssue || 'Real-time connection interrupted. Retrying automatically...',
+          );
         }
       };
 
@@ -1250,6 +1266,10 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         // grace window and replays/reattaches live calls on auth:ok.
         if (!disposed) {
           attempt += 1;
+          if (serverUrlIssue) {
+            setConnectionError(serverUrlIssue);
+            return;
+          }
           if (attempt >= 2) {
             setConnectionError('Trying to reconnect to Rocket Together...');
           }
@@ -1637,6 +1657,15 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
                 hostName: currentUserRef.current.displayName,
               }),
             });
+            const ctype = (res.headers.get('content-type') || '').toLowerCase();
+            if (!ctype.includes('application/json')) {
+              showToastRef.current(
+                res.status === 404
+                  ? 'Server URL returned 404 (not published yet). Publish Rocket and update VITE_SERVER_URL.'
+                  : 'Server returned a login/HTML page instead of API JSON. Publish Rocket and update VITE_SERVER_URL.',
+              );
+              return;
+            }
             const data = (await res.json()) as {
               room?: ServerWatchRoom;
               serverTime?: number;
@@ -1693,6 +1722,15 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
               },
               body: JSON.stringify(opts),
             });
+            const ctype = (res.headers.get('content-type') || '').toLowerCase();
+            if (!ctype.includes('application/json')) {
+              showToastRef.current(
+                res.status === 404
+                  ? 'Server URL returned 404 (not published yet). Publish Rocket and update VITE_SERVER_URL.'
+                  : 'Server returned a login/HTML page instead of API JSON. Publish Rocket and update VITE_SERVER_URL.',
+              );
+              return;
+            }
             const data = (await res.json()) as {
               room?: ServerWatchRoom;
               serverTime?: number;
