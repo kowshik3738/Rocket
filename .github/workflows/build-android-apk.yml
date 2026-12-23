@@ -1044,57 +1044,81 @@ jobs:
               public static final int NOTIF_ID = 94210;
               public static final String ACTION_START = "kowshik.rocket.ACTION_START_SCREEN_SHARE";
               public static final String ACTION_STOP = "kowshik.rocket.ACTION_STOP_SCREEN_SHARE";
+              private static volatile boolean foregroundRunning = false;
+
+              public static boolean isForegroundRunning() {
+                  return foregroundRunning;
+              }
 
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
-                  if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-                      RocketScreenShareManager.stop(this, "Screen share stopped");
-                      stopForeground(true);
-                      stopSelf();
-                      return START_NOT_STICKY;
+                  try {
+                      if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                          RocketScreenShareManager.stop(this, "Screen share stopped");
+                          foregroundRunning = false;
+                          try {
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                  stopForeground(STOP_FOREGROUND_REMOVE);
+                              } else {
+                                  stopForeground(true);
+                              }
+                          } catch (Throwable ignored) {}
+                          stopSelf();
+                          return START_NOT_STICKY;
+                      }
+
+                      ensureChannel();
+                      Intent stopIntent = new Intent(this, RocketScreenShareService.class);
+                      stopIntent.setAction(ACTION_STOP);
+                      PendingIntent stopPending = PendingIntent.getService(
+                          this,
+                          94211,
+                          stopIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                      );
+
+                      Intent openIntent = new Intent(this, MainActivity.class);
+                      openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                      PendingIntent openPending = PendingIntent.getActivity(
+                          this,
+                          94212,
+                          openIntent,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                      );
+
+                      Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
+                          .setSmallIcon(android.R.drawable.ic_menu_view)
+                          .setContentTitle("Rocket Screen Share")
+                          .setContentText("Sharing your screen live in Rocket Together")
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .setContentIntent(openPending)
+                          .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
+                          .build();
+
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                      } else {
+                          startForeground(NOTIF_ID, notif);
+                      }
+                      foregroundRunning = true;
+                      RocketScreenShareManager.onForegroundServiceReady(this);
+                  } catch (Throwable err) {
+                      foregroundRunning = false;
+                      MainActivity act = MainActivity.getActiveInstance();
+                      if (act != null) {
+                          act.notifyNativeScreenError("Screen share failed to start on this phone (" + err.getClass().getSimpleName() + ").");
+                      }
+                      try {
+                          stopSelf();
+                      } catch (Throwable ignored) {}
                   }
-
-                  ensureChannel();
-                  Intent stopIntent = new Intent(this, RocketScreenShareService.class);
-                  stopIntent.setAction(ACTION_STOP);
-                  PendingIntent stopPending = PendingIntent.getService(
-                      this,
-                      94211,
-                      stopIntent,
-                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                  );
-
-                  Intent openIntent = new Intent(this, MainActivity.class);
-                  openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                  PendingIntent openPending = PendingIntent.getActivity(
-                      this,
-                      94212,
-                      openIntent,
-                      PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-                  );
-
-                  Notification notif = new NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setSmallIcon(android.R.drawable.ic_menu_view)
-                      .setContentTitle("Rocket Screen Share")
-                      .setContentText("Sharing your screen live in Rocket Together")
-                      .setOngoing(true)
-                      .setOnlyAlertOnce(true)
-                      .setContentIntent(openPending)
-                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
-                      .build();
-
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                      startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-                  } else {
-                      startForeground(NOTIF_ID, notif);
-                  }
-
-                  RocketScreenShareManager.onForegroundServiceReady(this);
                   return START_NOT_STICKY;
               }
 
               @Override
               public void onDestroy() {
+                  foregroundRunning = false;
                   RocketScreenShareManager.stop(this, null);
                   super.onDestroy();
               }
@@ -1140,6 +1164,7 @@ jobs:
           import android.media.projection.MediaProjectionManager;
           import android.os.Handler;
           import android.os.HandlerThread;
+          import android.os.Looper;
           import android.util.Base64;
           import android.util.DisplayMetrics;
           import android.view.WindowManager;
@@ -1149,19 +1174,21 @@ jobs:
           import java.util.concurrent.atomic.AtomicBoolean;
 
           public final class RocketScreenShareManager {
-              private static final int MAX_DIMENSION = 640;
-              private static final int MIN_FRAME_INTERVAL_MS = 90;
-              private static final int JPEG_QUALITY = 58;
+              private static final int MAX_DIMENSION = 480;
+              private static final int MIN_FRAME_INTERVAL_MS = 120;
+              private static final int JPEG_QUALITY = 52;
 
+              private static final Handler mainHandler = new Handler(Looper.getMainLooper());
               private static int pendingResultCode = Activity.RESULT_CANCELED;
               private static Intent pendingData;
               private static MediaProjection mediaProjection;
+              private static MediaProjection.Callback projectionCallback;
               private static VirtualDisplay virtualDisplay;
               private static ImageReader imageReader;
               private static HandlerThread captureThread;
               private static Handler captureHandler;
-              private static int captureWidth = 360;
-              private static int captureHeight = 640;
+              private static int captureWidth = 270;
+              private static int captureHeight = 480;
               private static long lastFrameSentAt = 0L;
               private static long frameInFlightSince = 0L;
               private static final AtomicBoolean frameInFlight = new AtomicBoolean(false);
@@ -1169,11 +1196,19 @@ jobs:
 
               private RocketScreenShareManager() {}
 
+              public static boolean isRunning() {
+                  return running.get();
+              }
+
               public static void beginWithPermission(Context context, int resultCode, Intent data) {
                   Context appCtx = context.getApplicationContext();
-                  stop(appCtx, null);
+                  stopProjectionOnly();
                   pendingResultCode = resultCode;
                   pendingData = data;
+                  if (RocketScreenShareService.isForegroundRunning()) {
+                      onForegroundServiceReady(appCtx);
+                      return;
+                  }
                   Intent svc = new Intent(appCtx, RocketScreenShareService.class);
                   svc.setAction(RocketScreenShareService.ACTION_START);
                   try {
@@ -1201,7 +1236,7 @@ jobs:
                   try {
                       mediaProjection = mpm.getMediaProjection(resultCode, data);
                   } catch (Throwable err) {
-                      notifyError("Could not access screen capture permission.");
+                      notifyError("Could not start screen capture (" + err.getClass().getSimpleName() + ").");
                       stopServiceOnly(appCtx);
                       return;
                   }
@@ -1215,12 +1250,15 @@ jobs:
                   captureThread.start();
                   captureHandler = new Handler(captureThread.getLooper());
 
-                  mediaProjection.registerCallback(new MediaProjection.Callback() {
+                  projectionCallback = new MediaProjection.Callback() {
                       @Override
                       public void onStop() {
-                          stop(appCtx, "Screen share ended");
+                          mainHandler.post(() -> stop(appCtx, "Screen share ended"));
                       }
-                  }, captureHandler);
+                  };
+                  try {
+                      mediaProjection.registerCallback(projectionCallback, captureHandler);
+                  } catch (Throwable ignored) {}
 
                   DisplayMetrics metrics = new DisplayMetrics();
                   try {
@@ -1241,10 +1279,9 @@ jobs:
                   captureWidth = Math.max(2, (Math.round(rawW * scale) / 2) * 2);
                   captureHeight = Math.max(2, (Math.round(rawH * scale) / 2) * 2);
 
-                  imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2);
-                  imageReader.setOnImageAvailableListener(reader -> handleImage(reader), captureHandler);
-
                   try {
+                      imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2);
+                      imageReader.setOnImageAvailableListener(reader -> handleImage(reader), captureHandler);
                       virtualDisplay = mediaProjection.createVirtualDisplay(
                           "RocketScreenShare",
                           captureWidth,
@@ -1257,7 +1294,7 @@ jobs:
                       );
                   } catch (Throwable err) {
                       stop(appCtx, null);
-                      notifyError("Could not capture display on this phone.");
+                      notifyError("Could not capture screen on this phone (" + err.getClass().getSimpleName() + ").");
                       return;
                   }
 
@@ -1284,18 +1321,22 @@ jobs:
 
                       long now = System.currentTimeMillis();
                       if (now - lastFrameSentAt < MIN_FRAME_INTERVAL_MS) return;
-                      if (frameInFlight.get() && (now - frameInFlightSince) < 600L) return;
+                      if (frameInFlight.get() && (now - frameInFlightSince) < 700L) return;
 
                       Image.Plane[] planes = image.getPlanes();
                       if (planes == null || planes.length == 0) return;
                       ByteBuffer buffer = planes[0].getBuffer();
+                      if (buffer == null) return;
+                      buffer.rewind();
                       int pixelStride = planes[0].getPixelStride();
                       int rowStride = planes[0].getRowStride();
                       int w = image.getWidth();
                       int h = image.getHeight();
-                      if (pixelStride <= 0 || w <= 0 || h <= 0) return;
+                      if (pixelStride <= 0 || rowStride <= 0 || w <= 0 || h <= 0) return;
                       int rowPadding = rowStride - pixelStride * w;
                       int strideW = w + Math.max(0, rowPadding / pixelStride);
+                      int neededBytes = Math.max(0, rowStride * (h - 1) + pixelStride * w);
+                      if (buffer.remaining() < neededBytes) return;
 
                       rawBitmap = Bitmap.createBitmap(strideW, h, Bitmap.Config.ARGB_8888);
                       rawBitmap.copyPixelsFromBuffer(buffer);
@@ -1310,7 +1351,7 @@ jobs:
                       String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
 
                       MainActivity act = MainActivity.getActiveInstance();
-                      if (act != null) {
+                      if (act != null && !act.isFinishing() && !act.isDestroyed()) {
                           lastFrameSentAt = now;
                           frameInFlightSince = now;
                           frameInFlight.set(true);
@@ -1333,9 +1374,8 @@ jobs:
                   }
               }
 
-              public static synchronized void stop(Context context, String reason) {
-                  boolean wasRunning = running.getAndSet(false);
-                  pendingData = null;
+              private static synchronized void stopProjectionOnly() {
+                  running.set(false);
                   frameInFlight.set(false);
 
                   if (virtualDisplay != null) {
@@ -1352,26 +1392,46 @@ jobs:
                       imageReader = null;
                   }
                   if (mediaProjection != null) {
-                      try {
-                          mediaProjection.stop();
-                      } catch (Throwable ignored) {}
+                      MediaProjection mp = mediaProjection;
+                      MediaProjection.Callback cb = projectionCallback;
                       mediaProjection = null;
+                      projectionCallback = null;
+                      if (cb != null) {
+                          try {
+                              mp.unregisterCallback(cb);
+                          } catch (Throwable ignored) {}
+                      }
+                      try {
+                          mp.stop();
+                      } catch (Throwable ignored) {}
                   }
                   if (captureThread != null) {
-                      try {
-                          captureThread.quitSafely();
-                      } catch (Throwable ignored) {}
+                      HandlerThread ht = captureThread;
                       captureThread = null;
                       captureHandler = null;
+                      try {
+                          ht.quitSafely();
+                      } catch (Throwable ignored) {}
+                  }
+              }
+
+              public static void stop(Context context, String reason) {
+                  boolean wasRunning;
+                  synchronized (RocketScreenShareManager.class) {
+                      wasRunning = running.get();
+                      pendingData = null;
+                      stopProjectionOnly();
                   }
                   if (context != null) {
                       stopServiceOnly(context.getApplicationContext());
                   }
                   if (wasRunning && reason != null) {
-                      MainActivity act = MainActivity.getActiveInstance();
-                      if (act != null) {
-                          act.notifyNativeScreenStopped(reason);
-                      }
+                      mainHandler.post(() -> {
+                          MainActivity act = MainActivity.getActiveInstance();
+                          if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                              act.notifyNativeScreenStopped(reason);
+                          }
+                      });
                   }
               }
 
@@ -1382,10 +1442,12 @@ jobs:
               }
 
               private static void notifyError(String message) {
-                  MainActivity act = MainActivity.getActiveInstance();
-                  if (act != null) {
-                      act.notifyNativeScreenError(message);
-                  }
+                  mainHandler.post(() -> {
+                      MainActivity act = MainActivity.getActiveInstance();
+                      if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                          act.notifyNativeScreenError(message);
+                      }
+                  });
               }
           }
           `
@@ -1414,6 +1476,7 @@ jobs:
               private static volatile boolean appInForeground = false;
               private static volatile String pendingCallActionJson;
               private ActivityResultLauncher<Intent> screenShareLauncher;
+              private volatile boolean launchingScreenPrompt = false;
 
               public static MainActivity getActiveInstance() {
                   return activeInstance;
@@ -1430,6 +1493,7 @@ jobs:
                   screenShareLauncher = registerForActivityResult(
                       new ActivityResultContracts.StartActivityForResult(),
                       result -> {
+                          launchingScreenPrompt = false;
                           if (result != null && result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
                               RocketScreenShareManager.beginWithPermission(MainActivity.this, result.getResultCode(), result.getData());
                           } else {
@@ -1563,10 +1627,10 @@ jobs:
               }
 
               private void evalJs(String js) {
-                  if (getBridge() == null || getBridge().getWebView() == null) return;
+                  if (isFinishing() || isDestroyed() || getBridge() == null || getBridge().getWebView() == null) return;
                   runOnUiThread(() -> {
                       try {
-                          if (getBridge() != null && getBridge().getWebView() != null) {
+                          if (!isFinishing() && !isDestroyed() && getBridge() != null && getBridge().getWebView() != null) {
                               getBridge().getWebView().evaluateJavascript(js, null);
                           }
                       } catch (Throwable ignored) {}
@@ -1655,13 +1719,20 @@ jobs:
                   public void startScreenShare() {
                       runOnUiThread(() -> {
                           try {
+                              if (launchingScreenPrompt) return;
+                              if (RocketScreenShareManager.isRunning()) {
+                                  RocketScreenShareManager.stop(MainActivity.this, "Screen share stopped");
+                                  return;
+                              }
                               MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
                               if (mpm == null || screenShareLauncher == null) {
                                   notifyNativeScreenError("Screen capture is unavailable on this phone.");
                                   return;
                               }
+                              launchingScreenPrompt = true;
                               screenShareLauncher.launch(mpm.createScreenCaptureIntent());
                           } catch (Throwable err) {
+                              launchingScreenPrompt = false;
                               notifyNativeScreenError("Could not open screen share prompt.");
                           }
                       });

@@ -473,7 +473,7 @@ const ROOMS_STATE_PATH = path.join(MEDIA_DIR, 'rooms.json');
 const EMPTY_ROOM_TTL_MS = 10 * 60_000;
 const INACTIVE_ROOM_TTL_MS = 6 * 60 * 60_000;
 const ROOM_SWEEP_INTERVAL_MS = 60_000;
-const WS_HEARTBEAT_INTERVAL_MS = 25_000;
+const WS_HEARTBEAT_INTERVAL_MS = 45_000;
 
 function loadFirebaseConfig(): { projectId: string; apiKey: string } {
   let projectId = '';
@@ -2733,6 +2733,7 @@ export class ErrorOverlay {}
 
     ws.on('message', async (raw) => {
       try {
+      client.isAlive = true;
       let data: Record<string, unknown>;
       try {
         data = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -2741,6 +2742,11 @@ export class ErrorOverlay {}
       }
 
       const type = typeof data.type === 'string' ? data.type : '';
+
+      if (type === 'ping') {
+        sendJson(ws, { type: 'pong', serverTime: Date.now() });
+        return;
+      }
 
       if (type === 'auth:hello') {
         const token = typeof data.token === 'string' ? data.token : '';

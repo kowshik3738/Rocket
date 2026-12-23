@@ -1352,12 +1352,14 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       if (
         visible &&
         !isMissingNativeServerUrl &&
+        !serverUrlIssue &&
         (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED)
       ) {
         if (reconnectTimer) {
           window.clearTimeout(reconnectTimer);
           reconnectTimer = null;
         }
+        attempt = 0;
         connect();
       }
     };
@@ -1367,8 +1369,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       }
     };
     const visibilityHeartbeat = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && wsAuthedRef.current) {
-        sendWs({ type: 'app:visibility', visible: true });
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        sendWs({ type: 'ping' });
+        if (document.visibilityState === 'visible' && wsAuthedRef.current) {
+          sendWs({ type: 'app:visibility', visible: true });
+        }
       }
     }, 20000);
     document.addEventListener('visibilitychange', handleVisibilityOrOnline);
@@ -1545,6 +1550,12 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   }, [sendWs]);
 
   const startScreenShare = useCallback(async (): Promise<boolean> => {
+    if (localScreenStreamRef.current || nativeScreenSessionRef.current) {
+      stopScreenShare();
+      showToast('Screen sharing stopped');
+      return false;
+    }
+
     const shareStreamToRoom = async (stream: MediaStream, isNativeAndroid: boolean) => {
       localScreenStreamRef.current = stream;
       setLocalScreenStream(stream);
@@ -1571,7 +1582,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       }
       showToast(
         isNativeAndroid
-          ? 'Sharing your phone screen live — turn on Mic if friends should hear you.'
+          ? 'Phone screen is live! Open any app to share it with your room.'
           : 'Sharing live tab/screen with the room',
       );
     };

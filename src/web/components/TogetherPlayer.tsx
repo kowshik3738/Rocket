@@ -462,6 +462,15 @@ export function TogetherPlayer({
               <span className="w-2 h-2 rounded-full bg-[#FF3E83] animate-pulse" />
               {localScreenStream ? 'You are sharing live screen' : 'Live Friend Screen Stream'}
             </div>
+            {localScreenStream ? (
+              <button
+                type="button"
+                onClick={onStopScreenShare}
+                className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-600/90 hover:bg-red-600 text-white text-[11px] font-bold shadow-lg cursor-pointer"
+              >
+                <MonitorStop size={13} /> Stop
+              </button>
+            ) : null}
           </>
         ) : ytId ? (
           <div className="relative w-full h-full">

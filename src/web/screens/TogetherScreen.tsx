@@ -453,6 +453,19 @@ export function TogetherScreen() {
           </div>
         </header>
 
+        {connectionError ? (
+          <div className="px-3 py-2 border-b border-amber-500/30 bg-amber-500/15 flex items-center justify-between gap-2 shrink-0">
+            <span className="text-[11px] text-amber-200 leading-snug">{connectionError}</span>
+            <button
+              type="button"
+              onClick={retryConnection}
+              className="px-2.5 py-1 rounded-full text-[10px] font-bold text-white bg-amber-500/80 cursor-pointer shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        ) : null}
+
         {/* Synchronized Player */}
         <TogetherPlayer
           room={activeRoom}
@@ -803,11 +816,11 @@ export function TogetherScreen() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => void startScreenShare()}
+                    onClick={() => (localScreenStream ? stopScreenShare() : void startScreenShare())}
                     className="flex-1 py-2.5 rounded-xl text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    style={{ backgroundColor: '#FF3E83' }}
+                    style={{ backgroundColor: localScreenStream ? '#DC2626' : '#FF3E83' }}
                   >
-                    <MonitorPlay size={14} /> Share Tab Live
+                    <MonitorPlay size={14} /> {localScreenStream ? 'Stop Sharing' : 'Share Screen Live'}
                   </button>
                 </div>
 
