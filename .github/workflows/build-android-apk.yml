@@ -218,7 +218,22 @@ jobs:
           if (!xml.includes('android:supportsPictureInPicture=')) {
             xml = xml.replace(
               'android:name=".MainActivity"',
-              'android:name=".MainActivity"\n            android:supportsPictureInPicture="true"\n            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard"'
+              'android:name=".MainActivity"\n            android:supportsPictureInPicture="true"'
+            );
+          }
+          const pipChanges = ['screenSize', 'smallestScreenSize', 'screenLayout', 'orientation', 'keyboardHidden', 'keyboard'];
+          if (xml.includes('android:configChanges=')) {
+            xml = xml.replace(/android:configChanges="([^"]*)"/, (_, existing) => {
+              const parts = existing.split('|').map((s) => s.trim()).filter(Boolean);
+              for (const token of pipChanges) {
+                if (!parts.includes(token)) parts.push(token);
+              }
+              return `android:configChanges="${parts.join('|')}"`;
+            });
+          } else {
+            xml = xml.replace(
+              'android:name=".MainActivity"',
+              'android:name=".MainActivity"\n            android:configChanges="' + pipChanges.join('|') + '"'
             );
           }
           fs.writeFileSync(file, xml, 'utf8');
@@ -1828,7 +1843,7 @@ jobs:
               }
 
               @Override
-              protected void onUserLeaveHint() {
+              public void onUserLeaveHint() {
                   super.onUserLeaveHint();
                   if (callPipActive && !launchingScreenPrompt && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       try {
