@@ -9,13 +9,16 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  Trash2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { apiUrl } from '../config';
 import { canCaptureScreen } from '../native-screen-share';
 import { FloatingReaction } from '../together-client';
 import {
   extractGoogleDriveEmbedUrl,
+  extractGoogleDriveFileId,
   extractYouTubeId,
   formatPlaybackTime,
   isValidSafeUrl,
@@ -97,6 +100,7 @@ export function TogetherPlayer({
   onSendPlayback,
   onStartScreenShare,
   onStopScreenShare,
+  onClearMedia,
 }: {
   room: ServerWatchRoom;
   canControl: boolean;
@@ -110,6 +114,7 @@ export function TogetherPlayer({
   ) => void;
   onStartScreenShare: () => Promise<boolean>;
   onStopScreenShare: () => void;
+  onClearMedia?: () => void;
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -126,13 +131,27 @@ export function TogetherPlayer({
   const [videoError, setVideoError] = useState<string | null>(null);
   const [ytReady, setYtReady] = useState(false);
   const [ytError, setYtError] = useState<string | null>(null);
+  const [driveUseIframeFallback, setDriveUseIframeFallback] = useState(false);
 
   const canScreenShare = canCaptureScreen();
   const activeScreenStream = localScreenStream || remoteScreenStream;
-  const ytId = room.sourceType === 'youtube' ? extractYouTubeId(room.mediaUrl) : null;
-  const isHtml5Video = room.sourceType === 'video_url' || room.sourceType === 'local_file';
+  const hasMedia = Boolean(room.mediaUrl && room.mediaUrl.trim());
+  const ytId = room.sourceType === 'youtube' && hasMedia ? extractYouTubeId(room.mediaUrl) : null;
+  const driveFileId = room.sourceType === 'drive' && hasMedia ? extractGoogleDriveFileId(room.mediaUrl) : null;
   const driveEmbedUrl =
-    room.sourceType === 'drive' ? extractGoogleDriveEmbedUrl(room.mediaUrl) : null;
+    room.sourceType === 'drive' && hasMedia ? extractGoogleDriveEmbedUrl(room.mediaUrl) : null;
+  const driveStreamUrl = driveFileId ? apiUrl(`/api/together/drive-stream/${driveFileId}`) : null;
+  const isHtml5Video =
+    hasMedia &&
+    (room.sourceType === 'video_url' ||
+      room.sourceType === 'local_file' ||
+      (room.sourceType === 'drive' && Boolean(driveStreamUrl) && !driveUseIframeFallback));
+  const resolvedVideoSrc =
+    room.sourceType === 'drive' && driveStreamUrl
+      ? driveStreamUrl
+      : room.mediaUrl.startsWith('/')
+        ? apiUrl(room.mediaUrl)
+        : room.mediaUrl;
   const conf = WATCH_SOURCE_CONFIG[room.sourceType];
 
   const getExpectedTime = () => {
@@ -147,6 +166,7 @@ export function TogetherPlayer({
     setAutoplayBlocked(false);
     setVideoError(null);
     setYtError(null);
+    setDriveUseIframeFallback(false);
     setDuration(0);
   }, [room.mediaUrl, room.sourceType]);
 
@@ -489,11 +509,11 @@ export function TogetherPlayer({
               </div>
             ) : null}
           </div>
-        ) : isHtml5Video && isValidSafeUrl(room.mediaUrl) ? (
+        ) : isHtml5Video && (room.sourceType === 'drive' || isValidSafeUrl(room.mediaUrl)) ? (
           <>
             <video
               ref={videoRef}
-              src={room.mediaUrl}
+              src={resolvedVideoSrc}
               playsInline
               muted={muted}
               className="w-full h-full object-contain bg-black"
@@ -513,27 +533,65 @@ export function TogetherPlayer({
               }}
               onError={() => {
                 setAutoplayBlocked(false);
-                setVideoError('Could not load this video source. Check the link or try another video.');
+                setVideoError(
+                  room.sourceType === 'drive'
+                    ? 'Could not stream this Google Drive file directly. Make sure sharing is set to "Anyone with the link — Viewer" and it is an MP4/WebM video.'
+                    : 'Could not load this video source. Check the link or try another video.',
+                );
               }}
               onClick={handleTogglePlay}
             />
+            {canControl && onClearMedia ? (
+              <button
+                type="button"
+                onClick={onClearMedia}
+                className="absolute top-3 right-3 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/70 hover:bg-red-600/90 border border-white/15 text-white text-[11px] font-bold shadow cursor-pointer"
+                title="Remove video from room"
+              >
+                <Trash2 size={12} /> Remove
+              </button>
+            ) : null}
             {videoError ? (
-              <div className="absolute inset-0 bg-black/80 p-5 flex flex-col items-center justify-center gap-3 text-center text-white">
+              <div className="absolute inset-0 bg-black/85 p-5 flex flex-col items-center justify-center gap-3 text-center text-white">
                 <p className="text-xs text-slate-200 max-w-xs leading-relaxed">{videoError}</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setVideoError(null);
-                    if (videoRef.current) {
-                      videoRef.current.load();
-                      safePlayVideo(videoRef.current, true);
-                    }
-                  }}
-                  className="px-4 py-1.5 rounded-full text-xs font-bold text-white cursor-pointer"
-                  style={{ backgroundColor: 'var(--rk-accent)' }}
-                >
-                  Retry Video
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVideoError(null);
+                      if (videoRef.current) {
+                        videoRef.current.load();
+                        safePlayVideo(videoRef.current, true);
+                      }
+                    }}
+                    className="px-4 py-1.5 rounded-full text-xs font-bold text-white cursor-pointer"
+                    style={{ backgroundColor: 'var(--rk-accent)' }}
+                  >
+                    Retry Video
+                  </button>
+                  {room.sourceType === 'drive' && driveEmbedUrl ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVideoError(null);
+                          setDriveUseIframeFallback(true);
+                        }}
+                        className="px-3.5 py-1.5 rounded-full text-xs font-bold text-white bg-white/15 border border-white/20 cursor-pointer"
+                      >
+                        Try Preview
+                      </button>
+                      <a
+                        href={room.mediaUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full text-xs font-bold text-white bg-[#34A853]"
+                      >
+                        Open Drive <ExternalLink size={12} />
+                      </a>
+                    </>
+                  ) : null}
+                </div>
               </div>
             ) : autoplayBlocked ? (
               <button
@@ -552,25 +610,43 @@ export function TogetherPlayer({
             ) : null}
           </>
         ) : driveEmbedUrl ? (
-          <iframe
-            src={driveEmbedUrl}
-            title={room.mediaTitle}
-            className="w-full h-full border-0"
-            allow="autoplay; fullscreen"
-            allowFullScreen
-          />
+          <div className="relative w-full h-full">
+            <iframe
+              src={driveEmbedUrl}
+              title={room.mediaTitle}
+              className="w-full h-full border-0 bg-black"
+              allow="autoplay; fullscreen"
+              allowFullScreen
+            />
+            {canControl && onClearMedia ? (
+              <button
+                type="button"
+                onClick={onClearMedia}
+                className="absolute top-3 right-3 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/75 text-white text-[11px] font-bold shadow cursor-pointer"
+              >
+                <Trash2 size={12} /> Remove
+              </button>
+            ) : null}
+          </div>
+        ) : !hasMedia && room.sourceType !== 'screen_share' ? (
+          <div className="p-6 text-center space-y-2 max-w-xs">
+            <div className="text-white font-extrabold text-sm">No video playing right now</div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Open the <span className="font-bold text-white">Change Video</span> tab below to pick YouTube, upload a local video, or paste a public Google Drive link.
+            </p>
+          </div>
         ) : room.sourceType === 'screen_share' ? (
           <div className="p-6 text-center space-y-3 max-w-sm">
             <div className="w-14 h-14 rounded-2xl mx-auto flex items-center justify-center bg-[#FF3E83]/20 text-[#FF3E83]">
               <MonitorPlay size={28} />
             </div>
             <div className="text-white font-extrabold text-base">
-              {canScreenShare ? 'Share Your Screen Live' : 'Watch Live From Desktop'}
+              {canScreenShare ? 'Share Your Screen Live' : 'Watch Live Screen Stream'}
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
               {canScreenShare
-                ? 'Share your screen or browser tab so everyone in this room watches together in real time. Turn on Mic if you want friends to hear your voice.'
-                : 'Update to the latest Rocket APK or open Chrome/Edge on a laptop/desktop to share your screen — live streams from friends appear right here.'}
+                ? 'Share your screen or browser tab so everyone in this room watches together in real time. Note: DRM-protected streaming apps may show a black screen during capture.'
+                : 'Install the latest Rocket APK or open Chrome/Edge on a laptop/desktop to share your screen — live streams from friends appear right here.'}
             </p>
             {canScreenShare ? (
               <button
@@ -579,7 +655,7 @@ export function TogetherPlayer({
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-xs font-bold text-white cursor-pointer"
                 style={{ backgroundColor: '#FF3E83' }}
               >
-                <MonitorPlay size={15} /> Start Sharing Screen / Tab
+                <MonitorPlay size={15} /> Start Sharing Screen
               </button>
             ) : null}
           </div>
@@ -589,27 +665,15 @@ export function TogetherPlayer({
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold"
               style={{ backgroundColor: `${conf.badgeColor}28`, color: conf.badgeColor }}
             >
-              {conf.name} · Sync Room
+              {conf.name} · Watch-Along Timer
             </div>
-            <div className="text-white font-extrabold text-lg tabular-nums">
+            <div className="text-white font-extrabold text-2xl tabular-nums">
               {formatPlaybackTime(displayTime)}
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              {canScreenShare
-                ? `${conf.name} blocks direct embeds due to DRM. Share your ${conf.name} browser tab live so friends watch right here, or open ${conf.name} side-by-side with the synced timer above.`
-                : `${conf.name} blocks embedding inside apps due to DRM. Open ${conf.name} and press Play together with the synced timer above, or share your ${conf.name} tab from a desktop browser (Chrome/Edge) to stream live here.`}
+              {conf.name} protects movies with DRM, so no third-party app can embed or capture its video directly. Open {conf.name} on your device and use the synced timer above so everyone presses Play at the exact same moment — or switch to YouTube, a local video, or a public Drive link.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              {canScreenShare ? (
-                <button
-                  type="button"
-                  onClick={() => void onStartScreenShare()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold text-white cursor-pointer"
-                  style={{ backgroundColor: '#FF3E83' }}
-                >
-                  <MonitorPlay size={14} /> Share {conf.name} Tab Live
-                </button>
-              ) : null}
               {isValidSafeUrl(room.mediaUrl) ? (
                 <a
                   href={room.mediaUrl}
@@ -767,6 +831,18 @@ export function TogetherPlayer({
                 title="Re-sync with room clock"
               >
                 <RefreshCw size={12} /> Sync
+              </button>
+            ) : null}
+
+            {canControl && hasMedia && onClearMedia && !activeScreenStream ? (
+              <button
+                type="button"
+                onClick={onClearMedia}
+                className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer text-red-400"
+                style={{ backgroundColor: 'rgba(239, 68, 68, 0.14)' }}
+                title="Stop and remove current video"
+              >
+                <Trash2 size={14} />
               </button>
             ) : null}
 

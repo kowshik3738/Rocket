@@ -103,6 +103,7 @@ export function TogetherScreen() {
     sendPlayback,
     updateRoomSettings,
     switchRoomSource,
+    clearRoomMedia,
     addToQueue,
     playQueueItem,
     removeQueueItem,
@@ -354,7 +355,7 @@ export function TogetherScreen() {
     };
 
     return (
-      <div className="flex flex-col h-[calc(100vh-84px)]">
+      <div className="flex flex-col h-[100dvh] overflow-hidden">
         {/* Room Header */}
         <header
           className="flex items-center justify-between gap-2 px-3 py-2.5 border-b shrink-0"
@@ -477,6 +478,7 @@ export function TogetherScreen() {
           onSendPlayback={sendPlayback}
           onStartScreenShare={startScreenShare}
           onStopScreenShare={stopScreenShare}
+          onClearMedia={clearRoomMedia}
         />
 
         {/* Active Watchers & Controller Mode Strip */}
@@ -609,10 +611,11 @@ export function TogetherScreen() {
 
             {/* Quick Reactions + Chat Input */}
             <div
-              className="px-3 pt-2 pb-2.5 border-t space-y-2 shrink-0"
+              className="px-3 pt-2 border-t space-y-2 shrink-0"
               style={{
                 backgroundColor: 'var(--rk-surface)',
                 borderColor: 'var(--rk-border-subtle)',
+                paddingBottom: 'max(0.625rem, env(safe-area-inset-bottom, 0px))',
               }}
             >
               <div className="flex items-center justify-between gap-1">

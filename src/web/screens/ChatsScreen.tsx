@@ -44,6 +44,7 @@ import {
   formatCallDurationText,
   formatChatTime,
   formatFileSize,
+  formatLastSeen,
   formatPlaybackTime,
   GroupChat,
   parseCallLogMessageText,
@@ -585,8 +586,8 @@ export function ChatsScreen({
     const subtitle = grp
       ? `${grp.memberIds.length} members`
       : otherUser?.online
-        ? 'Online now'
-        : `@${otherUser?.username || 'member'}`;
+        ? 'Online'
+        : formatLastSeen(otherUser?.lastSeen);
 
     const stageFiles = (incoming: FileList | File[]) => {
       const arr = Array.from(incoming);

@@ -4,13 +4,18 @@ import {
   ChevronUp,
   Eye,
   Heart,
+  ImagePlus,
   MessageCircle,
   Plus,
   Send,
   Sparkles,
   Star,
   Trash2,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
+import { resolveMediaUrl } from '../config';
+import { uploadMediaFile } from '../media-upload';
 import { useRocket } from '../store';
 import { formatRelativeTime, Story, StoryTheme, StoryTier, StoryViewer } from '../types';
 import { PostCard } from '../components/PostCard';
@@ -51,6 +56,7 @@ export function HomeScreen({
     currentUser,
     users,
     friendIds,
+    closeFriendIds,
     incomingRequestIds,
     posts,
     stories,
@@ -81,6 +87,13 @@ export function HomeScreen({
   const [storyText, setStoryText] = useState('');
   const [storyTheme, setStoryTheme] = useState<StoryTheme>('neon');
   const [storyTier, setStoryTier] = useState<StoryTier>('friends');
+  const [storyMediaUrl, setStoryMediaUrl] = useState<string | null>(null);
+  const [storyMediaType, setStoryMediaType] = useState<'image' | 'video' | null>(null);
+  const [storyUploading, setStoryUploading] = useState(false);
+  const [storyUploadPct, setStoryUploadPct] = useState(0);
+  const [storyUploadError, setStoryUploadError] = useState('');
+  const [storyVideoMuted, setStoryVideoMuted] = useState(false);
+  const storyFileInputRef = useRef<HTMLInputElement>(null);
 
   const isViewingOwnStory = Boolean(activeStory && activeStory.authorUid === currentUser.uid);
   const activeStoryId = activeStory?.id || '';
@@ -223,11 +236,54 @@ export function HomeScreen({
     }
   };
 
+  const resetStoryDraft = () => {
+    setStoryText('');
+    setStoryMediaUrl(null);
+    setStoryMediaType(null);
+    setStoryUploadError('');
+    setStoryUploadPct(0);
+    setStoryUploading(false);
+    if (storyFileInputRef.current) storyFileInputRef.current.value = '';
+  };
+
+  const handleStoryMediaChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const isVideo = file.type.startsWith('video/');
+    const isImage = file.type.startsWith('image/');
+    if (!isImage && !isVideo) {
+      setStoryUploadError('Please pick a photo or video file.');
+      return;
+    }
+    setStoryUploading(true);
+    setStoryUploadPct(0);
+    setStoryUploadError('');
+    try {
+      const uploaded = await uploadMediaFile(file, {
+        compressImage: isImage,
+        maxBytes: 45 * 1024 * 1024,
+        onProgress: (pct) => setStoryUploadPct(pct),
+      });
+      setStoryMediaUrl(uploaded.url);
+      setStoryMediaType(isVideo ? 'video' : 'image');
+    } catch (err) {
+      setStoryUploadError(err instanceof Error ? err.message : 'Failed to upload story media.');
+    } finally {
+      setStoryUploading(false);
+      setStoryUploadPct(0);
+      if (storyFileInputRef.current) storyFileInputRef.current.value = '';
+    }
+  };
+
   const handleCreateStory = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!storyText.trim()) return;
-    createStory(storyText, storyTheme, storyTier);
-    setStoryText('');
+    if (storyUploading) return;
+    if (!storyText.trim() && !storyMediaUrl) return;
+    if (storyTier === 'closeFriends' && closeFriendIds.length === 0) {
+      showToast('No Close Friends added yet — only you will see this until you add friends in Profile.');
+    }
+    createStory(storyText, storyTheme, storyTier, storyMediaUrl, storyMediaType ?? undefined);
+    resetStoryDraft();
     setCreateStoryOpen(false);
   };
 
@@ -426,7 +482,10 @@ export function HomeScreen({
           <div
             className="w-full max-w-sm h-[640px] max-h-[86vh] rounded-3xl overflow-hidden flex flex-col justify-between p-5 relative shadow-2xl select-none"
             style={{
-              background: STORY_THEMES[activeStory.theme].gradient,
+              background:
+                activeStory.mediaUrl && (activeStory.type === 'image' || activeStory.type === 'video')
+                  ? '#000000'
+                  : STORY_THEMES[activeStory.theme].gradient,
               transform:
                 storyDragY > 0
                   ? `translateY(${storyDragY}px) scale(${Math.max(0.92, 1 - storyDragY / 1800)})`
@@ -442,6 +501,30 @@ export function HomeScreen({
             onPointerUp={handleStoryPointerEnd}
             onPointerCancel={handleStoryPointerEnd}
           >
+            {/* Full-bleed Photo or Video Story Background */}
+            {activeStory.type === 'image' && activeStory.mediaUrl ? (
+              <>
+                <img
+                  src={resolveMediaUrl(activeStory.mediaUrl)}
+                  alt="Story"
+                  className="absolute inset-0 w-full h-full object-cover"
+                />
+                <div className="absolute inset-0 bg-gradient-to-b from-black/55 via-transparent to-black/65 pointer-events-none" />
+              </>
+            ) : activeStory.type === 'video' && activeStory.mediaUrl ? (
+              <>
+                <video
+                  src={resolveMediaUrl(activeStory.mediaUrl)}
+                  autoPlay
+                  loop
+                  playsInline
+                  muted={storyVideoMuted}
+                  className="absolute inset-0 w-full h-full object-cover bg-black"
+                />
+                <div className="absolute inset-0 bg-gradient-to-b from-black/55 via-transparent to-black/65 pointer-events-none" />
+              </>
+            ) : null}
+
             {/* Progress & Header */}
             <div className="space-y-3 relative z-10">
               <div className="h-1 w-full rounded-full bg-white/30 overflow-hidden">
@@ -469,6 +552,16 @@ export function HomeScreen({
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  {activeStory.type === 'video' && activeStory.mediaUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => setStoryVideoMuted((prev) => !prev)}
+                      aria-label={storyVideoMuted ? 'Unmute story video' : 'Mute story video'}
+                      className="w-8 h-8 rounded-full bg-black/35 text-white cursor-pointer flex items-center justify-center"
+                    >
+                      {storyVideoMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+                    </button>
+                  ) : null}
                   {activeStory.authorUid === currentUser.uid ? (
                     <button
                       type="button"
@@ -519,10 +612,22 @@ export function HomeScreen({
             </div>
 
             {/* Body */}
-            <div className="flex-1 flex items-center justify-center px-4 text-center relative z-10">
-              <p className="text-2xl font-extrabold text-white leading-snug drop-shadow">
-                {activeStory.text}
-              </p>
+            <div
+              className={`flex-1 flex px-4 text-center relative z-10 ${
+                activeStory.mediaUrl ? 'items-end justify-center pb-3' : 'items-center justify-center'
+              }`}
+            >
+              {activeStory.text ? (
+                <p
+                  className={
+                    activeStory.mediaUrl
+                      ? 'text-sm font-semibold text-white bg-black/45 backdrop-blur-sm rounded-2xl px-3.5 py-2 drop-shadow max-w-full'
+                      : 'text-2xl font-extrabold text-white leading-snug drop-shadow'
+                  }
+                >
+                  {activeStory.text}
+                </p>
+              ) : null}
             </div>
 
             {/* Reply Input or Owner Viewers Bar */}
@@ -719,47 +824,142 @@ export function HomeScreen({
       {/* Create Story Modal */}
       <ModalShell
         open={createStoryOpen}
-        onClose={() => setCreateStoryOpen(false)}
+        onClose={() => {
+          setCreateStoryOpen(false);
+          resetStoryDraft();
+        }}
         title="Add to your story"
       >
         <form onSubmit={handleCreateStory} className="p-5 space-y-4">
-          <div
-            className="rounded-2xl p-6 min-h-[200px] flex items-center justify-center"
-            style={{ background: STORY_THEMES[storyTheme].gradient }}
-          >
-            <textarea
-              value={storyText}
-              onChange={(e) => setStoryText(e.target.value.slice(0, 220))}
-              placeholder="Share a quick moment with your orbit..."
-              rows={3}
-              className="w-full bg-transparent text-center text-xl font-bold text-white placeholder:text-white/65 outline-none resize-none"
-            />
-          </div>
+          <input
+            ref={storyFileInputRef}
+            type="file"
+            accept="image/*,video/*"
+            onChange={handleStoryMediaChange}
+            className="hidden"
+          />
 
-          <div className="space-y-2">
-            <div className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rk-text-muted)' }}>
-              Theme
-            </div>
-            <div className="grid grid-cols-4 gap-2">
-              {(Object.keys(STORY_THEMES) as StoryTheme[]).map((key) => (
+          {storyMediaUrl ? (
+            <div className="relative rounded-2xl overflow-hidden bg-black min-h-[220px] max-h-[300px] flex items-center justify-center">
+              {storyMediaType === 'video' ? (
+                <video
+                  src={resolveMediaUrl(storyMediaUrl)}
+                  controls
+                  playsInline
+                  muted
+                  className="w-full max-h-[300px] object-contain bg-black"
+                />
+              ) : (
+                <img
+                  src={resolveMediaUrl(storyMediaUrl)}
+                  alt="Story preview"
+                  className="w-full max-h-[300px] object-cover"
+                />
+              )}
+              <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
                 <button
-                  key={key}
                   type="button"
-                  onClick={() => setStoryTheme(key)}
-                  className={`py-2 rounded-xl text-xs font-bold text-white cursor-pointer border-2 ${
-                    storyTheme === key ? 'border-white scale-[1.02]' : 'border-transparent opacity-80'
-                  }`}
-                  style={{ background: STORY_THEMES[key].gradient }}
+                  onClick={() => storyFileInputRef.current?.click()}
+                  className="px-2.5 py-1 rounded-full text-[11px] font-bold text-white bg-black/70 border border-white/20 cursor-pointer"
                 >
-                  {STORY_THEMES[key].label}
+                  Change
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStoryMediaUrl(null);
+                    setStoryMediaType(null);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold text-red-300 bg-black/75 border border-red-500/30 cursor-pointer"
+                >
+                  <Trash2 size={11} /> Remove
+                </button>
+              </div>
             </div>
+          ) : (
+            <div
+              className="rounded-2xl p-6 min-h-[190px] flex items-center justify-center"
+              style={{ background: STORY_THEMES[storyTheme].gradient }}
+            >
+              <textarea
+                value={storyText}
+                onChange={(e) => setStoryText(e.target.value.slice(0, 220))}
+                placeholder="Share a quick moment with your orbit..."
+                rows={3}
+                className="w-full bg-transparent text-center text-xl font-bold text-white placeholder:text-white/65 outline-none resize-none"
+              />
+            </div>
+          )}
+
+          {/* Media Picker + Optional Caption */}
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              disabled={storyUploading}
+              onClick={() => storyFileInputRef.current?.click()}
+              className="w-full py-2.5 px-3.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border)',
+                color: 'var(--rk-text)',
+              }}
+            >
+              <ImagePlus size={16} style={{ color: 'var(--rk-accent)' }} />
+              {storyUploading
+                ? `Uploading ${storyUploadPct}%...`
+                : storyMediaUrl
+                  ? 'Replace Photo / Video'
+                  : 'Add Photo or Video'}
+            </button>
+
+            {storyMediaUrl ? (
+              <input
+                type="text"
+                value={storyText}
+                onChange={(e) => setStoryText(e.target.value.slice(0, 220))}
+                placeholder="Add an optional caption..."
+                className="w-full rounded-xl px-3.5 py-2 text-sm border outline-none"
+                style={{
+                  backgroundColor: 'var(--rk-surface-secondary)',
+                  borderColor: 'var(--rk-border)',
+                  color: 'var(--rk-text)',
+                }}
+              />
+            ) : null}
+
+            {storyUploadError ? (
+              <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+                {storyUploadError}
+              </div>
+            ) : null}
           </div>
+
+          {!storyMediaUrl ? (
+            <div className="space-y-2">
+              <div className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rk-text-muted)' }}>
+                Theme
+              </div>
+              <div className="grid grid-cols-4 gap-2">
+                {(Object.keys(STORY_THEMES) as StoryTheme[]).map((key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setStoryTheme(key)}
+                    className={`py-2 rounded-xl text-xs font-bold text-white cursor-pointer border-2 ${
+                      storyTheme === key ? 'border-white scale-[1.02]' : 'border-transparent opacity-80'
+                    }`}
+                    style={{ background: STORY_THEMES[key].gradient }}
+                  >
+                    {STORY_THEMES[key].label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           <div className="space-y-2">
             <div className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rk-text-muted)' }}>
-              Audience
+              Share With
             </div>
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -774,7 +974,7 @@ export function HomeScreen({
                   color: storyTier === 'friends' ? '#FFFFFF' : 'var(--rk-text-secondary)',
                 }}
               >
-                Orbit Friends
+                Your Story ({friendIds.length})
               </button>
               <button
                 type="button"
@@ -788,18 +988,27 @@ export function HomeScreen({
                   color: storyTier === 'closeFriends' ? '#FFFFFF' : 'var(--rk-text-secondary)',
                 }}
               >
-                ★ Close Friends
+                ★ Close Friends ({closeFriendIds.length})
               </button>
             </div>
+            {storyTier === 'closeFriends' && closeFriendIds.length === 0 ? (
+              <p className="text-[11px]" style={{ color: 'var(--rk-text-muted)' }}>
+                Manage your Close Friends list in Profile → Close Friends so selected friends see this green-ring story.
+              </p>
+            ) : null}
           </div>
 
           <button
             type="submit"
-            disabled={!storyText.trim()}
+            disabled={(!storyText.trim() && !storyMediaUrl) || storyUploading}
             className="w-full py-3 rounded-full text-sm font-bold text-white cursor-pointer disabled:opacity-40"
-            style={{ backgroundColor: 'var(--rk-accent)' }}
+            style={{ backgroundColor: storyTier === 'closeFriends' ? '#10B981' : 'var(--rk-accent)' }}
           >
-            Share Story
+            {storyUploading
+              ? `Uploading ${storyUploadPct}%...`
+              : storyTier === 'closeFriends'
+                ? 'Share to Close Friends'
+                : 'Share Story'}
           </button>
         </form>
       </ModalShell>

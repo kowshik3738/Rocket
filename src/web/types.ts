@@ -24,6 +24,7 @@ export interface UserProfile {
   bio: string;
   photoUrl?: string | null;
   online?: boolean;
+  lastSeen?: number | null;
   accountPrivacy?: AccountPrivacy;
 }
 
@@ -48,7 +49,7 @@ export interface Post {
 export interface Story {
   id: string;
   authorUid: string;
-  type: 'text' | 'image';
+  type: 'text' | 'image' | 'video';
   tier: StoryTier;
   text: string | null;
   mediaUrl: string | null;
@@ -451,28 +452,28 @@ export const WATCH_SOURCE_CONFIG: Record<WatchSourceType, WatchSourceConfig> = {
   netflix: {
     name: 'Netflix',
     badgeColor: '#E50914',
-    description: 'Watch via live tab share or synchronized companion timer.',
+    description: 'DRM-protected: watch along together using the synced countdown timer.',
     placeholder: 'https://www.netflix.com/watch/...',
     portalUrl: 'https://www.netflix.com',
   },
   prime: {
     name: 'Prime Video',
     badgeColor: '#00A8E1',
-    description: 'Watch Amazon Prime together with live tab share or sync clock.',
+    description: 'DRM-protected: watch along together using the synced countdown timer.',
     placeholder: 'https://www.primevideo.com/detail/...',
     portalUrl: 'https://www.primevideo.com',
   },
   hotstar: {
     name: 'JioHotstar',
     badgeColor: '#1F80E0',
-    description: 'Stream live sports and shows together via tab share or sync.',
+    description: 'DRM-protected: watch along together using the synced countdown timer.',
     placeholder: 'https://www.hotstar.com/...',
     portalUrl: 'https://www.hotstar.com',
   },
   drive: {
     name: 'Google Drive',
     badgeColor: '#34A853',
-    description: 'Embed shared Google Drive videos directly in the watch room.',
+    description: 'Play public Google Drive videos ("Anyone with the link — Viewer").',
     placeholder: 'https://drive.google.com/file/d/.../view',
   },
 };
@@ -534,21 +535,31 @@ export function isValidSafeUrl(input: string): boolean {
   }
 }
 
-export function extractGoogleDriveEmbedUrl(input: string): string | null {
+export function extractGoogleDriveFileId(input: string): string | null {
   const trimmed = normalizeSafeUrl(input);
   if (!isValidSafeUrl(trimmed)) return null;
-  const match = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
-  if (match) return `https://drive.google.com/file/d/${match[1]}/preview`;
+  const streamMatch = trimmed.match(/\/api\/together\/drive-stream\/([a-zA-Z0-9_-]{15,80})/);
+  if (streamMatch) return streamMatch[1];
+  const fileMatch = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]{10,120})/);
+  if (fileMatch) return fileMatch[1];
+  const openMatch = trimmed.match(/\/d\/([a-zA-Z0-9_-]{15,120})/);
+  if (openMatch) return openMatch[1];
   try {
     const url = new URL(trimmed);
     const id = url.searchParams.get('id');
-    if (id && /^[a-zA-Z0-9_-]+$/.test(id)) {
-      return `https://drive.google.com/file/d/${id}/preview`;
+    if (id && /^[a-zA-Z0-9_-]{10,120}$/.test(id)) {
+      return id;
     }
   } catch {
     return null;
   }
   return null;
+}
+
+export function extractGoogleDriveEmbedUrl(input: string): string | null {
+  const id = extractGoogleDriveFileId(input);
+  if (!id) return null;
+  return `https://drive.google.com/file/d/${id}/preview`;
 }
 
 export function formatPlaybackTime(seconds: number): string {
@@ -560,6 +571,36 @@ export function formatPlaybackTime(seconds: number): string {
     return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatLastSeen(lastSeenMs?: number | null): string {
+  if (!lastSeenMs || !Number.isFinite(lastSeenMs) || lastSeenMs <= 0) {
+    return 'Offline';
+  }
+  const now = new Date();
+  const seen = new Date(lastSeenMs);
+  const diffMs = Math.max(0, now.getTime() - lastSeenMs);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return 'Last seen just now';
+  if (diffMin < 60) return `Last seen ${diffMin}m ago`;
+
+  const timeStr = seen.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const isSameDay =
+    now.getFullYear() === seen.getFullYear() &&
+    now.getMonth() === seen.getMonth() &&
+    now.getDate() === seen.getDate();
+  if (isSameDay) return `Last seen today at ${timeStr}`;
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const isYesterday =
+    yesterday.getFullYear() === seen.getFullYear() &&
+    yesterday.getMonth() === seen.getMonth() &&
+    yesterday.getDate() === seen.getDate();
+  if (isYesterday) return `Last seen yesterday at ${timeStr}`;
+
+  const dateStr = seen.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return `Last seen ${dateStr} at ${timeStr}`;
 }
 
 export function formatCallDurationText(seconds: number): string {

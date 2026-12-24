@@ -28,7 +28,6 @@ import {
 import { PostCard } from '../components/PostCard';
 import { ModalShell, RocketAvatar } from '../components/ui';
 import { InteractiveProfileAvatar } from '../components/ProfileMediaModals';
-import { PWAInstallButton } from '../components/PWAUI';
 
 type ViewMode = 'grid' | 'feed' | 'saved';
 
@@ -757,11 +756,6 @@ export function ProfileScreen({
                 </button>
               </div>
             </div>
-          </div>
-
-          {/* Install App */}
-          <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--rk-border-subtle)' }}>
-            <PWAInstallButton />
           </div>
 
           {/* Account Actions */}

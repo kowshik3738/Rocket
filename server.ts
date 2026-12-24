@@ -1279,10 +1279,14 @@ const VALID_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'request_stream'])
 function isSafeMediaUrl(url: string, sourceType: WatchSourceType): boolean {
   if (sourceType === 'screen_share') return true;
   const trimmed = url.trim();
-  if (!trimmed || trimmed.length > 2048) return false;
+  if (!trimmed) return false;
+  if (trimmed.length > 2048) return false;
   if (sourceType === 'youtube' && /^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return true;
   if (trimmed.startsWith('/api/together/media/')) {
     return /^\/api\/together\/media\/[a-f0-9-]+\.(mp4|webm|ogg|mov)$/.test(trimmed);
+  }
+  if (trimmed.startsWith('/api/together/drive-stream/')) {
+    return /^\/api\/together\/drive-stream\/[a-zA-Z0-9_-]{15,80}$/.test(trimmed);
   }
   try {
     const parsed = new URL(trimmed);
@@ -1464,17 +1468,47 @@ function sendJson(ws: WebSocket, data: unknown) {
   }
 }
 
-function getSortedRoomSummaries() {
+const ROOM_LEAVE_GRACE_MS = 15_000;
+const pendingRoomLeaves = new Map<string, ReturnType<typeof setTimeout>>();
+
+function pendingLeaveKey(roomId: string, uid: string): string {
+  return `${roomId}:${uid}`;
+}
+
+function clearPendingRoomLeave(roomId: string, uid: string) {
+  const key = pendingLeaveKey(roomId, uid);
+  const timer = pendingRoomLeaves.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    pendingRoomLeaves.delete(key);
+  }
+}
+
+function isRoomVisibleToUser(room: WatchRoomServerState, uid: string): boolean {
+  if (!uid) return false;
+  return (
+    room.hostUid === uid ||
+    room.invitedUids.includes(uid) ||
+    room.participants.some((p) => p.uid === uid)
+  );
+}
+
+function getSortedRoomSummaries(uid?: string) {
   return Array.from(rooms.values())
+    .filter((room) => (uid ? isRoomVisibleToUser(room, uid) : false))
     .sort((a, b) => b.createdAt - a.createdAt)
     .map(serializeRoomSummary);
 }
 
 function broadcastRoomsList() {
-  const payload = { type: 'rooms:list', rooms: getSortedRoomSummaries(), serverTime: Date.now() };
+  const now = Date.now();
   for (const client of clients.values()) {
-    if (client.authenticated) {
-      sendJson(client.ws, payload);
+    if (client.authenticated && client.uid) {
+      sendJson(client.ws, {
+        type: 'rooms:list',
+        rooms: getSortedRoomSummaries(client.uid),
+        serverTime: now,
+      });
     }
   }
 }
@@ -1526,15 +1560,17 @@ function destroyRoomAndMedia(room: WatchRoomServerState) {
   schedulePersistRooms();
 }
 
-function removeClientFromCurrentRoom(client: ConnectedClient) {
+function removeClientFromCurrentRoom(client: ConnectedClient, options?: { onlyIfSocketId?: string }) {
   if (!client.roomId) return;
   const room = rooms.get(client.roomId);
   const oldRoomId = client.roomId;
   client.roomId = null;
+  clearPendingRoomLeave(oldRoomId, client.uid);
   if (!room) return;
 
+  const targetSocketId = options?.onlyIfSocketId || client.socketId;
   const prevLen = room.participants.length;
-  room.participants = room.participants.filter((p) => p.socketId !== client.socketId);
+  room.participants = room.participants.filter((p) => p.socketId !== targetSocketId);
   if (room.participants.length === prevLen) return;
 
   const now = Date.now();
@@ -1556,15 +1592,40 @@ function removeClientFromCurrentRoom(client: ConnectedClient) {
       isPlaying: false,
       updatedAt: now,
     };
-  } else if (!room.participants.some((p) => p.isHost)) {
-    room.participants[0].isHost = true;
-    room.hostUid = room.participants[0].uid;
-    room.hostName = room.participants[0].displayName;
   }
+  // Never overwrite room.hostUid or promote another participant to host:
+  // the original creator keeps host ownership and regains it automatically on rejoin.
 
   schedulePersistRooms();
   broadcastRoomState(oldRoomId);
   broadcastRoomsList();
+}
+
+function scheduleClientLeaveFromCurrentRoom(client: ConnectedClient) {
+  if (!client.roomId) return;
+  const roomId = client.roomId;
+  const uid = client.uid;
+  const disconnectedSocketId = client.socketId;
+  clearPendingRoomLeave(roomId, uid);
+
+  const timer = setTimeout(() => {
+    pendingRoomLeaves.delete(pendingLeaveKey(roomId, uid));
+    const room = rooms.get(roomId);
+    if (!room) return;
+    const participant = room.participants.find((p) => p.uid === uid && p.socketId === disconnectedSocketId);
+    if (!participant) {
+      // User already reconnected with a newer socket or explicitly left
+      return;
+    }
+    const stubClient: ConnectedClient = {
+      ...client,
+      roomId,
+      socketId: disconnectedSocketId,
+    };
+    removeClientFromCurrentRoom(stubClient, { onlyIfSocketId: disconnectedSocketId });
+  }, ROOM_LEAVE_GRACE_MS);
+
+  pendingRoomLeaves.set(pendingLeaveKey(roomId, uid), timer);
 }
 
 function sweepExpiredRooms() {
@@ -2074,8 +2135,9 @@ async function startServer() {
     });
   });
 
-  app.get('/api/together/rooms', requireAuth, (_req, res) => {
-    res.json({ rooms: getSortedRoomSummaries(), serverTime: Date.now() });
+  app.get('/api/together/rooms', requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    res.json({ rooms: getSortedRoomSummaries(uid), serverTime: Date.now() });
   });
 
   app.post('/api/together/rooms', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -2194,7 +2256,7 @@ async function startServer() {
     res.json({ room: serializeRoomFull(room), serverTime: Date.now() });
   });
 
-  app.get('/api/together/rooms/:codeOrId', requireAuth, (req, res) => {
+  app.get('/api/together/rooms/:codeOrId', requireAuth, (req: AuthenticatedRequest, res) => {
     const key = String(req.params.codeOrId || '').trim();
     if (!key) {
       res.status(400).json({ error: 'Room code or ID is required.' });
@@ -2207,7 +2269,94 @@ async function startServer() {
       res.status(404).json({ error: 'Watch party not found.' });
       return;
     }
+    const uid = req.authUser?.uid || '';
+    if (key.toUpperCase() !== room.code.toUpperCase() && !isRoomVisibleToUser(room, uid)) {
+      res.status(403).json({ error: 'This watch party is private. Enter the room code or ask the host for an invite.' });
+      return;
+    }
     res.json({ room: serializeRoomSummary(room), serverTime: Date.now() });
+  });
+
+  // Safe range-streaming proxy for PUBLIC Google Drive video files (prevents blank Google logo iframe)
+  app.get('/api/together/drive-stream/:fileId', async (req, res) => {
+    const fileId = String(req.params.fileId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{15,80}$/.test(fileId)) {
+      res.status(400).json({ error: 'Invalid Google Drive file ID.' });
+      return;
+    }
+    const upstreamHeaders: Record<string, string> = {
+      'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36',
+    };
+    if (typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range)) {
+      upstreamHeaders.Range = req.headers.range;
+    }
+
+    const candidates = [
+      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`,
+      `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}`,
+    ];
+
+    let upstream: Response | null = null;
+    for (const url of candidates) {
+      try {
+        const resp = await fetch(url, { headers: upstreamHeaders, redirect: 'follow' });
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (resp.ok && (ct.startsWith('video/') || ct.includes('octet-stream'))) {
+          upstream = resp;
+          break;
+        }
+        // Cancel unused body to avoid leaking sockets
+        void resp.body?.cancel().catch(() => undefined);
+      } catch {
+        // try next candidate
+      }
+    }
+
+    if (!upstream || !upstream.body) {
+      res.status(403).json({
+        error:
+          'Google Drive did not return a playable video stream. Make sure sharing is set to "Anyone with the link — Viewer" and the file is a direct MP4/WebM video.',
+      });
+      return;
+    }
+
+    const statusCode = upstream.status === 206 ? 206 : 200;
+    const rawCt = upstream.headers.get('content-type') || 'video/mp4';
+    res.status(statusCode);
+    res.setHeader('Content-Type', rawCt.includes('octet-stream') ? 'video/mp4' : rawCt);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+
+    const reader = upstream.body.getReader();
+    const abort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    req.on('close', abort);
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (res.writableEnded) {
+          abort();
+          break;
+        }
+        if (value) {
+          if (!res.write(Buffer.from(value))) {
+            await new Promise<void>((resolve) => res.once('drain', resolve));
+          }
+        }
+      }
+    } catch {
+      // client disconnected mid-stream
+    } finally {
+      req.off('close', abort);
+      if (!res.writableEnded) res.end();
+    }
   });
 
   // Upload any chat attachment or post image up to 50MB
@@ -2801,7 +2950,7 @@ export class ErrorOverlay {}
         });
         sendJson(ws, {
           type: 'rooms:list',
-          rooms: getSortedRoomSummaries(),
+          rooms: getSortedRoomSummaries(verified.uid),
           serverTime: Date.now(),
         });
         sendJson(ws, {
@@ -2971,22 +3120,41 @@ export class ErrorOverlay {}
         }
 
         const now = Date.now();
+        clearPendingRoomLeave(room.id, client.uid);
         client.roomId = room.id;
         room.emptySince = null;
         room.lastActivityAt = now;
-        const alreadyIn = room.participants.find((p) => p.socketId === client.socketId);
-        if (!alreadyIn) {
-          const isHost = room.participants.length === 0 || room.hostUid === client.uid;
-          if (isHost && room.participants.length === 0) {
-            room.hostUid = client.uid;
-            room.hostName = client.displayName;
+
+        // If user entered by exact code or joined, grant them visibility to rejoin this private room
+        if (room.hostUid !== client.uid && !room.invitedUids.includes(client.uid)) {
+          room.invitedUids = Array.from(new Set([...room.invitedUids, client.uid])).slice(0, 60);
+        }
+
+        const existingBySocket = room.participants.find((p) => p.socketId === client.socketId);
+        const existingByUid = room.participants.find((p) => p.uid === client.uid);
+        const isOriginalHost = room.hostUid === client.uid;
+
+        if (existingBySocket) {
+          existingBySocket.displayName = client.displayName;
+          existingBySocket.username = client.username;
+          existingBySocket.isHost = isOriginalHost;
+        } else if (existingByUid) {
+          // Silent reconnect / socket swap: keep participant in-place without fake left/joined spam
+          existingByUid.socketId = client.socketId;
+          existingByUid.displayName = client.displayName;
+          existingByUid.username = client.username;
+          existingByUid.isHost = isOriginalHost;
+        } else {
+          // Ensure host flag strictly matches original room creator
+          for (const p of room.participants) {
+            p.isHost = p.uid === room.hostUid;
           }
           room.participants.push({
             socketId: client.socketId,
             uid: client.uid,
             displayName: client.displayName,
             username: client.username,
-            isHost,
+            isHost: isOriginalHost,
             isSharingScreen: false,
             isMicOn: false,
             joinedAt: now,
@@ -3209,6 +3377,41 @@ export class ErrorOverlay {}
         return;
       }
 
+      if (type === 'room:clear_media') {
+        const roomId = typeof data.roomId === 'string' ? data.roomId : client.roomId;
+        if (!roomId) return;
+        const room = rooms.get(roomId);
+        if (!room || !canControlRoom(room, client)) return;
+
+        const prevUrl = room.mediaUrl;
+        const now = Date.now();
+        room.mediaUrl = '';
+        room.mediaTitle = 'No video selected';
+        room.lastActivityAt = now;
+        room.playback = {
+          isPlaying: false,
+          currentTime: 0,
+          playbackRate: 1,
+          updatedAt: now,
+          updatedBy: client.uid,
+        };
+        appendRoomMessage(room, {
+          id: `sys-${now}-${crypto.randomBytes(3).toString('hex')}`,
+          senderUid: client.uid,
+          senderName: client.displayName,
+          type: 'system',
+          text: 'removed the current video',
+          createdAt: now,
+        });
+        if (prevUrl) {
+          cleanupOrphanedRoomMedia(prevUrl);
+        }
+        schedulePersistRooms();
+        broadcastRoomState(roomId);
+        broadcastRoomsList();
+        return;
+      }
+
       if (type === 'room:queue_add') {
         const roomId = typeof data.roomId === 'string' ? data.roomId : client.roomId;
         if (!roomId) return;
@@ -3389,6 +3592,7 @@ export class ErrorOverlay {}
         }
         schedulePersistRooms();
         broadcastRoomState(roomId);
+        broadcastRoomsList();
         return;
       }
 
@@ -4103,7 +4307,7 @@ export class ErrorOverlay {}
     });
 
     ws.on('close', () => {
-      removeClientFromCurrentRoom(client);
+      scheduleClientLeaveFromCurrentRoom(client);
       removeClientFromCurrentGame(client);
       cleanupDirectCallsForSocket(client);
       clients.delete(socketId);

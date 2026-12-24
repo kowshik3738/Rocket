@@ -41,6 +41,7 @@ import {
   OperationType,
   usernameToAuthEmail,
 } from './firebase';
+import { resolveMediaUrl } from './config';
 import { notifyServerOfMessage, showWebNotification, unregisterPushNotifications } from './push';
 import {
   AccountPrivacy,
@@ -149,8 +150,16 @@ const DEFAULT_LOCAL_PREFS: LocalPrefs = {
 const ALLOWED_REACTION_EMOJIS = new Set(['❤️', '👍', '😂', '😮', '😢', '🔥']);
 const ALLOWED_PROFILE_PHOTO_RE =
   /^(https:\/\/res\.cloudinary\.com\/cmpoe94k\/image\/upload\/[A-Za-z0-9_-][A-Za-z0-9_.-]*(\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*|https:\/\/rocket-media-api\.kkowshikreddy19\.workers\.dev\/media\/profile\/[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+)$/;
-const ALLOWED_STORY_IMAGE_RE =
-  /^(https:\/\/res\.cloudinary\.com\/cmpoe94k\/image\/upload\/.*|https:\/\/rocket-media-api\.kkowshikreddy19\.workers\.dev\/media\/.*)$/;
+const PRESENCE_HEARTBEAT_MS = 35_000;
+const PRESENCE_ONLINE_TTL_MS = 90_000;
+
+interface PresenceEntry {
+  state: 'online' | 'offline';
+  lastSeen: number;
+}
+
+const ALLOWED_STORY_MEDIA_RE =
+  /^(https:\/\/res\.cloudinary\.com\/cmpoe94k\/(image|video)\/upload\/.*|https:\/\/rocket-media-api\.kkowshikreddy19\.workers\.dev\/media\/.*|https:\/\/[^/]+\/api\/chats\/files\/[a-f0-9-]{36}(\?.*)?|\/api\/chats\/files\/[a-f0-9-]{36}(\?.*)?)$/;
 
 function tsToMillis(val: unknown): number {
   if (!val) return 0;
@@ -234,7 +243,8 @@ function saveLocalPrefs(uid: string, prefs: LocalPrefs) {
 }
 
 function mapStoryDoc(id: string, data: Record<string, unknown>, viewedSet: Set<string>): Story {
-  const type = data.type === 'image' || data.type === 'video' ? 'image' : 'text';
+  const type: Story['type'] =
+    data.type === 'video' ? 'video' : data.type === 'image' ? 'image' : 'text';
   const rawTheme = String(data.backgroundColor || data.theme || 'neon');
   const theme = (['classic', 'modern', 'neon', 'mono'].includes(rawTheme)
     ? rawTheme
@@ -427,7 +437,13 @@ interface RocketContextValue {
   toggleLikePost: (postId: string) => void;
   addComment: (postId: string, text: string) => void;
   toggleSavePost: (postId: string) => void;
-  createStory: (text: string, theme: StoryTheme, tier: StoryTier, mediaUrl?: string | null) => void;
+  createStory: (
+    text: string,
+    theme: StoryTheme,
+    tier: StoryTier,
+    mediaUrl?: string | null,
+    mediaType?: 'image' | 'video',
+  ) => void;
   deleteStory: (storyId: string) => void;
   markStoryViewed: (storyId: string) => void;
   subscribeStoryViewers: (
@@ -479,7 +495,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   const [localPrefs, setLocalPrefs] = useState<LocalPrefs>(() => loadLocalPrefs(null));
 
   const [rawUsers, setRawUsers] = useState<Record<string, UserProfile>>({});
-  const [presenceMap, setPresenceMap] = useState<Record<string, boolean>>({});
+  const [presenceMap, setPresenceMap] = useState<Record<string, PresenceEntry>>({});
+  const [presenceNow, setPresenceNow] = useState<number>(() => Date.now());
   const [closeFriendIds, setCloseFriendIds] = useState<string[]>([]);
   const [hiddenFromIds, setHiddenFromIds] = useState<string[]>([]);
   const [remoteChatPrefs, setRemoteChatPrefs] = useState<Record<string, ChatPref>>({});
@@ -765,16 +782,22 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       ),
     );
 
-    // Presence
+    // Presence with real lastSeen timestamp (never blindly trusts stale state='online')
     unsubs.push(
       onSnapshot(
         query(collection(db, 'userPresence'), limit(200)),
         (snap) => {
-          const map: Record<string, boolean> = {};
+          const map: Record<string, PresenceEntry> = {};
           snap.forEach((docSnap) => {
-            map[docSnap.id] = docSnap.data().state === 'online';
+            const d = docSnap.data();
+            const lastSeen = tsToMillis(d.lastSeen) || tsToMillis(d.updatedAt);
+            map[docSnap.id] = {
+              state: d.state === 'online' ? 'online' : 'offline',
+              lastSeen,
+            };
           });
           setPresenceMap(map);
+          setPresenceNow(Date.now());
         },
         () => undefined,
       ),
@@ -1160,6 +1183,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     const chatKey = `${activeChatIsGroup ? 'g' : 'd'}:${activeChatId}`;
     const msgsPath = `${parentCol}/${activeChatId}/messages`;
     let initialLoadDone = false;
+    let latestSnapshotList: ChatMessage[] = [];
 
     const msgsQuery = query(
       collection(db, parentCol, activeChatId, 'messages'),
@@ -1198,6 +1222,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           initialLoadDone = true;
         }
 
+        latestSnapshotList = list;
         setMessagesByChat((prev) => ({ ...prev, [chatKey]: list }));
 
         // Track receipt state for latest message on this chat (skip call logs so ticks only apply to real messages)
@@ -1258,6 +1283,24 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     const onVisibility = () => {
       if (document.visibilityState === 'visible' && !activeChatIsGroup) {
         setUnreadCountByChat((prev) => (prev[activeChatId] ? { ...prev, [activeChatId]: 0 } : prev));
+        const currentList = latestSnapshotList;
+        for (const msg of currentList) {
+          if (msg.senderId === signedInUid) continue;
+          const needDelivered = !msg.callLog && !msg.deliveredAt && !markedDeliveredIdsRef.current.has(msg.id);
+          const needSeen = !msg.seenAt && !markedSeenIdsRef.current.has(msg.id);
+          if (!needDelivered && !needSeen) continue;
+          if (needDelivered) markedDeliveredIdsRef.current.add(msg.id);
+          if (needSeen) markedSeenIdsRef.current.add(msg.id);
+          const patch: Record<string, unknown> = {};
+          if (needDelivered) patch.deliveredAt = serverTimestamp();
+          if (needSeen) patch.seenAt = serverTimestamp();
+          void updateDoc(doc(db, 'conversations', activeChatId, 'messages', msg.id), patch).catch(
+            () => {
+              if (needDelivered) markedDeliveredIdsRef.current.delete(msg.id);
+              if (needSeen) markedSeenIdsRef.current.delete(msg.id);
+            },
+          );
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -1338,7 +1381,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
                 seen: Boolean(d.seenAt),
               };
             }
-            if (d.recipientId !== signedInUid) return;
+            // Check senderId !== signedInUid so older docs missing recipientId still receive delivered ticks & unread counts
+            if (d.senderId === signedInUid) return;
             if (!d.seenAt) {
               unread += 1;
             }
@@ -1395,18 +1439,78 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     }
   }, [authReady, signedInUid, convsAsA, convsAsB, rawGroups, showToast]);
 
-  // Users merged with live presence
+  // Heartbeat current user presence while visible; flip offline immediately when hidden/closing
+  useEffect(() => {
+    if (!authReady || !signedInUid) return;
+    const uid = signedInUid;
+
+    const writePresence = (state: 'online' | 'offline') => {
+      void setDoc(
+        doc(db, 'userPresence', uid),
+        {
+          uid,
+          state,
+          lastSeen: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      ).catch(() => undefined);
+    };
+
+    const tick = () => {
+      setPresenceNow(Date.now());
+      if (document.visibilityState === 'visible') {
+        writePresence('online');
+      }
+    };
+
+    writePresence(document.visibilityState === 'visible' ? 'online' : 'offline');
+    const interval = window.setInterval(tick, PRESENCE_HEARTBEAT_MS);
+    const stalenessTimer = window.setInterval(() => setPresenceNow(Date.now()), 15_000);
+
+    const onVisibility = () => {
+      writePresence(document.visibilityState === 'visible' ? 'online' : 'offline');
+      setPresenceNow(Date.now());
+    };
+    const onOffline = () => writePresence('offline');
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onOffline);
+    window.addEventListener('beforeunload', onOffline);
+
+    return () => {
+      window.clearInterval(interval);
+      window.clearInterval(stalenessTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onOffline);
+      window.removeEventListener('beforeunload', onOffline);
+    };
+  }, [authReady, signedInUid]);
+
+  // Users merged with live presence (only truly online if state==='online' AND heartbeat < 90s old)
   const users = useMemo<Record<string, UserProfile>>(() => {
     const out: Record<string, UserProfile> = {};
     for (const [uid, profile] of Object.entries(rawUsers)) {
+      const entry = presenceMap[uid];
+      const lastSeen = entry?.lastSeen || null;
+      const isFreshOnline =
+        uid === signedInUid
+          ? true
+          : Boolean(
+              entry &&
+                entry.state === 'online' &&
+                lastSeen &&
+                presenceNow - lastSeen < PRESENCE_ONLINE_TTL_MS,
+            );
       out[uid] = {
         ...profile,
-        online: Boolean(presenceMap[uid]),
+        online: isFreshOnline,
+        lastSeen,
       };
     }
     usersRef.current = out;
     return out;
-  }, [rawUsers, presenceMap]);
+  }, [rawUsers, presenceMap, presenceNow, signedInUid]);
 
   // Merged chatPrefs (remote /chatPreferences + local deleted state)
   const chatPrefs = useMemo<Record<string, ChatPref>>(() => {
@@ -1867,21 +1971,26 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         updateLocalPrefs(signedInUid, { ...localPrefs, savedPostIds: nextSaved });
       },
 
-      createStory: (text, theme, tier, mediaUrl = null) => {
+      createStory: (text, theme, tier, mediaUrl = null, mediaType) => {
         if (!signedInUid) return;
         const uid = signedInUid;
         const cleanText = text.trim().slice(0, 1000);
-        const httpsMedia = toHttpsUrl(mediaUrl);
+        const rawMedia = mediaUrl ? mediaUrl.trim() : null;
+        const safeMedia = rawMedia ? toHttpsUrl(resolveMediaUrl(rawMedia)) : null;
 
-        if (httpsMedia && !ALLOWED_STORY_IMAGE_RE.test(httpsMedia)) {
-          showToast('Image stories on Rocket require a Cloudinary or Rocket media URL. Try a text story.');
+        if (rawMedia && (!safeMedia || !ALLOWED_STORY_MEDIA_RE.test(safeMedia))) {
+          showToast('Story media must be uploaded from Rocket or a supported HTTPS media URL.');
           return;
         }
-        if (!cleanText && !httpsMedia) return;
+        if (!cleanText && !safeMedia) return;
 
         const id = makeDocId('story');
         const expiresAt = Timestamp.fromMillis(Date.now() + 24 * 60 * 60 * 1000);
-        const isImage = Boolean(httpsMedia);
+        const storyType: 'text' | 'image' | 'video' = safeMedia
+          ? mediaType === 'video'
+            ? 'video'
+            : 'image'
+          : 'text';
         const allowedViewers = (
           tier === 'closeFriends' ? closeFriendIds : friendIds
         ).filter((fid) => fid !== uid && !hiddenFromIds.includes(fid)).slice(0, 500);
@@ -1889,12 +1998,12 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         const batch = writeBatch(db);
         batch.set(doc(db, 'stories', id), {
           authorUid: uid,
-          type: isImage ? 'image' : 'text',
+          type: storyType,
           tier,
           selectedIds: null,
-          mediaUrl: isImage ? httpsMedia : null,
-          text: isImage ? null : cleanText,
-          backgroundColor: isImage ? null : theme,
+          mediaUrl: safeMedia || null,
+          text: cleanText || null,
+          backgroundColor: safeMedia ? null : theme,
           createdAt: serverTimestamp(),
           expiresAt,
         });
@@ -1903,12 +2012,18 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           expiresAt,
           allowedViewers,
           tier,
-          type: isImage ? 'image' : 'text',
+          type: storyType,
         });
 
         void batch
           .commit()
-          .then(() => showToast('Story added to your orbit'))
+          .then(() =>
+            showToast(
+              tier === 'closeFriends'
+                ? 'Shared with Close Friends ★'
+                : 'Story added to your orbit',
+            ),
+          )
           .catch((error) => handleFirestoreError(error, OperationType.CREATE, `stories/${id}`));
       },
 

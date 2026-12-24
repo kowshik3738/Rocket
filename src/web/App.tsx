@@ -78,7 +78,8 @@ function RocketShell() {
   }, [signedIn, currentUser.uid]);
 
   const hideBottomBar =
-    activeTab === 'chats' && !showFriends && !viewingUserUid && chatThreadOpen;
+    (activeTab === 'chats' && !showFriends && !viewingUserUid && chatThreadOpen) ||
+    (activeTab === 'together' && !showFriends && !viewingUserUid && Boolean(activeRoom || activeGame));
 
   // If a user joins a watch party or game via deep link or invite, open the Together tab automatically
   useEffect(() => {

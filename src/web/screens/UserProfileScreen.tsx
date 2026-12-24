@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { resolveMediaUrl } from '../config';
 import { useRocket } from '../store';
+import { formatLastSeen } from '../types';
 import { PostCard } from '../components/PostCard';
 import { InteractiveProfileAvatar } from '../components/ProfileMediaModals';
 
@@ -205,8 +206,11 @@ export function UserProfileScreen({
                         ? 'Private'
                         : 'Public'}
               </div>
-              <div className="text-xs font-medium" style={{ color: 'var(--rk-text-secondary)' }}>
-                {user.online ? 'Online now' : 'Offline'}
+              <div
+                className="text-xs font-medium"
+                style={{ color: user.online ? 'var(--rk-success)' : 'var(--rk-text-secondary)' }}
+              >
+                {user.online ? 'Online' : formatLastSeen(user.lastSeen)}
               </div>
             </div>
           </div>

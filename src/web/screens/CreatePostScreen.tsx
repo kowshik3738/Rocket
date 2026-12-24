@@ -1,7 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { ImagePlus, Link2, Trash2, Users, X } from 'lucide-react';
-import { apiUrl, resolveMediaUrl } from '../config';
-import { getIdTokenOrNull } from '../firebase';
+import { uploadMediaFile } from '../media-upload';
 import { useRocket } from '../store';
 import { RocketAvatar } from '../components/ui';
 
@@ -15,6 +14,7 @@ export function CreatePostScreen({ onDone }: { onDone: () => void }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const canPublish = (text.trim().length > 0 || imageUrl !== null) && !uploadingPhoto;
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -25,44 +25,20 @@ export function CreatePostScreen({ onDone }: { onDone: () => void }) {
       return;
     }
     setUploadingPhoto(true);
+    setUploadProgress(0);
     setError('');
     try {
-      const token = await getIdTokenOrNull();
-      if (!token) {
-        throw new Error('Please sign in to upload photos.');
-      }
-      const res = await fetch(apiUrl('/api/chats/upload'), {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': file.type || 'application/octet-stream',
-          'X-File-Name': encodeURIComponent(file.name),
-        },
-        body: file,
+      const uploaded = await uploadMediaFile(file, {
+        compressImage: true,
+        maxBytes: 25 * 1024 * 1024,
+        onProgress: (pct) => setUploadProgress(pct),
       });
-      const ctype = (res.headers.get('content-type') || '').toLowerCase();
-      if (!res.ok) {
-        let msg = `Failed to upload image (HTTP ${res.status}).`;
-        if (ctype.includes('application/json')) {
-          try {
-            const errBody = (await res.json()) as { error?: string };
-            if (errBody.error) msg = errBody.error;
-          } catch {
-            // ignore non-JSON error
-          }
-        }
-        throw new Error(msg);
-      }
-      if (!ctype.includes('application/json')) {
-        throw new Error('Upload server returned an HTML page instead of JSON. Check VITE_SERVER_URL in the APK.');
-      }
-      const data = (await res.json()) as { url?: string };
-      if (!data.url) throw new Error('Invalid upload response.');
-      setImageUrl(resolveMediaUrl(data.url));
+      setImageUrl(uploaded.url);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to upload image.');
     } finally {
       setUploadingPhoto(false);
+      setUploadProgress(0);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -233,10 +209,10 @@ export function CreatePostScreen({ onDone }: { onDone: () => void }) {
                   <ImagePlus size={20} style={{ color: 'var(--rk-accent)' }} />
                 </div>
                 <div className="text-sm font-bold" style={{ color: 'var(--rk-text)' }}>
-                  Photo Library
+                  {uploadingPhoto ? `Uploading ${uploadProgress}%...` : 'Photo Library'}
                 </div>
                 <div className="text-xs" style={{ color: 'var(--rk-text-muted)' }}>
-                  Upload from device
+                  {uploadingPhoto ? 'Please wait...' : 'Upload from device'}
                 </div>
               </button>
 

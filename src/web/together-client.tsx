@@ -94,6 +94,7 @@ interface TogetherContextValue {
   sendPlayback: (action: 'play' | 'pause' | 'seek' | 'rate' | 'sync_request', opts?: { currentTime?: number; playbackRate?: number }) => void;
   updateRoomSettings: (controllerMode: ControllerMode) => void;
   switchRoomSource: (sourceType: WatchSourceType, mediaUrl: string, mediaTitle: string) => void;
+  clearRoomMedia: () => void;
   addToQueue: (title: string, sourceType: WatchSourceType, mediaUrl: string) => void;
   playQueueItem: (itemId: string) => void;
   removeQueueItem: (itemId: string) => void;
@@ -212,6 +213,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const [isIncomingSilenced, setIsIncomingSilenced] = useState(false);
   const [isIncomingCallExpanded, setIsIncomingCallExpanded] = useState(false);
   const [callAudioRoute, setCallAudioRoute] = useState<CallAudioRoute>('earpiece');
+  const callAudioRouteRef = useRef<CallAudioRoute>('earpiece');
+  callAudioRouteRef.current = callAudioRoute;
   const [availableCallAudioRoutes, setAvailableCallAudioRoutes] = useState<CallAudioRoute[]>([
     'earpiece',
     'speaker',
@@ -1101,6 +1104,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
                 ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
                 : prev,
             );
+            // Re-assert native audio route after WebRTC opens the audio track so Chromium doesn't override earpiece/speaker
+            if (isNativeCallAudioRoutingSupported()) {
+              window.setTimeout(() => applyNativeCallAudioRoute(callAudioRouteRef.current), 250);
+              window.setTimeout(() => applyNativeCallAudioRoute(callAudioRouteRef.current), 950);
+            }
           };
 
           const markConnected = () => {
@@ -1113,6 +1121,10 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
                 ? { ...prev, status: 'connected', connectedAt: prev.connectedAt || Date.now() }
                 : prev,
             );
+            if (isNativeCallAudioRoutingSupported()) {
+              window.setTimeout(() => applyNativeCallAudioRoute(callAudioRouteRef.current), 250);
+              window.setTimeout(() => applyNativeCallAudioRoute(callAudioRouteRef.current), 950);
+            }
           };
 
           const handleIceFailure = () => {
@@ -1902,6 +1914,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           sourceType,
           mediaUrl,
           mediaTitle,
+        });
+      },
+      clearRoomMedia: () => {
+        if (!activeRoomIdRef.current) return;
+        sendWs({
+          type: 'room:clear_media',
+          roomId: activeRoomIdRef.current,
         });
       },
       addToQueue: (title, sourceType, mediaUrl) => {
