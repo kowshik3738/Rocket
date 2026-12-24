@@ -328,9 +328,12 @@ function endDirectCall(
         call.callerUid < call.calleeUid
           ? `${call.callerUid}_${call.calleeUid}`
           : `${call.calleeUid}_${call.callerUid}`;
+      const hideMissed = isPushContentHiddenForUser(call.calleeUid);
       void sendFcmToUsers([call.calleeUid], {
-        title: call.callerName,
-        body: `Missed ${call.kind === 'video' ? 'video' : 'voice'} call`,
+        title: hideMissed ? 'Rocket' : call.callerName,
+        body: hideMissed
+          ? 'Content hidden'
+          : `Missed ${call.kind === 'video' ? 'video' : 'voice'} call`,
         channelId: 'calls',
         tag: `missed_${call.id}`,
         priority: 'HIGH',
@@ -341,8 +344,9 @@ function endDirectCall(
           callId: call.id,
           kind: call.kind,
           callerUid: call.callerUid,
-          callerName: call.callerName,
+          callerName: hideMissed ? 'Rocket' : call.callerName,
           chatId: convId,
+          ...(hideMissed ? { hidden: '1' } : {}),
         },
       });
     }
@@ -859,6 +863,36 @@ function persistPushTokens() {
 }
 
 loadPushTokens();
+
+const PUSH_PREFS_PATH = path.join(PUSH_DATA_DIR, 'prefs.json');
+const userPushHideContent = new Map<string, boolean>();
+
+function loadPushPrefs() {
+  try {
+    if (!fs.existsSync(PUSH_PREFS_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(PUSH_PREFS_PATH, 'utf8')) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object') return;
+    for (const [uid, val] of Object.entries(raw)) {
+      if (val === true) userPushHideContent.set(uid, true);
+    }
+  } catch {
+    // ignore corrupt push prefs
+  }
+}
+
+function persistPushPrefs() {
+  const obj: Record<string, boolean> = {};
+  for (const [uid, val] of userPushHideContent.entries()) {
+    if (val) obj[uid] = true;
+  }
+  writeJsonAtomic(PUSH_PREFS_PATH, obj);
+}
+
+function isPushContentHiddenForUser(uid: string): boolean {
+  return Boolean(userPushHideContent.get(uid));
+}
+
+loadPushPrefs();
 
 function upsertPushToken(
   uid: string,
@@ -2544,6 +2578,105 @@ async function startServer() {
     return null;
   }
 
+  function extractGoogleDriveResourceKey(input: string): string | null {
+    const clean = input.trim();
+    if (!clean) return null;
+    try {
+      const url = new URL(clean);
+      const rk = url.searchParams.get('resourcekey') || url.searchParams.get('resourceKey');
+      if (rk && /^[a-zA-Z0-9_-]{4,120}$/.test(rk)) return rk;
+    } catch {
+      const m = clean.match(/[?&]resourcekey=([a-zA-Z0-9_-]{4,120})/i);
+      if (m) return m[1];
+    }
+    return null;
+  }
+
+  function isRealDrivePrivateHtml(html: string): boolean {
+    // Avoid false positives from generic "ServiceLogin" / "request access" strings embedded in Google JS bundles.
+    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = (titleMatch ? titleMatch[1] : '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (
+      title.includes('access denied') ||
+      title.includes('you need access') ||
+      title.includes('request access') ||
+      title.includes('sign in')
+    ) {
+      return true;
+    }
+    const lower = html.toLowerCase();
+    if (lower.includes('<h1') && (lower.includes('>you need access<') || lower.includes('>access denied<'))) {
+      return true;
+    }
+    if (lower.includes('name="email"') && lower.includes('identifierid')) {
+      return true;
+    }
+    return false;
+  }
+
+  async function tryResolveDriveViaGetVideoInfo(
+    fileId: string,
+    resourceKey: string | null,
+    cookieJar: Map<string, string>,
+  ): Promise<({ ok: true } & CachedDriveSource) | null> {
+    const infoUrls = [
+      `https://drive.google.com/get_video_info?docid=${encodeURIComponent(fileId)}${resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : ''}`,
+      `https://docs.google.com/get_video_info?docid=${encodeURIComponent(fileId)}${resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : ''}`,
+    ];
+    for (const infoUrl of infoUrls) {
+      try {
+        const res = await followGoogleDriveRequest(infoUrl, cookieJar);
+        if (!res || !res.response.ok) {
+          void res?.response.body?.cancel().catch(() => undefined);
+          continue;
+        }
+        const text = await readBoundedText(res.response, 256 * 1024);
+        const params = new URLSearchParams(text);
+        if (params.get('status') !== 'ok') continue;
+        const rawMap = params.get('fmt_stream_map') || '';
+        const title = params.get('title') || `${fileId}.mp4`;
+        if (!rawMap) continue;
+        // Prefer highest compatible MP4 itag: 37 (1080p), 22 (720p), 59 (480p), 18 (360p)
+        const preferred = ['37', '22', '59', '18'];
+        const found = new Map<string, string>();
+        for (const pair of rawMap.split(',')) {
+          const pipe = pair.indexOf('|');
+          if (pipe <= 0) continue;
+          const itag = pair.slice(0, pipe).trim();
+          const streamUrl = pair.slice(pipe + 1).trim();
+          if (streamUrl && isAllowedGoogleHost(streamUrl)) {
+            found.set(itag, streamUrl);
+          }
+        }
+        let bestUrl = '';
+        for (const itag of preferred) {
+          const u = found.get(itag);
+          if (u) {
+            bestUrl = u;
+            break;
+          }
+        }
+        if (!bestUrl && found.size > 0) {
+          bestUrl = Array.from(found.values())[0];
+        }
+        if (bestUrl) {
+          return {
+            ok: true,
+            url: bestUrl,
+            cookieHeader: serializeCookies(cookieJar),
+            contentType: 'video/mp4',
+            fileName: title.toLowerCase().endsWith('.mp4') ? title : `${title}.mp4`,
+            contentLength: null,
+            resolvedAt: Date.now(),
+          };
+        }
+      } catch {
+        // try next endpoint
+      }
+    }
+    return null;
+  }
+
   async function followGoogleDriveRequest(
     startUrl: string,
     cookieJar: Map<string, string>,
@@ -2555,7 +2688,8 @@ async function startServer() {
       const cookieHeader = serializeCookies(cookieJar);
       const headers: Record<string, string> = {
         'User-Agent': DRIVE_UA,
-        Accept: '*/*',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
         ...(extraHeaders || {}),
       };
       if (cookieHeader) headers.Cookie = cookieHeader;
@@ -2664,26 +2798,42 @@ async function startServer() {
       return url.toString();
     }
 
+    // 4. Legacy confirm= token link inside HTML
+    const legacyConfirmMatch = html.match(/confirm=([a-zA-Z0-9_-]{1,24})/i);
+    if (legacyConfirmMatch && legacyConfirmMatch[1].toLowerCase() !== 't') {
+      const url = new URL('https://drive.google.com/uc');
+      url.searchParams.set('export', 'download');
+      url.searchParams.set('id', fileId);
+      url.searchParams.set('confirm', legacyConfirmMatch[1]);
+      return url.toString();
+    }
+
     return null;
   }
 
   async function resolveGoogleDriveDownload(
     fileId: string,
-    opts?: { forceRefresh?: boolean },
+    opts?: { forceRefresh?: boolean; resourceKey?: string | null },
   ): Promise<({ ok: true } & CachedDriveSource) | DriveResolveError> {
-    const cached = driveSourceCache.get(fileId);
+    const rk = opts?.resourceKey || null;
+    const cacheKey = rk ? `${fileId}:${rk}` : fileId;
+    const cached = driveSourceCache.get(cacheKey);
     if (!opts?.forceRefresh && cached && Date.now() - cached.resolvedAt < DRIVE_CACHE_TTL_MS) {
       return { ok: true, ...cached };
     }
 
+    const rkSuffix = rk ? `&resourcekey=${encodeURIComponent(rk)}` : '';
     const entryUrls = [
-      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`,
-      `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}`,
-      `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`,
+      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t&authuser=0${rkSuffix}`,
+      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t${rkSuffix}`,
+      `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}${rkSuffix}`,
+      `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}${rkSuffix}`,
     ];
 
     let sawQuota = false;
-    let sawPrivate = false;
+    let sawPrivateRedirect = false;
+    let sawPrivateHtml = false;
+    const fallbackCookieJar = new Map<string, string>();
 
     for (const startUrl of entryUrls) {
       const cookieJar = new Map<string, string>();
@@ -2692,7 +2842,7 @@ async function startServer() {
         if (!first) continue;
 
         if (first.finalUrl.includes('accounts.google.com')) {
-          sawPrivate = true;
+          sawPrivateRedirect = true;
           continue;
         }
 
@@ -2708,7 +2858,7 @@ async function startServer() {
             resolvedAt: Date.now(),
           };
           void first.response.body?.cancel().catch(() => undefined);
-          driveSourceCache.set(fileId, entry);
+          driveSourceCache.set(cacheKey, entry);
           return { ok: true, ...entry };
         }
 
@@ -2719,16 +2869,15 @@ async function startServer() {
             sawQuota = true;
             break;
           }
-          if (lower.includes('you need access') || lower.includes('request access') || lower.includes('accounts.google.com/servicelogin')) {
-            sawPrivate = true;
-            continue;
-          }
           const confirmUrl = extractDriveConfirmUrl(html, first.finalUrl, fileId);
           if (confirmUrl) {
-            const second = await followGoogleDriveRequest(confirmUrl, cookieJar);
+            const finalConfirmUrl = rk && !confirmUrl.includes('resourcekey=')
+              ? `${confirmUrl}${confirmUrl.includes('?') ? '&' : '?'}resourcekey=${encodeURIComponent(rk)}`
+              : confirmUrl;
+            const second = await followGoogleDriveRequest(finalConfirmUrl, cookieJar);
             if (!second) continue;
             if (second.finalUrl.includes('accounts.google.com')) {
-              sawPrivate = true;
+              sawPrivateRedirect = true;
               continue;
             }
             const secondCt = (second.response.headers.get('content-type') || '').toLowerCase();
@@ -2744,16 +2893,29 @@ async function startServer() {
                 resolvedAt: Date.now(),
               };
               void second.response.body?.cancel().catch(() => undefined);
-              driveSourceCache.set(fileId, entry);
+              driveSourceCache.set(cacheKey, entry);
               return { ok: true, ...entry };
             }
             void second.response.body?.cancel().catch(() => undefined);
+          } else if (isRealDrivePrivateHtml(html)) {
+            sawPrivateHtml = true;
           }
+          for (const [k, v] of cookieJar.entries()) fallbackCookieJar.set(k, v);
         } else {
           void first.response.body?.cancel().catch(() => undefined);
         }
       } catch {
         // try next candidate
+      }
+    }
+
+    // Fallback: Google Drive's get_video_info endpoint returns direct playable googlevideo.com streams
+    // for many public Drive videos even when the download endpoint triggers bot/virus-scan pages.
+    if (!sawQuota) {
+      const viaInfo = await tryResolveDriveViaGetVideoInfo(fileId, rk, fallbackCookieJar);
+      if (viaInfo) {
+        driveSourceCache.set(cacheKey, viaInfo);
+        return viaInfo;
       }
     }
 
@@ -2766,13 +2928,13 @@ async function startServer() {
           'Google Drive temporarily hit the download limit for this file. Make a copy in your Google Drive or upload the video file directly.',
       };
     }
-    if (sawPrivate) {
+    if (sawPrivateRedirect || sawPrivateHtml) {
       return {
         ok: false,
         code: 'private',
         status: 403,
         message:
-          'This Google Drive file is private. Open Google Drive → Share → General access → set to "Anyone with the link" (Viewer), then tap Retry.',
+          'Google Drive blocked access to this file (it asked to sign in). Double-check Share → General access → "Anyone with the link" (Viewer), or copy the exact share link including resourcekey.',
       };
     }
     return {
@@ -2780,7 +2942,7 @@ async function startServer() {
       code: 'unavailable',
       status: 403,
       message:
-        'Google Drive did not return a playable video stream. Make sure sharing is set to "Anyone with the link — Viewer" and that it is a video file (not a folder).',
+        'Google Drive did not return a direct playable stream for this file. Try making a copy or uploading the video directly inside Together.',
     };
   }
 
@@ -3041,7 +3203,8 @@ async function startServer() {
       if (!fileId || !/^[a-zA-Z0-9_-]{15,80}$/.test(fileId)) {
         return { ok: false, status: 400, code: 'invalid', message: 'Invalid Google Drive file ID.' };
       }
-      const resolved = await resolveGoogleDriveDownload(fileId);
+      const resourceKey = extractGoogleDriveResourceKey(mediaUrl);
+      const resolved = await resolveGoogleDriveDownload(fileId, { resourceKey });
       if (!resolved.ok) {
         return { ok: false, status: resolved.status, code: resolved.code, message: resolved.message };
       }
@@ -3290,7 +3453,11 @@ async function startServer() {
     const startRaw = Number(req.query.start ?? 0);
     const startSec = Number.isFinite(startRaw) && startRaw > 0 ? Math.min(86_400, startRaw) : 0;
 
-    let resolved = await resolveGoogleDriveDownload(fileId);
+    const originalUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const resourceKey = originalUrl ? extractGoogleDriveResourceKey(originalUrl) : null;
+    const driveCacheKey = resourceKey ? `${fileId}:${resourceKey}` : fileId;
+
+    let resolved = await resolveGoogleDriveDownload(fileId, { resourceKey });
     if (!resolved.ok) {
       res.status(resolved.status).json({ error: resolved.message, errorCode: resolved.code });
       return;
@@ -3341,8 +3508,8 @@ async function startServer() {
         // retry fresh resolution below
       }
       if (attempt === 0) {
-        driveSourceCache.delete(fileId);
-        const refreshed = await resolveGoogleDriveDownload(fileId, { forceRefresh: true });
+        driveSourceCache.delete(driveCacheKey);
+        const refreshed = await resolveGoogleDriveDownload(fileId, { forceRefresh: true, resourceKey });
         if (!refreshed.ok) {
           res.status(refreshed.status).json({ error: refreshed.message, errorCode: refreshed.code });
           return;
@@ -3465,7 +3632,24 @@ async function startServer() {
     res.json({
       enabled: Boolean(FCM_ACCOUNT),
       registeredDevices: getPushTokenCountForUid(uid),
+      hideContent: isPushContentHiddenForUser(uid),
     });
+  });
+
+  app.post('/api/push/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const hideContent = Boolean(req.body?.hideContent);
+    if (hideContent) {
+      userPushHideContent.set(uid, true);
+    } else {
+      userPushHideContent.delete(uid);
+    }
+    persistPushPrefs();
+    res.json({ ok: true, hideContent });
   });
 
   app.post('/api/push/register', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -3548,23 +3732,44 @@ async function startServer() {
       return;
     }
 
+    const visibleTargets = pushTargets.filter((t) => !isPushContentHiddenForUser(t));
+    const hiddenTargets = pushTargets.filter((t) => isPushContentHiddenForUser(t));
     const title = isGroup && chatTitle ? `${chatTitle}` : senderName;
     const body = isGroup && chatTitle ? `${senderName}: ${preview}` : preview;
-    const sent = await sendFcmToUsers(pushTargets, {
-      title,
-      body,
-      channelId: 'messages',
-      tag: `chat_${chatId}`,
-      priority: 'HIGH',
-      ttlSec: 86_400,
-      data: {
-        type: 'chat',
-        chatId,
-        isGroup: isGroup ? '1' : '0',
-        senderUid: uid,
-        senderName,
-      },
-    });
+    let sent = 0;
+    if (visibleTargets.length > 0) {
+      sent += await sendFcmToUsers(visibleTargets, {
+        title,
+        body,
+        channelId: 'messages',
+        tag: `chat_${chatId}`,
+        priority: 'HIGH',
+        ttlSec: 86_400,
+        data: {
+          type: 'chat',
+          chatId,
+          isGroup: isGroup ? '1' : '0',
+          senderUid: uid,
+          senderName,
+        },
+      });
+    }
+    if (hiddenTargets.length > 0) {
+      sent += await sendFcmToUsers(hiddenTargets, {
+        title: 'Rocket',
+        body: 'Content hidden',
+        channelId: 'messages',
+        tag: `chat_${chatId}`,
+        priority: 'HIGH',
+        ttlSec: 86_400,
+        data: {
+          type: 'chat',
+          chatId,
+          isGroup: isGroup ? '1' : '0',
+          hidden: '1',
+        },
+      });
+    }
     res.json({ ok: true, sent, enabled: true });
   });
 
@@ -3599,9 +3804,10 @@ async function startServer() {
     }
 
     const declineSig = signCallDeclineToken(callId, calleeUid);
+    const hideCall = isPushContentHiddenForUser(calleeUid);
     const sent = await sendFcmToUsers([calleeUid], {
-      title: callerName,
-      body: `Incoming ${kind === 'video' ? 'video' : 'voice'} call...`,
+      title: hideCall ? 'Rocket' : callerName,
+      body: hideCall ? 'Content hidden' : `Incoming ${kind === 'video' ? 'video' : 'voice'} call...`,
       channelId: 'calls',
       tag: callId,
       priority: 'HIGH',
@@ -3613,9 +3819,10 @@ async function startServer() {
         kind,
         callerUid: uid,
         calleeUid,
-        callerName,
-        callerPhotoUrl,
+        callerName: hideCall ? 'Rocket' : callerName,
+        callerPhotoUrl: hideCall ? '' : callerPhotoUrl,
         declineSig,
+        ...(hideCall ? { hidden: '1' } : {}),
       },
     });
     res.json({ ok: true, sent, enabled: true });
@@ -5205,9 +5412,10 @@ export class ErrorOverlay {}
         // so RocketMessagingService shows native Answer/Decline actions + continuous ringtone & vibration
         if (!calleeHasForeground && FCM_ACCOUNT && calleePushCount > 0) {
           const declineSig = signCallDeclineToken(callId, calleeUid);
+          const hideCall = isPushContentHiddenForUser(calleeUid);
           void sendFcmToUsers([calleeUid], {
-            title: client.displayName,
-            body: `Incoming ${kind === 'video' ? 'video' : 'voice'} call...`,
+            title: hideCall ? 'Rocket' : client.displayName,
+            body: hideCall ? 'Content hidden' : `Incoming ${kind === 'video' ? 'video' : 'voice'} call...`,
             channelId: 'calls',
             tag: callId,
             priority: 'HIGH',
@@ -5219,9 +5427,10 @@ export class ErrorOverlay {}
               kind,
               callerUid: client.uid,
               calleeUid,
-              callerName: client.displayName,
-              callerPhotoUrl: callerPhotoUrl || '',
+              callerName: hideCall ? 'Rocket' : client.displayName,
+              callerPhotoUrl: hideCall ? '' : callerPhotoUrl || '',
               declineSig,
+              ...(hideCall ? { hidden: '1' } : {}),
             },
           });
         }

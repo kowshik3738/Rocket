@@ -42,7 +42,13 @@ import {
   usernameToAuthEmail,
 } from './firebase';
 import { resolveMediaUrl } from './config';
-import { notifyServerOfMessage, showWebNotification, unregisterPushNotifications } from './push';
+import {
+  getHideNotificationContentLocal,
+  notifyServerOfMessage,
+  showWebNotification,
+  syncHideNotificationContentPref,
+  unregisterPushNotifications,
+} from './push';
 import {
   AccountPrivacy,
   CallLogMeta,
@@ -77,9 +83,11 @@ interface PendingAuthUser {
 interface LocalPrefs {
   theme: 'dark' | 'light';
   saveMediaToDevice: boolean;
+  hideNotificationContent: boolean;
   savedPostIds: string[];
   viewedStoryIds: string[];
   deletedChatIds: string[];
+  deletedMessageIds: string[];
   lastReadAtByChat: Record<string, number>;
 }
 
@@ -141,9 +149,11 @@ const EMPTY_USER: UserProfile = {
 const DEFAULT_LOCAL_PREFS: LocalPrefs = {
   theme: 'dark',
   saveMediaToDevice: false,
+  hideNotificationContent: false,
   savedPostIds: [],
   viewedStoryIds: [],
   deletedChatIds: [],
+  deletedMessageIds: [],
   lastReadAtByChat: {},
 };
 
@@ -211,24 +221,32 @@ function inferAttachmentKind(mimeType: string, name: string): ChatAttachment['ki
 function loadLocalPrefs(uid: string | null): LocalPrefs {
   if (typeof localStorage === 'undefined') return DEFAULT_LOCAL_PREFS;
   const savedTheme = localStorage.getItem('rocket_theme') === 'light' ? 'light' : 'dark';
-  if (!uid) return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme };
+  const savedHideNotif = getHideNotificationContentLocal();
+  if (!uid) return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme, hideNotificationContent: savedHideNotif };
   try {
     const raw = localStorage.getItem(`rocket_prefs_${uid}`);
-    if (!raw) return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme };
+    if (!raw) return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme, hideNotificationContent: savedHideNotif };
     const parsed = JSON.parse(raw) as Partial<LocalPrefs>;
     return {
       theme: parsed.theme === 'light' ? 'light' : savedTheme,
       saveMediaToDevice: Boolean(parsed.saveMediaToDevice),
+      hideNotificationContent:
+        typeof parsed.hideNotificationContent === 'boolean'
+          ? parsed.hideNotificationContent
+          : savedHideNotif,
       savedPostIds: Array.isArray(parsed.savedPostIds) ? parsed.savedPostIds.slice(0, 200) : [],
       viewedStoryIds: Array.isArray(parsed.viewedStoryIds) ? parsed.viewedStoryIds.slice(0, 200) : [],
       deletedChatIds: Array.isArray(parsed.deletedChatIds) ? parsed.deletedChatIds.slice(0, 200) : [],
+      deletedMessageIds: Array.isArray(parsed.deletedMessageIds)
+        ? parsed.deletedMessageIds.slice(-1000)
+        : [],
       lastReadAtByChat:
         parsed.lastReadAtByChat && typeof parsed.lastReadAtByChat === 'object'
           ? (parsed.lastReadAtByChat as Record<string, number>)
           : {},
     };
   } catch {
-    return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme };
+    return { ...DEFAULT_LOCAL_PREFS, theme: savedTheme, hideNotificationContent: savedHideNotif };
   }
 }
 
@@ -346,9 +364,14 @@ function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessa
 
   let replyTo: ReplyPreview | null = null;
   if (typeof data.replyToMessageId === 'string' && data.replyToMessageId) {
+    const rawRt = typeof data.replyToType === 'string' ? data.replyToType : 'text';
+    const replyType: ReplyPreview['type'] =
+      rawRt === 'image' || rawRt === 'video' || rawRt === 'audio' || rawRt === 'file' ? rawRt : 'text';
     replyTo = {
       messageId: data.replyToMessageId,
       senderName: '',
+      senderId: typeof data.replyToSenderId === 'string' ? data.replyToSenderId : undefined,
+      type: replyType,
       text: typeof data.replyToText === 'string' ? data.replyToText : '',
     };
   } else if (data.replyTo && typeof data.replyTo === 'object') {
@@ -382,6 +405,7 @@ function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessa
       data.reactions && typeof data.reactions === 'object'
         ? (data.reactions as Record<string, string>)
         : {},
+    editedAt: tsToMillis(data.editedAt) || null,
     deleted: isDeleted,
     createdAt: tsToMillis(data.createdAt),
     deliveredAt: tsToMillis(data.deliveredAt) || null,
@@ -396,6 +420,7 @@ interface RocketContextValue {
   pendingAuthUser: PendingAuthUser | null;
   theme: 'dark' | 'light';
   saveMediaToDevice: boolean;
+  hideNotificationContent: boolean;
   currentUser: UserProfile;
   users: Record<string, UserProfile>;
   friendIds: string[];
@@ -409,12 +434,14 @@ interface RocketContextValue {
   groups: GroupChat[];
   totalUnreadChats: number;
   chatPrefs: Record<string, ChatPref>;
+  typingByChat: Record<string, boolean>;
   watchRooms: WatchRoom[];
   toastMessage: string | null;
   showToast: (msg: string) => void;
   setActiveChatTarget: (target: { id: string; isGroup: boolean } | null) => void;
   setTheme: (theme: 'dark' | 'light') => void;
   setSaveMediaToDevice: (enabled: boolean) => void;
+  setHideNotificationContent: (enabled: boolean) => void;
   saveMediaFileToDevice: (url: string, filename: string) => void;
   setAccountPrivacy: (privacy: AccountPrivacy) => void;
   signInWithCredentials: (identifier: string, password: string) => Promise<void>;
@@ -463,7 +490,10 @@ interface RocketContextValue {
     },
   ) => void;
   reactToMessage: (chatId: string, isGroup: boolean, messageId: string, emoji: string) => void;
+  editMessage: (chatId: string, isGroup: boolean, messageId: string, newText: string) => void;
   deleteMessage: (chatId: string, isGroup: boolean, messageId: string) => void;
+  deleteMessageForMe: (messageId: string) => void;
+  setTyping: (conversationId: string, isTyping: boolean) => void;
   openOrCreateConversation: (otherUid: string) => string;
   createGroup: (name: string, description: string, memberIds: string[]) => string;
   sendGroupMessage: (
@@ -1176,6 +1206,93 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   // 3. Live messages listener for the currently open chat
   const activeChatId = activeChatTarget?.id ?? null;
   const activeChatIsGroup = activeChatTarget?.isGroup ?? false;
+  const [typingByChat, setTypingByChat] = useState<Record<string, boolean>>({});
+  const lastTypingWriteRef = useRef<{ chatId: string; isTyping: boolean; at: number }>({
+    chatId: '',
+    isTyping: false,
+    at: 0,
+  });
+
+  // Live typing indicator listener for active DM (conversations/{id}/typing/{otherUid})
+  useEffect(() => {
+    if (!authReady || !signedInUid || !activeChatId || activeChatIsGroup) {
+      return;
+    }
+    const conv = convsAsA[activeChatId] || convsAsB[activeChatId];
+    const parts = activeChatId.split('_');
+    const otherUid = conv?.otherUid || parts.find((p) => p !== signedInUid) || '';
+    if (!otherUid || otherUid === signedInUid) return;
+
+    let expiryTimer: number | null = null;
+    const typingRef = doc(db, 'conversations', activeChatId, 'typing', otherUid);
+    const unsub = onSnapshot(
+      typingRef,
+      (snap) => {
+        if (expiryTimer !== null) {
+          window.clearTimeout(expiryTimer);
+          expiryTimer = null;
+        }
+        const data = snap.data();
+        const isTyping = Boolean(data?.isTyping);
+        const updatedMs = tsToMillis(data?.updatedAt) || Date.now();
+        const ageMs = Date.now() - updatedMs;
+        const fresh = isTyping && ageMs < 8_000;
+        setTypingByChat((prev) =>
+          prev[activeChatId] === fresh ? prev : { ...prev, [activeChatId]: fresh },
+        );
+        if (fresh) {
+          expiryTimer = window.setTimeout(() => {
+            setTypingByChat((prev) =>
+              prev[activeChatId] ? { ...prev, [activeChatId]: false } : prev,
+            );
+          }, Math.max(1000, 8_000 - ageMs));
+        }
+      },
+      () => {
+        setTypingByChat((prev) =>
+          prev[activeChatId] ? { ...prev, [activeChatId]: false } : prev,
+        );
+      },
+    );
+
+    return () => {
+      if (expiryTimer !== null) window.clearTimeout(expiryTimer);
+      unsub();
+      setTypingByChat((prev) => {
+        if (!prev[activeChatId]) return prev;
+        const next = { ...prev };
+        delete next[activeChatId];
+        return next;
+      });
+    };
+  }, [authReady, signedInUid, activeChatId, activeChatIsGroup, convsAsA, convsAsB]);
+
+  const setTyping = useCallback(
+    (conversationId: string, isTyping: boolean) => {
+      if (!signedInUid || !conversationId) return;
+      const now = Date.now();
+      const last = lastTypingWriteRef.current;
+      // Throttle repeated isTyping: true writes to once every 2.5s
+      if (
+        isTyping &&
+        last.chatId === conversationId &&
+        last.isTyping &&
+        now - last.at < 2500
+      ) {
+        return;
+      }
+      if (!isTyping && last.chatId === conversationId && !last.isTyping) {
+        return;
+      }
+      lastTypingWriteRef.current = { chatId: conversationId, isTyping, at: now };
+      void setDoc(doc(db, 'conversations', conversationId, 'typing', signedInUid), {
+        uid: signedInUid,
+        isTyping: Boolean(isTyping),
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined);
+    },
+    [signedInUid],
+  );
 
   useEffect(() => {
     if (!authReady || !signedInUid || !activeChatId) return;
@@ -1548,13 +1665,20 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   }, [ownStories, friendStories, localPrefs.viewedStoryIds]);
 
   // Merged conversations with exact unread counts & last message receipt ticks
+  const deletedMessageIdSet = useMemo(
+    () => new Set(localPrefs.deletedMessageIds || []),
+    [localPrefs.deletedMessageIds],
+  );
+
   const conversations = useMemo<Conversation[]>(() => {
     const merged: Record<string, RawConversationDoc> = { ...convsAsA, ...convsAsB };
     return Object.values(merged)
       .sort((a, b) => b.lastMessageAt - a.lastMessageAt)
       .map((c) => {
         const receipt = receiptSummaryByChat[c.id];
-        const msgs = messagesByChat[`d:${c.id}`] || [];
+        const msgs = (messagesByChat[`d:${c.id}`] || []).filter(
+          (m) => !deletedMessageIdSet.has(m.id),
+        );
         const isOpen =
           activeChatTarget?.id === c.id &&
           !activeChatTarget.isGroup;
@@ -1589,6 +1713,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     convsAsA,
     convsAsB,
     messagesByChat,
+    deletedMessageIdSet,
     unreadCountByChat,
     receiptSummaryByChat,
     activeChatTarget,
@@ -1616,10 +1741,19 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           lastMessageAt: g.lastMessageAt,
           lastSenderUid: g.lastSenderUid,
           unreadCount,
-          messages: messagesByChat[`g:${g.id}`] || [],
+          messages: (messagesByChat[`g:${g.id}`] || []).filter(
+            (m) => !deletedMessageIdSet.has(m.id),
+          ),
         };
       }),
-    [rawGroups, messagesByChat, activeChatTarget, localPrefs.lastReadAtByChat, signedInUid],
+    [
+      rawGroups,
+      messagesByChat,
+      deletedMessageIdSet,
+      activeChatTarget,
+      localPrefs.lastReadAtByChat,
+      signedInUid,
+    ],
   );
 
   const totalUnreadChats = useMemo(() => {
@@ -1718,6 +1852,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       pendingAuthUser,
       theme: localPrefs.theme,
       saveMediaToDevice: localPrefs.saveMediaToDevice,
+      hideNotificationContent: localPrefs.hideNotificationContent,
       currentUser,
       users,
       friendIds,
@@ -1731,6 +1866,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       groups,
       totalUnreadChats,
       chatPrefs,
+      typingByChat,
       watchRooms: [],
       toastMessage,
       showToast,
@@ -1746,6 +1882,16 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           enabled
             ? 'Auto-save media enabled (excludes voice notes)'
             : 'Auto-save media off — tap Save file in chat to download',
+        );
+      },
+
+      setHideNotificationContent: (enabled) => {
+        updateLocalPrefs(signedInUid, { ...localPrefs, hideNotificationContent: enabled });
+        void syncHideNotificationContentPref(enabled);
+        showToast(
+          enabled
+            ? 'Notifications hidden — alerts will show "Rocket · Content hidden"'
+            : 'Notification previews enabled',
         );
       },
 
@@ -2167,6 +2313,30 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           preview = finalText;
         }
 
+        // Attach reply metadata strictly matching deployed Firestore validReplyTarget rules
+        const reply = options?.replyTo;
+        if (reply?.messageId) {
+          const targetMsg = (messagesByChat[`d:${conversationId}`] || []).find(
+            (m) => m.id === reply.messageId,
+          );
+          if (targetMsg && !targetMsg.deleted && !targetMsg.callLog && targetMsg.senderId) {
+            let replyType: 'text' | 'image' | 'video' | 'file' | 'audio' = 'text';
+            if (targetMsg.imageUrl) replyType = 'image';
+            else if (targetMsg.attachment) replyType = 'file';
+            else if (reply.type === 'video') replyType = 'video';
+            else if (reply.type === 'audio') replyType = 'audio';
+            msgPayload.replyToMessageId = targetMsg.id;
+            msgPayload.replyToSenderId = targetMsg.senderId;
+            msgPayload.replyToType = replyType;
+            msgPayload.replyToText = (
+              replyType === 'audio' ? 'Voice message' : reply.text || targetMsg.text || ''
+            ).slice(0, 500);
+          }
+        }
+
+        // Clear typing status immediately when sending
+        setTyping(conversationId, false);
+
         void (async () => {
           try {
             const convRef = doc(db, 'conversations', conversationId);
@@ -2360,23 +2530,61 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         );
       },
 
+      editMessage: (chatId, isGroup, messageId, newText) => {
+        if (!signedInUid) return;
+        const clean = newText.trim().slice(0, 5000);
+        if (!clean) {
+          showToast('Message cannot be empty.');
+          return;
+        }
+        if (isGroup) {
+          showToast('Editing messages is supported in direct chats.');
+          return;
+        }
+        void updateDoc(doc(db, 'conversations', chatId, 'messages', messageId), {
+          text: clean,
+          editedAt: serverTimestamp(),
+        })
+          .then(() => showToast('Message edited'))
+          .catch((error) =>
+            handleFirestoreError(
+              error,
+              OperationType.UPDATE,
+              `conversations/${chatId}/messages/${messageId}`,
+            ),
+          );
+      },
+
       deleteMessage: (chatId, isGroup, messageId) => {
         if (!signedInUid) return;
         if (isGroup) {
-          showToast('Deleting messages in groups is not enabled in Rocket rules.');
+          showToast('Unsending messages is supported in direct chats. Use "Delete for me" instead.');
           return;
         }
         void updateDoc(doc(db, 'conversations', chatId, 'messages', messageId), {
           deletedAt: serverTimestamp(),
           deletedBy: signedInUid,
-        }).catch((error) =>
-          handleFirestoreError(
-            error,
-            OperationType.UPDATE,
-            `conversations/${chatId}/messages/${messageId}`,
-          ),
-        );
+        })
+          .then(() => showToast('Message unsent'))
+          .catch((error) =>
+            handleFirestoreError(
+              error,
+              OperationType.UPDATE,
+              `conversations/${chatId}/messages/${messageId}`,
+            ),
+          );
       },
+
+      deleteMessageForMe: (messageId) => {
+        if (!signedInUid || !messageId) return;
+        const existing = localPrefs.deletedMessageIds || [];
+        if (existing.includes(messageId)) return;
+        const nextDeleted = [...existing, messageId].slice(-1000);
+        updateLocalPrefs(signedInUid, { ...localPrefs, deletedMessageIds: nextDeleted });
+        showToast('Deleted for you');
+      },
+
+      setTyping,
 
       updateChatPref: (chatId, patch) => {
         if (!signedInUid) return;
@@ -2651,9 +2859,11 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       groups,
       totalUnreadChats,
       chatPrefs,
+      typingByChat,
       toastMessage,
       showToast,
       updateLocalPrefs,
+      setTyping,
       firebaseUser,
       likedPostIds,
       convsAsA,

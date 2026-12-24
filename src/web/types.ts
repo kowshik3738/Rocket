@@ -63,10 +63,14 @@ export interface StoryViewer {
   viewedAt: number;
 }
 
+export type ReplyTargetType = 'text' | 'image' | 'video' | 'audio' | 'file';
+
 export interface ReplyPreview {
   messageId: string;
   senderName: string;
   text: string;
+  senderId?: string;
+  type?: ReplyTargetType;
 }
 
 export interface WatchInviteMeta {
@@ -802,4 +806,35 @@ export function formatChatTime(timestamp: number): string {
   if (diffDays === 1) return 'Yesterday';
   if (diffDays < 7) return date.toLocaleDateString([], { weekday: 'short' });
   return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+export function isSameCalendarDay(aMs: number, bMs: number): boolean {
+  const a = new Date(aMs);
+  const b = new Date(bMs);
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+export function formatMessageClockTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+}
+
+export function formatChatDateDivider(timestamp: number): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  if (isSameCalendarDay(date.getTime(), now.getTime())) return 'Today';
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (isSameCalendarDay(date.getTime(), yesterday.getTime())) return 'Yesterday';
+  return date.toLocaleDateString([], {
+    month: 'long',
+    day: 'numeric',
+    year: date.getFullYear() !== now.getFullYear() ? 'numeric' : undefined,
+  });
 }

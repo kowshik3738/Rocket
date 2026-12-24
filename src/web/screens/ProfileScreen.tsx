@@ -49,6 +49,8 @@ export function ProfileScreen({
     setTheme,
     saveMediaToDevice,
     setSaveMediaToDevice,
+    hideNotificationContent,
+    setHideNotificationContent,
     setAccountPrivacy,
     updateProfile,
     toggleCloseFriend,
@@ -756,6 +758,40 @@ export function ProfileScreen({
                 </button>
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setHideNotificationContent(!hideNotificationContent)}
+              className="w-full flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-3 text-left cursor-pointer"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: hideNotificationContent
+                  ? 'rgba(112, 82, 255, 0.45)'
+                  : 'var(--rk-border-subtle)',
+              }}
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-bold" style={{ color: 'var(--rk-text-primary)' }}>
+                  Hide notification content
+                </div>
+                <div className="text-[11px] leading-snug mt-0.5" style={{ color: 'var(--rk-text-muted)' }}>
+                  Alerts show only &ldquo;Rocket&rdquo; and &ldquo;Content hidden&rdquo;
+                </div>
+              </div>
+              <span
+                className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors"
+                style={{
+                  backgroundColor: hideNotificationContent ? '#7052FF' : 'rgba(148, 163, 184, 0.35)',
+                }}
+              >
+                <span
+                  className="inline-block h-4.5 w-4.5 rounded-full bg-white shadow transition-transform"
+                  style={{
+                    transform: hideNotificationContent ? 'translateX(22px)' : 'translateX(3px)',
+                  }}
+                />
+              </span>
+            </button>
           </div>
 
           {/* Account Actions */}

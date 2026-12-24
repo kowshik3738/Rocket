@@ -5,6 +5,7 @@ import {
   BellOff,
   Check,
   CheckCheck,
+  Copy,
   Download,
   Edit3,
   File as FileIcon,
@@ -33,20 +34,23 @@ import {
   VideoOff,
   X,
 } from 'lucide-react';
-import { apiUrl } from '../config';
-import { getIdTokenOrNull } from '../firebase';
+import { uploadMediaFile } from '../media-upload';
 import { useRocket } from '../store';
 import { useTogether } from '../together-client';
 import {
   ChatAttachment,
+  ChatAttachmentKind,
   ChatMessage,
   Conversation,
   formatCallDurationText,
+  formatChatDateDivider,
   formatChatTime,
   formatFileSize,
   formatLastSeen,
+  formatMessageClockTime,
   formatPlaybackTime,
   GroupChat,
+  isSameCalendarDay,
   parseCallLogMessageText,
   ReplyPreview,
   WATCH_SOURCE_CONFIG,
@@ -60,7 +64,7 @@ type UnifiedChatItem =
   | { kind: 'group'; group: GroupChat; sortTime: number }
   | { kind: 'conversation'; conversation: Conversation; sortTime: number };
 
-const QUICK_REACTIONS = ['❤️', '😂', '🔥', '🚀', '👍'];
+const QUICK_REACTIONS = ['❤️', '👍', '😂', '😮', '😢', '🔥'];
 const MAX_CHAT_FILE_BYTES = 50 * 1024 * 1024;
 
 function getFileExtension(name: string): string {
@@ -87,52 +91,26 @@ async function uploadChatFile(
   file: File,
   onProgress?: (pct: number) => void,
 ): Promise<ChatAttachment> {
-  const token = await getIdTokenOrNull();
-  if (!token) {
-    throw new Error('Please sign in to upload files.');
-  }
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', apiUrl('/api/chats/upload'));
-    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'attachment'));
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && onProgress) {
-        onProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    };
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          const parsed = JSON.parse(xhr.responseText) as ChatAttachment;
-          if (parsed && parsed.url) {
-            resolve({
-              ...parsed,
-              url: parsed.url.startsWith('/') ? apiUrl(parsed.url) : parsed.url,
-              downloadUrl:
-                parsed.downloadUrl && parsed.downloadUrl.startsWith('/')
-                  ? apiUrl(parsed.downloadUrl)
-                  : parsed.downloadUrl,
-            });
-            return;
-          }
-        } catch {
-          // fall through
-        }
-      }
-      let errMsg = 'Could not upload file.';
-      try {
-        const parsed = JSON.parse(xhr.responseText) as { error?: string };
-        if (parsed.error) errMsg = parsed.error;
-      } catch {
-        // ignore
-      }
-      reject(new Error(errMsg));
-    };
-    xhr.onerror = () => reject(new Error('Network error while uploading file.'));
-    xhr.send(file);
+  const uploaded = await uploadMediaFile(file, {
+    onProgress,
+    compressImage: file.type.startsWith('image/'),
+    maxBytes: MAX_CHAT_FILE_BYTES,
   });
+  const kind: ChatAttachmentKind =
+    uploaded.kind === 'image' ||
+    uploaded.kind === 'video' ||
+    uploaded.kind === 'audio'
+      ? uploaded.kind
+      : 'file';
+  return {
+    id: uploaded.id,
+    name: uploaded.name,
+    mimeType: uploaded.mimeType,
+    size: uploaded.size,
+    kind,
+    url: uploaded.url,
+    downloadUrl: uploaded.downloadUrl,
+  };
 }
 
 export function ChatsScreen({
@@ -161,10 +139,14 @@ export function ChatsScreen({
     conversations,
     groups,
     chatPrefs,
+    typingByChat,
     sendDirectMessage,
     sendGroupMessage,
     reactToMessage,
+    editMessage,
     deleteMessage,
+    deleteMessageForMe,
+    setTyping,
     createGroup,
     updateChatPref,
     saveMediaFileToDevice,
@@ -207,7 +189,28 @@ export function ChatsScreen({
   // Chat composer
   const [draft, setDraft] = useState('');
   const [replyTo, setReplyTo] = useState<ReplyPreview | null>(null);
+  const [editingMsg, setEditingMsg] = useState<{ id: string; text: string } | null>(null);
+  const [actionMsg, setActionMsg] = useState<ChatMessage | null>(null);
+  const [actionChatId, setActionChatId] = useState<string | null>(null);
   const [reactionTargetId, setReactionTargetId] = useState<string | null>(null);
+  const [stickyDateLabel, setStickyDateLabel] = useState<string | null>(null);
+  const [showStickyDate, setShowStickyDate] = useState(false);
+  const [swipeDrag, setSwipeDrag] = useState<{ id: string; dx: number } | null>(null);
+  const swipeStateRef = useRef<{
+    id: string;
+    msg: ChatMessage;
+    senderName: string;
+    startX: number;
+    startY: number;
+    dx: number;
+    locked: 'none' | 'horizontal' | 'vertical';
+    hapticFired: boolean;
+  } | null>(null);
+  const msgLongPressRef = useRef<number | null>(null);
+  const chatLongPressRef = useRef<{ timer: number; startX: number; startY: number } | null>(null);
+  const stickyHideTimerRef = useRef<number | null>(null);
+  const typingIdleTimerRef = useRef<number | null>(null);
+  const lastTypingChatRef = useRef<string | null>(null);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -420,6 +423,19 @@ export function ChatsScreen({
         setCreateGroupOpen(false);
         return true;
       }
+      if (actionMsg) {
+        setActionMsg(null);
+        return true;
+      }
+      if (actionChatId) {
+        setActionChatId(null);
+        return true;
+      }
+      if (editingMsg) {
+        setEditingMsg(null);
+        setDraft('');
+        return true;
+      }
       if (menuChatId) {
         setMenuChatId(null);
         return true;
@@ -458,6 +474,9 @@ export function ChatsScreen({
     backHandlerRef,
     lightboxImageUrl,
     createGroupOpen,
+    actionMsg,
+    actionChatId,
+    editingMsg,
     menuChatId,
     reactionTargetId,
     replyTo,
@@ -465,6 +484,37 @@ export function ChatsScreen({
     isRecording,
     showArchivedView,
   ]);
+
+  // Clear typing status on chat leave/hide/unmount
+  useEffect(() => {
+    const prevChatId = lastTypingChatRef.current;
+    const nextChatId = activeChat && !activeChat.isGroup ? activeChat.id : null;
+    if (prevChatId && prevChatId !== nextChatId) {
+      setTyping(prevChatId, false);
+    }
+    lastTypingChatRef.current = nextChatId;
+    setEditingMsg(null);
+    setActionMsg(null);
+    setStickyDateLabel(null);
+    setShowStickyDate(false);
+  }, [activeChat, setTyping]);
+
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === 'hidden' && lastTypingChatRef.current) {
+        setTyping(lastTypingChatRef.current, false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      if (typingIdleTimerRef.current !== null) window.clearTimeout(typingIdleTimerRef.current);
+      if (stickyHideTimerRef.current !== null) window.clearTimeout(stickyHideTimerRef.current);
+      if (msgLongPressRef.current !== null) window.clearTimeout(msgLongPressRef.current);
+      if (chatLongPressRef.current !== null) window.clearTimeout(chatLongPressRef.current.timer);
+      if (lastTypingChatRef.current) setTyping(lastTypingChatRef.current, false);
+    };
+  }, [setTyping]);
 
   const archivedCount = useMemo(() => {
     let count = 0;
@@ -583,11 +633,61 @@ export function ChatsScreen({
     const otherUser = conv ? users[conv.otherUid] : undefined;
     const messages: ChatMessage[] = conv ? conv.messages : grp ? grp.messages : [];
     const title = grp ? grp.name : otherUser?.displayName || 'Conversation';
+    const isOtherTyping = Boolean(!grp && activeChat && typingByChat[activeChat.id]);
     const subtitle = grp
       ? `${grp.memberIds.length} members`
-      : otherUser?.online
-        ? 'Online'
-        : formatLastSeen(otherUser?.lastSeen);
+      : isOtherTyping
+        ? 'typing...'
+        : otherUser?.online
+          ? 'Online'
+          : formatLastSeen(otherUser?.lastSeen);
+
+    const buildReplyPreview = (msg: ChatMessage, senderName: string): ReplyPreview => {
+      let type: ReplyPreview['type'] = 'text';
+      if (msg.imageUrl) type = 'image';
+      else if (msg.attachment) type = 'file';
+      return {
+        messageId: msg.id,
+        senderName,
+        senderId: msg.senderId,
+        type,
+        text: (
+          msg.text ||
+          (msg.imageUrl
+            ? '📷 Photo'
+            : msg.attachment?.isVoiceNote
+              ? 'Voice message'
+              : msg.attachment?.name || 'Attachment')
+        ).slice(0, 200),
+      };
+    };
+
+    const clearMsgLongPress = () => {
+      if (msgLongPressRef.current !== null) {
+        window.clearTimeout(msgLongPressRef.current);
+        msgLongPressRef.current = null;
+      }
+    };
+
+    const updateStickyDateFromScroll = () => {
+      const scroller = messagesScrollRef.current;
+      if (!scroller) return;
+      const topY = scroller.getBoundingClientRect().top + 12;
+      const nodes = scroller.querySelectorAll<HTMLElement>('[data-msg-ts]');
+      for (let i = 0; i < nodes.length; i += 1) {
+        const rect = nodes[i].getBoundingClientRect();
+        if (rect.bottom > topY) {
+          const ts = Number(nodes[i].dataset.msgTs || 0);
+          if (ts > 0) {
+            setStickyDateLabel(formatChatDateDivider(ts));
+          }
+          break;
+        }
+      }
+      setShowStickyDate(true);
+      if (stickyHideTimerRef.current !== null) window.clearTimeout(stickyHideTimerRef.current);
+      stickyHideTimerRef.current = window.setTimeout(() => setShowStickyDate(false), 1600);
+    };
 
     const stageFiles = (incoming: FileList | File[]) => {
       const arr = Array.from(incoming);
@@ -618,12 +718,25 @@ export function ChatsScreen({
 
       const sendFn = activeChat.isGroup ? sendGroupMessage : sendDirectMessage;
 
+      if (editingMsg && !hasFiles) {
+        const nextText = draft.trim();
+        if (nextText && nextText !== editingMsg.text) {
+          editMessage(activeChat.id, activeChat.isGroup, editingMsg.id, nextText);
+        }
+        setEditingMsg(null);
+        setDraft('');
+        if (!activeChat.isGroup) setTyping(activeChat.id, false);
+        if (composerRef.current) composerRef.current.style.height = '40px';
+        return;
+      }
+
       if (!hasFiles) {
         forceScrollBottomRef.current = true;
         isNearBottomRef.current = true;
         sendFn(activeChat.id, draft, { replyTo });
         setDraft('');
         setReplyTo(null);
+        if (!activeChat.isGroup) setTyping(activeChat.id, false);
         if (composerRef.current) {
           composerRef.current.style.height = '40px';
         }
@@ -947,9 +1060,12 @@ export function ChatsScreen({
                 {title}
               </div>
               <div
-                className="text-xs truncate"
+                className={`text-xs truncate ${isOtherTyping ? 'font-semibold' : ''}`}
                 style={{
-                  color: otherUser?.online ? 'var(--rk-success)' : 'var(--rk-text-secondary)',
+                  color:
+                    isOtherTyping || otherUser?.online
+                      ? 'var(--rk-success)'
+                      : 'var(--rk-text-secondary)',
                 }}
               >
                 {subtitle}
@@ -1050,25 +1166,61 @@ export function ChatsScreen({
         ) : null}
 
         {/* Messages */}
+        <div className="relative flex-1 min-h-0 min-w-0 w-full flex flex-col">
+          {/* WhatsApp-style floating sticky date header shown while scrolling */}
+          {stickyDateLabel && showStickyDate ? (
+            <div className="pointer-events-none absolute top-2.5 inset-x-0 z-20 flex justify-center">
+              <span
+                className="px-3 py-1 rounded-full text-[11px] font-bold shadow-md border backdrop-blur-sm transition-opacity"
+                style={{
+                  backgroundColor: 'rgba(15, 20, 32, 0.88)',
+                  borderColor: 'var(--rk-border)',
+                  color: '#E2E8F0',
+                }}
+              >
+                {stickyDateLabel}
+              </span>
+            </div>
+          ) : null}
+
         <div
           ref={messagesScrollRef}
           onScroll={(e) => {
             const el = e.currentTarget;
             const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
             isNearBottomRef.current = distanceFromBottom < 180;
+            updateStickyDateFromScroll();
           }}
           className="flex-1 min-h-0 min-w-0 w-full overflow-y-auto overflow-x-hidden overscroll-x-none overscroll-contain touch-pan-y px-4 pt-4 pb-3"
         >
-          <div ref={messagesContentRef} className="w-full max-w-full min-w-0 space-y-3 overflow-x-hidden">
+          <div ref={messagesContentRef} className="w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden">
           {messages.length === 0 ? (
             <div className="text-center py-16 text-sm" style={{ color: 'var(--rk-text-muted)' }}>
               Say hello to start your conversation with {title}.
             </div>
           ) : (
-            messages.map((msg) => {
+            messages.map((msg, msgIndex) => {
               const isMe = msg.senderId === currentUser.uid;
               const sender = users[msg.senderId];
               const reactions = Object.values(msg.reactions || {});
+              const prevMsg = msgIndex > 0 ? messages[msgIndex - 1] : null;
+              const showDateDivider =
+                msg.createdAt > 0 &&
+                (!prevMsg || prevMsg.createdAt <= 0 || !isSameCalendarDay(prevMsg.createdAt, msg.createdAt));
+              const dateDividerNode = showDateDivider ? (
+                <div className="flex justify-center py-1.5" key={`day-${msg.id}`}>
+                  <span
+                    className="px-3 py-1 rounded-full text-[11px] font-semibold border"
+                    style={{
+                      backgroundColor: 'var(--rk-surface-secondary)',
+                      borderColor: 'var(--rk-border-subtle)',
+                      color: 'var(--rk-text-secondary)',
+                    }}
+                  >
+                    {formatChatDateDivider(msg.createdAt)}
+                  </span>
+                </div>
+              ) : null;
 
               if (msg.callLog && !msg.deleted) {
                 const { kind, outcome, durationSec } = msg.callLog;
@@ -1093,8 +1245,8 @@ export function ChatsScreen({
                       : `${isVideo ? 'Video' : 'Voice'} call`;
 
                 const subtitle = durationLabel
-                  ? `${durationLabel} · ${formatChatTime(msg.createdAt)}`
-                  : `${isMe ? 'Outgoing' : 'Incoming'} · ${formatChatTime(msg.createdAt)}`;
+                  ? `${durationLabel} · ${formatMessageClockTime(msg.createdAt)}`
+                  : `${isMe ? 'Outgoing' : 'Incoming'} · ${formatMessageClockTime(msg.createdAt)}`;
 
                 const iconBg = isBad
                   ? 'rgba(239, 68, 68, 0.16)'
@@ -1118,8 +1270,10 @@ export function ChatsScreen({
                       : PhoneCall;
 
                 return (
+                  <React.Fragment key={msg.id}>
+                    {dateDividerNode}
                   <div
-                    key={msg.id}
+                    data-msg-ts={msg.createdAt || 0}
                     className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
                   >
                     <div
@@ -1175,13 +1329,26 @@ export function ChatsScreen({
                       ) : null}
                     </div>
                   </div>
+                  </React.Fragment>
                 );
               }
 
+              const msgSenderName = isMe ? 'You' : sender?.displayName || title || 'Friend';
+              const isSwipingThis = swipeDrag?.id === msg.id;
+              const swipeOffset = isSwipingThis ? swipeDrag.dx : 0;
+              const resolvedReplySenderName = msg.replyTo
+                ? msg.replyTo.senderName ||
+                  (msg.replyTo.senderId === currentUser.uid
+                    ? 'You'
+                    : (msg.replyTo.senderId && users[msg.replyTo.senderId]?.displayName) || title)
+                : '';
+
               return (
+                <React.Fragment key={msg.id}>
+                  {dateDividerNode}
                 <div
-                  key={msg.id}
-                  className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
+                  data-msg-ts={msg.createdAt || 0}
+                  className={`relative flex flex-col ${isMe ? 'items-end' : 'items-start'} select-none`}
                 >
                   {activeChat.isGroup && !isMe ? (
                     <span
@@ -1192,32 +1359,118 @@ export function ChatsScreen({
                     </span>
                   ) : null}
 
-                  <div className="group flex items-end gap-1.5 max-w-[84%] min-w-0">
+                  <div
+                    className="group relative flex items-end gap-1.5 max-w-[84%] min-w-0 touch-pan-y"
+                    onPointerDown={(e) => {
+                      if (e.button !== 0 && e.pointerType === 'mouse') return;
+                      const target = e.target as HTMLElement | null;
+                      if (target?.closest('button, a, audio, video, input, textarea')) return;
+                      swipeStateRef.current = {
+                        id: msg.id,
+                        msg,
+                        senderName: msgSenderName,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        dx: 0,
+                        locked: 'none',
+                        hapticFired: false,
+                      };
+                      clearMsgLongPress();
+                      msgLongPressRef.current = window.setTimeout(() => {
+                        msgLongPressRef.current = null;
+                        swipeStateRef.current = null;
+                        setSwipeDrag(null);
+                        setActionMsg(msg);
+                        try {
+                          navigator.vibrate?.(18);
+                        } catch {
+                          // ignore unsupported vibrate
+                        }
+                      }, 420);
+                    }}
+                    onPointerMove={(e) => {
+                      const st = swipeStateRef.current;
+                      if (!st || st.id !== msg.id) return;
+                      const dx = e.clientX - st.startX;
+                      const dy = e.clientY - st.startY;
+                      if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+                        clearMsgLongPress();
+                      }
+                      if (st.locked === 'none') {
+                        if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) {
+                          st.locked = 'vertical';
+                          return;
+                        }
+                        if (dx > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                          st.locked = 'horizontal';
+                        } else {
+                          return;
+                        }
+                      }
+                      if (st.locked === 'horizontal' && !st.msg.deleted) {
+                        const clamped = Math.max(0, Math.min(82, dx));
+                        st.dx = clamped;
+                        setSwipeDrag({ id: msg.id, dx: clamped });
+                        if (clamped >= 56 && !st.hapticFired) {
+                          st.hapticFired = true;
+                          try {
+                            navigator.vibrate?.(12);
+                          } catch {
+                            // ignore
+                          }
+                        }
+                      }
+                    }}
+                    onPointerUp={() => {
+                      clearMsgLongPress();
+                      const st = swipeStateRef.current;
+                      if (st && st.id === msg.id && st.dx >= 56 && !st.msg.deleted) {
+                        setReplyTo(buildReplyPreview(st.msg, st.senderName));
+                        window.setTimeout(() => composerRef.current?.focus(), 40);
+                      }
+                      swipeStateRef.current = null;
+                      setSwipeDrag(null);
+                    }}
+                    onPointerCancel={() => {
+                      clearMsgLongPress();
+                      swipeStateRef.current = null;
+                      setSwipeDrag(null);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setActionMsg(msg);
+                    }}
+                    style={{
+                      transform: swipeOffset > 0 ? `translateX(${swipeOffset}px)` : undefined,
+                      transition: isSwipingThis ? 'none' : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1)',
+                    }}
+                  >
+                    {/* Revealed reply badge while swiping right */}
+                    {swipeOffset > 8 ? (
+                      <div
+                        className="pointer-events-none absolute -left-9 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center transition-transform"
+                        style={{
+                          backgroundColor:
+                            swipeOffset >= 56 ? 'var(--rk-accent)' : 'var(--rk-surface-tertiary)',
+                          color: swipeOffset >= 56 ? '#FFFFFF' : 'var(--rk-text-secondary)',
+                          opacity: Math.min(1, swipeOffset / 40),
+                          transform: `translateY(-50%) scale(${swipeOffset >= 56 ? 1.1 : 0.85})`,
+                        }}
+                      >
+                        <Reply size={14} />
+                      </div>
+                    ) : null}
+
                     {isMe && !msg.deleted ? (
                       <div className="opacity-0 group-hover:opacity-100 flex items-center gap-1 transition-opacity">
                         <button
                           type="button"
-                          onClick={() =>
-                            setReplyTo({
-                              messageId: msg.id,
-                              senderName: 'You',
-                              text: msg.text || msg.attachment?.name || 'Attachment',
-                            })
-                          }
+                          onClick={() => setReplyTo(buildReplyPreview(msg, 'You'))}
                           className="p-1 rounded-full cursor-pointer"
                           style={{ color: 'var(--rk-text-muted)' }}
                           title="Reply"
                         >
                           <Reply size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => deleteMessage(activeChat.id, activeChat.isGroup, msg.id)}
-                          className="p-1 rounded-full cursor-pointer"
-                          style={{ color: 'var(--rk-text-muted)' }}
-                          title="Delete"
-                        >
-                          <Trash2 size={13} />
                         </button>
                       </div>
                     ) : null}
@@ -1226,7 +1479,7 @@ export function ChatsScreen({
                       onClick={() =>
                         setReactionTargetId((prev) => (prev === msg.id ? null : msg.id))
                       }
-                      className="rounded-2xl px-3.5 py-2.5 text-sm cursor-pointer border min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere]"
+                      className="rounded-2xl px-3.5 py-2 text-sm cursor-pointer border min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere]"
                       style={{
                         backgroundColor: msg.deleted
                           ? 'transparent'
@@ -1255,7 +1508,7 @@ export function ChatsScreen({
                             borderColor: isMe ? '#FFFFFF' : 'var(--rk-accent)',
                           }}
                         >
-                          <div className="font-bold opacity-90">{msg.replyTo.senderName}</div>
+                          <div className="font-bold opacity-90">{resolvedReplySenderName}</div>
                           <div className="truncate opacity-80">{msg.replyTo.text}</div>
                         </div>
                       ) : null}
@@ -1477,7 +1730,10 @@ export function ChatsScreen({
                         }`}
                         style={!isMe ? { color: 'var(--rk-text-muted)' } : undefined}
                       >
-                        <span>{formatChatTime(msg.createdAt)}</span>
+                        {msg.editedAt && !msg.deleted ? (
+                          <span className="italic opacity-80">Edited ·</span>
+                        ) : null}
+                        <span>{formatMessageClockTime(msg.createdAt)}</span>
                         {isMe && !msg.deleted ? (
                           activeChat.isGroup ? (
                             <Check size={12} className="text-white/75 shrink-0" aria-label="Sent" />
@@ -1504,13 +1760,7 @@ export function ChatsScreen({
                     {!isMe && !msg.deleted ? (
                       <button
                         type="button"
-                        onClick={() =>
-                          setReplyTo({
-                            messageId: msg.id,
-                            senderName: sender?.displayName || 'Friend',
-                            text: msg.text || msg.attachment?.name || 'Attachment',
-                          })
-                        }
+                        onClick={() => setReplyTo(buildReplyPreview(msg, msgSenderName))}
                         className="opacity-0 group-hover:opacity-100 p-1 rounded-full cursor-pointer transition-opacity"
                         style={{ color: 'var(--rk-text-muted)' }}
                         title="Reply"
@@ -1558,15 +1808,64 @@ export function ChatsScreen({
                     </div>
                   ) : null}
                 </div>
+                </React.Fragment>
               );
             })
           )}
+          {isOtherTyping ? (
+            <div className="flex items-start">
+              <div
+                className="inline-flex items-center gap-1 rounded-2xl px-3.5 py-2.5 border"
+                style={{
+                  backgroundColor: 'var(--rk-surface-secondary)',
+                  borderColor: 'var(--rk-border-subtle)',
+                }}
+                aria-label={`${title} is typing`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-bounce [animation-delay:0ms]" />
+                <span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-bounce [animation-delay:150ms]" />
+                <span className="w-1.5 h-1.5 rounded-full bg-slate-400 animate-bounce [animation-delay:300ms]" />
+              </div>
+            </div>
+          ) : null}
           <div ref={messagesEndRef} />
           </div>
         </div>
+        </div>
+
+        {/* Editing Banner */}
+        {editingMsg ? (
+          <div
+            className="flex items-center justify-between px-4 py-2 border-t text-xs"
+            style={{
+              backgroundColor: 'var(--rk-surface)',
+              borderColor: 'var(--rk-border-subtle)',
+            }}
+          >
+            <div className="min-w-0">
+              <span className="font-bold flex items-center gap-1.5" style={{ color: '#38BDF8' }}>
+                <Edit3 size={12} /> Editing message
+              </span>
+              <div className="truncate" style={{ color: 'var(--rk-text-secondary)' }}>
+                {editingMsg.text}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingMsg(null);
+                setDraft('');
+              }}
+              className="p-1 cursor-pointer"
+              style={{ color: 'var(--rk-text-muted)' }}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        ) : null}
 
         {/* Reply Banner */}
-        {replyTo ? (
+        {replyTo && !editingMsg ? (
           <div
             className="flex items-center justify-between px-4 py-2 border-t text-xs"
             style={{
@@ -1785,9 +2084,23 @@ export function ChatsScreen({
               data-form-type="other"
               value={draft}
               onChange={(e) => {
-                setDraft(e.target.value);
+                const nextVal = e.target.value;
+                setDraft(nextVal);
                 e.target.style.height = '40px';
                 e.target.style.height = `${Math.min(112, Math.max(40, e.target.scrollHeight))}px`;
+                if (!activeChat.isGroup && !editingMsg) {
+                  if (typingIdleTimerRef.current !== null) {
+                    window.clearTimeout(typingIdleTimerRef.current);
+                  }
+                  if (nextVal.trim()) {
+                    setTyping(activeChat.id, true);
+                    typingIdleTimerRef.current = window.setTimeout(() => {
+                      setTyping(activeChat.id, false);
+                    }, 3000);
+                  } else {
+                    setTyping(activeChat.id, false);
+                  }
+                }
                 if (isNearBottomRef.current) {
                   window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
                 }
@@ -1868,6 +2181,136 @@ export function ChatsScreen({
               alt="Full view"
               className="max-w-full max-h-[85vh] object-contain rounded-xl"
             />
+          </div>
+        ) : null}
+
+        {/* Instagram-style Long-Press Message Action Sheet */}
+        {actionMsg ? (
+          <div
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-end justify-center p-3"
+            onClick={() => setActionMsg(null)}
+          >
+            <div
+              className="w-full max-w-[420px] rounded-3xl border shadow-2xl overflow-hidden"
+              style={{
+                backgroundColor: 'var(--rk-surface)',
+                borderColor: 'var(--rk-border)',
+                marginBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Quick emoji reaction bar (DM non-deleted non-call messages) */}
+              {!activeChat.isGroup && !actionMsg.deleted && !actionMsg.callLog ? (
+                <div
+                  className="flex items-center justify-around px-3 py-3 border-b"
+                  style={{ borderColor: 'var(--rk-border-subtle)' }}
+                >
+                  {QUICK_REACTIONS.map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => {
+                        reactToMessage(activeChat.id, activeChat.isGroup, actionMsg.id, emoji);
+                        setActionMsg(null);
+                      }}
+                      className="w-10 h-10 rounded-full text-xl flex items-center justify-center hover:scale-125 active:scale-95 transition-transform cursor-pointer"
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              <div className="py-1.5">
+                {!actionMsg.deleted && !actionMsg.callLog ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const senderName =
+                        actionMsg.senderId === currentUser.uid
+                          ? 'You'
+                          : users[actionMsg.senderId]?.displayName || title || 'Friend';
+                      setReplyTo(buildReplyPreview(actionMsg, senderName));
+                      setEditingMsg(null);
+                      setActionMsg(null);
+                      window.setTimeout(() => composerRef.current?.focus(), 60);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold cursor-pointer hover:bg-white/5"
+                    style={{ color: 'var(--rk-text)' }}
+                  >
+                    <Reply size={17} /> Reply
+                  </button>
+                ) : null}
+
+                {!actionMsg.deleted && actionMsg.text ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(actionMsg.text).catch(() => undefined);
+                      showToast('Copied message');
+                      setActionMsg(null);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold cursor-pointer hover:bg-white/5"
+                    style={{ color: 'var(--rk-text)' }}
+                  >
+                    <Copy size={17} /> Copy
+                  </button>
+                ) : null}
+
+                {!activeChat.isGroup &&
+                actionMsg.senderId === currentUser.uid &&
+                !actionMsg.deleted &&
+                !actionMsg.callLog &&
+                !actionMsg.imageUrl &&
+                !actionMsg.attachment &&
+                actionMsg.text ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingMsg({ id: actionMsg.id, text: actionMsg.text });
+                      setDraft(actionMsg.text);
+                      setReplyTo(null);
+                      setActionMsg(null);
+                      window.setTimeout(() => {
+                        composerRef.current?.focus();
+                      }, 60);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold cursor-pointer hover:bg-white/5"
+                    style={{ color: 'var(--rk-text)' }}
+                  >
+                    <Edit3 size={17} /> Edit
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    deleteMessageForMe(actionMsg.id);
+                    setActionMsg(null);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold cursor-pointer hover:bg-white/5"
+                  style={{ color: 'var(--rk-text)' }}
+                >
+                  <Trash2 size={17} /> Delete for me
+                </button>
+
+                {!activeChat.isGroup &&
+                actionMsg.senderId === currentUser.uid &&
+                !actionMsg.deleted &&
+                !actionMsg.callLog ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      deleteMessage(activeChat.id, activeChat.isGroup, actionMsg.id);
+                      setActionMsg(null);
+                    }}
+                    className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold text-red-400 cursor-pointer hover:bg-white/5"
+                  >
+                    <Trash2 size={17} /> Unsend
+                  </button>
+                ) : null}
+              </div>
+            </div>
           </div>
         ) : null}
       </div>
@@ -2179,15 +2622,56 @@ export function ChatsScreen({
             return (
               <div
                 key={id}
-                className="relative flex items-center gap-3 px-4 py-3 border-b hover:bg-white/[0.03] transition-colors"
+                className="relative flex items-center gap-3 px-4 py-3 border-b hover:bg-white/[0.03] transition-colors select-none"
                 style={{
                   borderColor: 'var(--rk-border-subtle)',
                   backgroundColor: isUnread ? 'rgba(16, 185, 129, 0.08)' : undefined,
+                }}
+                onPointerDown={(e) => {
+                  if (e.button !== 0 && e.pointerType === 'mouse') return;
+                  const startX = e.clientX;
+                  const startY = e.clientY;
+                  if (chatLongPressRef.current) window.clearTimeout(chatLongPressRef.current.timer);
+                  const timer = window.setTimeout(() => {
+                    chatLongPressRef.current = null;
+                    setActionChatId(id);
+                    try {
+                      navigator.vibrate?.(18);
+                    } catch {
+                      // ignore
+                    }
+                  }, 450);
+                  chatLongPressRef.current = { timer, startX, startY };
+                }}
+                onPointerMove={(e) => {
+                  const st = chatLongPressRef.current;
+                  if (!st) return;
+                  if (Math.abs(e.clientX - st.startX) > 10 || Math.abs(e.clientY - st.startY) > 10) {
+                    window.clearTimeout(st.timer);
+                    chatLongPressRef.current = null;
+                  }
+                }}
+                onPointerUp={() => {
+                  if (chatLongPressRef.current) {
+                    window.clearTimeout(chatLongPressRef.current.timer);
+                    chatLongPressRef.current = null;
+                  }
+                }}
+                onPointerCancel={() => {
+                  if (chatLongPressRef.current) {
+                    window.clearTimeout(chatLongPressRef.current.timer);
+                    chatLongPressRef.current = null;
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setActionChatId(id);
                 }}
               >
                 <button
                   type="button"
                   onClick={() => {
+                    if (actionChatId === id) return;
                     if (
                       activeCall?.status === 'incoming' &&
                       !isGroup &&
@@ -2354,6 +2838,98 @@ export function ChatsScreen({
           })
         )}
       </div>
+
+      {/* Instagram-style Long-Press Chat Row Action Sheet */}
+      {actionChatId ? (() => {
+        const targetItem = listItems.find((it) =>
+          (it.kind === 'group' ? it.group.id : it.conversation.id) === actionChatId,
+        );
+        const pref = chatPrefs[actionChatId];
+        const targetTitle = targetItem
+          ? targetItem.kind === 'group'
+            ? targetItem.group.name
+            : users[targetItem.conversation.otherUid]?.displayName || 'Chat'
+          : 'Chat';
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-end justify-center p-3"
+            onClick={() => setActionChatId(null)}
+          >
+            <div
+              className="w-full max-w-[420px] rounded-3xl border shadow-2xl overflow-hidden"
+              style={{
+                backgroundColor: 'var(--rk-surface)',
+                borderColor: 'var(--rk-border)',
+                marginBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div
+                className="px-4 py-3 border-b flex items-center justify-between"
+                style={{ borderColor: 'var(--rk-border-subtle)' }}
+              >
+                <span className="text-sm font-bold truncate" style={{ color: 'var(--rk-text)' }}>
+                  {targetTitle}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActionChatId(null)}
+                  className="p-1 cursor-pointer"
+                  style={{ color: 'var(--rk-text-muted)' }}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="py-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateChatPref(actionChatId, { pinned: !pref?.pinned });
+                    setActionChatId(null);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold cursor-pointer hover:bg-white/5"
+                  style={{ color: 'var(--rk-text)' }}
+                >
+                  <Pin size={17} /> {pref?.pinned ? 'Unpin chat' : 'Pin chat'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateChatPref(actionChatId, { muted: !pref?.muted });
+                    setActionChatId(null);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold cursor-pointer hover:bg-white/5"
+                  style={{ color: 'var(--rk-text)' }}
+                >
+                  <BellOff size={17} /> {pref?.muted ? 'Unmute notifications' : 'Mute notifications'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateChatPref(actionChatId, { archived: !pref?.archived, pinned: false });
+                    setActionChatId(null);
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold cursor-pointer hover:bg-white/5"
+                  style={{ color: 'var(--rk-text)' }}
+                >
+                  <Archive size={17} /> {pref?.archived ? 'Unarchive chat' : 'Archive chat'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateChatPref(actionChatId, { deleted: true });
+                    setActionChatId(null);
+                    showToast('Chat removed from your view');
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold text-red-400 cursor-pointer hover:bg-white/5"
+                >
+                  <Trash2 size={17} /> Delete chat
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })() : null}
 
       {/* Create Group Modal */}
       <ModalShell

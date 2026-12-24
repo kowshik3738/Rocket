@@ -292,16 +292,18 @@ export function TogetherPlayer({
   const resolvedVideoSrc = useMemo(() => {
     if (!isHtml5Video || !isStreamUrlReady) return '';
     if (driveFileId) {
-      if (useServerStream || needsRemux) {
-        const params = new URLSearchParams({
-          remux: '1',
-          audio: String(selectedAudioIndex),
-          start: seekBaseSec.toFixed(1),
-        });
-        if (streamReloadKey > 0) params.set('r', String(streamReloadKey));
-        return apiUrl(`/api/together/drive-stream/${driveFileId}?${params.toString()}`);
+      const params = new URLSearchParams();
+      if (room.mediaUrl && /^https?:\/\//i.test(room.mediaUrl.trim())) {
+        params.set('url', room.mediaUrl.trim());
       }
-      return apiUrl(`/api/together/drive-stream/${driveFileId}`);
+      if (useServerStream || needsRemux) {
+        params.set('remux', '1');
+        params.set('audio', String(selectedAudioIndex));
+        params.set('start', seekBaseSec.toFixed(1));
+        if (streamReloadKey > 0) params.set('r', String(streamReloadKey));
+      }
+      const qs = params.toString();
+      return apiUrl(`/api/together/drive-stream/${driveFileId}${qs ? `?${qs}` : ''}`);
     }
     if (localFilename && (useServerStream || needsRemux)) {
       const params = new URLSearchParams({

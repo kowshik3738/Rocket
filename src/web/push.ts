@@ -16,6 +16,39 @@ export const PUSH_CHANNEL_CALLS = 'calls';
 
 const DEVICE_ID_STORAGE_KEY = 'rocket_push_device_id_v1';
 const LAST_TOKEN_STORAGE_KEY = 'rocket_push_last_token_v1';
+const HIDE_NOTIF_CONTENT_KEY = 'rocket_hide_notif_content_v1';
+
+export function getHideNotificationContentLocal(): boolean {
+  try {
+    return window.localStorage.getItem(HIDE_NOTIF_CONTENT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export async function syncHideNotificationContentPref(enabled: boolean): Promise<boolean> {
+  try {
+    window.localStorage.setItem(HIDE_NOTIF_CONTENT_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+  if (isMissingNativeServerUrl) return false;
+  try {
+    const idToken = await getIdTokenOrNull(false);
+    if (!idToken) return false;
+    const resp = await fetch(apiUrl('/api/push/preferences'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ hideContent: Boolean(enabled) }),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
 
 export interface PushChatPayload {
   chatId: string;
@@ -299,6 +332,10 @@ export async function initPushNotifications(uid: string): Promise<void> {
           }
           if (data.type === 'call' && data.subtype !== 'missed') {
             handleNotificationDataAction(data);
+            return;
+          }
+          if (getHideNotificationContentLocal()) {
+            handlers.onForegroundToast('Rocket: Content hidden');
             return;
           }
           const title = notification.title || '';
@@ -633,8 +670,9 @@ export function showWebNotification(
   if (Notification.permission !== 'granted') return;
   if (document.visibilityState === 'visible') return;
   try {
-    const n = new Notification(title, {
-      body,
+    const hide = getHideNotificationContentLocal();
+    const n = new Notification(hide ? 'Rocket' : title, {
+      body: hide ? 'Content hidden' : body,
       icon: '/pwa-192x192.png',
     });
     if (onClick) {

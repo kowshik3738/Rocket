@@ -122,6 +122,8 @@ interface TogetherContextValue {
   remoteCallStream: MediaStream | null;
   isCallMicMuted: boolean;
   isCallCameraOff: boolean;
+  callFacingMode: 'user' | 'environment';
+  isCallMinimized: boolean;
   isIncomingSilenced: boolean;
   isIncomingCallExpanded: boolean;
   callAudioRoute: CallAudioRoute;
@@ -130,6 +132,8 @@ interface TogetherContextValue {
   selectCallAudioRoute: (route: CallAudioRoute) => void;
   expandIncomingCall: () => void;
   collapseIncomingCall: () => void;
+  minimizeCall: () => void;
+  expandCall: () => void;
   startCall: (input: { peerUid: string; peerName: string; peerPhotoUrl?: string | null; kind: DirectCallKind }) => Promise<void>;
   acceptCall: () => Promise<void>;
   declineCall: () => void;
@@ -138,6 +142,7 @@ interface TogetherContextValue {
   openIncomingCallFromPush: (payload: PushIncomingCallPayload) => void;
   toggleCallMic: () => void;
   toggleCallCamera: () => void;
+  switchCallCamera: () => Promise<void>;
 }
 
 const TogetherContext = createContext<TogetherContextValue | null>(null);
@@ -210,6 +215,10 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const [remoteCallStream, setRemoteCallStream] = useState<MediaStream | null>(null);
   const [isCallMicMuted, setIsCallMicMuted] = useState(false);
   const [isCallCameraOff, setIsCallCameraOff] = useState(false);
+  const [callFacingMode, setCallFacingMode] = useState<'user' | 'environment'>('user');
+  const callFacingModeRef = useRef<'user' | 'environment'>('user');
+  callFacingModeRef.current = callFacingMode;
+  const [isCallMinimized, setIsCallMinimized] = useState(false);
   const [isIncomingSilenced, setIsIncomingSilenced] = useState(false);
   const [isIncomingCallExpanded, setIsIncomingCallExpanded] = useState(false);
   const [callAudioRoute, setCallAudioRoute] = useState<CallAudioRoute>('earpiece');
@@ -355,10 +364,17 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     setRemoteCallStream(null);
     setIsCallMicMuted(false);
     setIsCallCameraOff(false);
+    setCallFacingMode('user');
+    setIsCallMinimized(false);
     setIsIncomingCallExpanded(false);
     if (callAudioEnteredForRef.current) {
       callAudioEnteredForRef.current = null;
       exitNativeCallAudio();
+    }
+    try {
+      window.RocketNativeCall?.setCallPipActive?.(false, false);
+    } catch {
+      // ignore missing native bridge
     }
     setCallAudioRoute('earpiece');
     setAvailableCallAudioRoutes(['earpiece', 'speaker']);
@@ -2073,6 +2089,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       remoteCallStream,
       isCallMicMuted,
       isCallCameraOff,
+      callFacingMode,
+      isCallMinimized,
       isIncomingSilenced,
       isIncomingCallExpanded,
       callAudioRoute,
@@ -2593,6 +2611,79 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           return next;
         });
       },
+      switchCallCamera: async () => {
+        const call = activeCallRef.current;
+        const currentStream = directCallLocalStreamRef.current;
+        if (!call || call.kind !== 'video' || !currentStream) return;
+        const prevFacing = callFacingModeRef.current;
+        const nextFacing: 'user' | 'environment' = prevFacing === 'user' ? 'environment' : 'user';
+        const oldVideoTracks = currentStream.getVideoTracks();
+        const audioTracks = currentStream.getAudioTracks();
+        const wasOff = oldVideoTracks.length > 0 ? !oldVideoTracks[0].enabled : false;
+
+        // Release the active camera track first — Android WebView refuses to open
+        // rear and front cameras simultaneously on most devices.
+        for (const t of oldVideoTracks) {
+          try {
+            t.stop();
+          } catch {
+            // ignore
+          }
+        }
+
+        let newStream: MediaStream | null = null;
+        try {
+          newStream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { facingMode: { ideal: nextFacing } },
+          });
+        } catch {
+          // Restore previous camera if switching failed
+          try {
+            newStream = await navigator.mediaDevices.getUserMedia({
+              audio: false,
+              video: { facingMode: { ideal: prevFacing } },
+            });
+            showToast('Could not switch camera — restored previous camera.');
+          } catch {
+            showToast('Camera unavailable on this device.');
+            return;
+          }
+          const restoredTrack = newStream.getVideoTracks()[0];
+          if (restoredTrack) {
+            restoredTrack.enabled = !wasOff;
+            const merged = new MediaStream([...audioTracks, restoredTrack]);
+            directCallLocalStreamRef.current = merged;
+            setLocalCallStream(merged);
+            const sender = directCallPcRef.current?.getSenders().find((s) => s.track?.kind === 'video');
+            if (sender) void sender.replaceTrack(restoredTrack).catch(() => undefined);
+          }
+          return;
+        }
+
+        const newVideoTrack = newStream.getVideoTracks()[0];
+        if (!newVideoTrack) return;
+        newVideoTrack.enabled = !wasOff;
+        const merged = new MediaStream([...audioTracks, newVideoTrack]);
+        directCallLocalStreamRef.current = merged;
+        setLocalCallStream(merged);
+        setCallFacingMode(nextFacing);
+
+        const pc = directCallPcRef.current;
+        if (pc) {
+          const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+          if (videoSender) {
+            await videoSender.replaceTrack(newVideoTrack).catch(() => undefined);
+          } else {
+            pc.addTrack(newVideoTrack, merged);
+          }
+        }
+      },
+      minimizeCall: () => {
+        if (!activeCallRef.current || activeCallRef.current.status === 'incoming') return;
+        setIsCallMinimized(true);
+      },
+      expandCall: () => setIsCallMinimized(false),
     }),
     [
       connected,
@@ -2616,6 +2707,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       remoteCallStream,
       isCallMicMuted,
       isCallCameraOff,
+      callFacingMode,
+      isCallMinimized,
       isIncomingSilenced,
       isIncomingCallExpanded,
       callAudioRoute,
@@ -2634,6 +2727,24 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       uploadLocalVideo,
     ],
   );
+
+  // Inform Android native MainActivity whether a live call is active for auto-PiP on home/switch
+  useEffect(() => {
+    const isPipEligible = Boolean(
+      activeCall &&
+        (activeCall.status === 'outgoing' ||
+          activeCall.status === 'connecting' ||
+          activeCall.status === 'connected'),
+    );
+    try {
+      window.RocketNativeCall?.setCallPipActive?.(
+        isPipEligible,
+        Boolean(isPipEligible && activeCall?.kind === 'video'),
+      );
+    } catch {
+      // ignore non-native environments
+    }
+  }, [activeCall]);
 
   // Enter native call audio mode (Bluetooth > wired > earpiece/speaker) during active calls
   useEffect(() => {

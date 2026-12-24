@@ -15,38 +15,87 @@ const MAX_IMAGE_DIMENSION = 1600;
 const JPEG_QUALITY = 0.82;
 const SKIP_COMPRESS_BYTES = 180 * 1024; // Small files stay untouched
 
-function fileToArrayBuffer(file: Blob): Promise<ArrayBuffer> {
-  if (typeof file.arrayBuffer === 'function') {
-    return file.arrayBuffer();
+function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
+  const commaIdx = dataUrl.indexOf(',');
+  const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
   }
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (reader.result instanceof ArrayBuffer) resolve(reader.result);
-      else reject(new Error('Could not read file bytes.'));
-    };
-    reader.onerror = () => reject(new Error('Could not read selected file.'));
-    reader.readAsArrayBuffer(file);
-  });
+  return bytes.buffer;
 }
 
-async function maybeCompressImage(file: File): Promise<{ blob: Blob; mimeType: string; name: string }> {
-  const mime = (file.type || '').toLowerCase();
+async function fileToArrayBuffer(file: Blob): Promise<ArrayBuffer> {
+  let lastError: unknown = null;
+
+  if (typeof file.arrayBuffer === 'function') {
+    try {
+      return await file.arrayBuffer();
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  try {
+    return await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (reader.result instanceof ArrayBuffer) resolve(reader.result);
+        else reject(new Error('Could not read file bytes.'));
+      };
+      reader.onerror = () => reject(reader.error || new Error('Could not read selected file.'));
+      reader.readAsArrayBuffer(file);
+    });
+  } catch (err) {
+    lastError = err;
+  }
+
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') resolve(reader.result);
+        else reject(new Error('Could not read file data.'));
+      };
+      reader.onerror = () => reject(reader.error || new Error('Could not read selected file.'));
+      reader.readAsDataURL(file);
+    });
+    return dataUrlToArrayBuffer(dataUrl);
+  } catch (err) {
+    lastError = err;
+  }
+
+  const msg = lastError instanceof Error ? lastError.message : '';
+  if (/notreadable|permission|could not be read/i.test(msg)) {
+    throw new Error(
+      'Could not read the selected file from your phone. Please pick it again from your Gallery or Files app.',
+    );
+  }
+  throw lastError instanceof Error ? lastError : new Error('Could not read selected file.');
+}
+
+async function maybeCompressImage(
+  sourceBlob: Blob,
+  mimeType: string,
+  fileName: string,
+): Promise<{ blob: Blob; mimeType: string; name: string }> {
+  const mime = (mimeType || '').toLowerCase();
   if (
     !mime.startsWith('image/') ||
     mime === 'image/gif' ||
     mime === 'image/svg+xml' ||
-    file.size <= SKIP_COMPRESS_BYTES
+    sourceBlob.size <= SKIP_COMPRESS_BYTES
   ) {
-    return { blob: file, mimeType: file.type || 'application/octet-stream', name: file.name || 'media' };
+    return { blob: sourceBlob, mimeType: mimeType || 'application/octet-stream', name: fileName || 'media' };
   }
 
   return new Promise((resolve) => {
-    const objectUrl = URL.createObjectURL(file);
+    const objectUrl = URL.createObjectURL(sourceBlob);
     const img = new Image();
     const fallback = () => {
       URL.revokeObjectURL(objectUrl);
-      resolve({ blob: file, mimeType: file.type || 'image/jpeg', name: file.name || 'photo.jpg' });
+      resolve({ blob: sourceBlob, mimeType: mimeType || 'image/jpeg', name: fileName || 'photo.jpg' });
     };
 
     img.onload = () => {
@@ -73,11 +122,11 @@ async function maybeCompressImage(file: File): Promise<{ blob: Blob; mimeType: s
         canvas.toBlob(
           (compressed) => {
             URL.revokeObjectURL(objectUrl);
-            if (!compressed || compressed.size === 0 || (compressed.size >= file.size && scale === 1)) {
-              resolve({ blob: file, mimeType: file.type || 'image/jpeg', name: file.name || 'photo.jpg' });
+            if (!compressed || compressed.size === 0 || (compressed.size >= sourceBlob.size && scale === 1)) {
+              resolve({ blob: sourceBlob, mimeType: mimeType || 'image/jpeg', name: fileName || 'photo.jpg' });
               return;
             }
-            const base = (file.name || 'photo').replace(/\.[^.]+$/, '');
+            const base = (fileName || 'photo').replace(/\.[^.]+$/, '');
             resolve({ blob: compressed, mimeType: 'image/jpeg', name: `${base}.jpg` });
           },
           'image/jpeg',
@@ -92,9 +141,25 @@ async function maybeCompressImage(file: File): Promise<{ blob: Blob; mimeType: s
   });
 }
 
+function inferMimeFromFile(file: File): string {
+  if (file.type && file.type.trim()) return file.type.trim();
+  const lower = (file.name || '').toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.heic') || lower.endsWith('.heif')) return 'image/heic';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.mkv')) return 'video/x-matroska';
+  return 'application/octet-stream';
+}
+
 /**
- * Reliable cross-platform upload helper using XMLHttpRequest + ArrayBuffer bytes
- * so Android Capacitor WebView never throws "TypeError: Failed to fetch" on raw File bodies.
+ * Reliable cross-platform upload helper using eager in-memory byte reads + XMLHttpRequest
+ * so Android Capacitor WebView never hits NotReadableError on expiring Photo Picker URIs
+ * or "TypeError: Failed to fetch" on raw File bodies.
  */
 export async function uploadMediaFile(
   file: File,
@@ -105,25 +170,42 @@ export async function uploadMediaFile(
   },
 ): Promise<UploadedMediaResult> {
   const maxBytes = opts?.maxBytes ?? 48 * 1024 * 1024;
+  const fileName = file.name || 'media';
+  const fileMime = inferMimeFromFile(file);
+
+  // CRITICAL: Start reading bytes from the File synchronously BEFORE any await!
+  // On Android WebView, awaiting auth tokens or compression first can cause the
+  // scoped Photo Picker content:// URI to expire and throw NotReadableError.
+  const rawBufferPromise = fileToArrayBuffer(file);
+
   if (file.size === 0) {
+    rawBufferPromise.catch(() => undefined);
     throw new Error('Selected file is empty.');
   }
+
+  // Wait for raw bytes right away so the temporary URI is no longer needed
+  const rawBytes = await rawBufferPromise;
+  if (rawBytes.byteLength === 0) {
+    throw new Error('Selected file is empty.');
+  }
+
   const token = await getIdTokenOrNull();
   if (!token) {
     throw new Error('Please sign in to upload media.');
   }
 
+  const inMemoryBlob = new Blob([rawBytes], { type: fileMime });
   const prepared =
-    opts?.compressImage !== false && file.type.startsWith('image/')
-      ? await maybeCompressImage(file)
-      : { blob: file, mimeType: file.type || 'application/octet-stream', name: file.name || 'media' };
+    opts?.compressImage !== false && fileMime.startsWith('image/')
+      ? await maybeCompressImage(inMemoryBlob, fileMime, fileName)
+      : { blob: inMemoryBlob, mimeType: fileMime, name: fileName };
 
   if (prepared.blob.size > maxBytes) {
     const mb = Math.round(maxBytes / (1024 * 1024));
     throw new Error(`File is too large (max ${mb} MB). Try a shorter video or smaller photo.`);
   }
 
-  const bytes = await fileToArrayBuffer(prepared.blob);
+  const bytes = prepared.blob === inMemoryBlob ? rawBytes : await fileToArrayBuffer(prepared.blob);
   const endpoint = apiUrl('/api/chats/upload');
 
   return new Promise((resolve, reject) => {

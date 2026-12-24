@@ -14,6 +14,7 @@ interface RocketNativeCallBridge {
   stopRinging?: () => void;
   silence?: () => void;
   consumePendingCallAction?: () => string | null;
+  setCallPipActive?: (active: boolean, isVideo: boolean) => void;
 }
 
 declare global {

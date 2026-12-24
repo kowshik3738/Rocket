@@ -46,11 +46,15 @@ export function HomeScreen({
   onOpenFriends,
   onOpenCreatePost,
   onOpenDirectChat,
+  backHandlerRef,
+  onOverlayChange,
 }: {
   onOpenChats: () => void;
   onOpenFriends: () => void;
   onOpenCreatePost: () => void;
   onOpenDirectChat: (uid: string) => void;
+  backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
+  onOverlayChange?: (open: boolean) => void;
 }) {
   const {
     currentUser,
@@ -97,6 +101,39 @@ export function HomeScreen({
 
   const isViewingOwnStory = Boolean(activeStory && activeStory.authorUid === currentUser.uid);
   const activeStoryId = activeStory?.id || '';
+
+  useEffect(() => {
+    onOverlayChange?.(Boolean(createStoryOpen || activeStory || viewersOpen || confirmDeleteStory));
+  }, [createStoryOpen, activeStory, viewersOpen, confirmDeleteStory, onOverlayChange]);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (confirmDeleteStory) {
+        setConfirmDeleteStory(false);
+        return true;
+      }
+      if (viewersOpen) {
+        setViewersOpen(false);
+        return true;
+      }
+      if (activeStory) {
+        setActiveStory(null);
+        setViewersOpen(false);
+        setStoryReply('');
+        return true;
+      }
+      if (createStoryOpen) {
+        setCreateStoryOpen(false);
+        setStoryUploadError('');
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, confirmDeleteStory, viewersOpen, activeStory, createStoryOpen]);
 
   useEffect(() => {
     if (!activeStoryId || !isViewingOwnStory) {

@@ -39,6 +39,8 @@ function RocketShell() {
     dismissGameInvite,
     openIncomingCallFromPush,
     activeCall,
+    isCallMinimized,
+    minimizeCall,
     isIncomingCallExpanded,
     collapseIncomingCall,
     leaveRoom,
@@ -49,8 +51,10 @@ function RocketShell() {
   const [viewingUserUid, setViewingUserUid] = useState<string | null>(null);
   const [pendingChat, setPendingChat] = useState<{ id: string; isGroup: boolean } | null>(null);
   const [chatThreadOpen, setChatThreadOpen] = useState(false);
+  const [homeOverlayOpen, setHomeOverlayOpen] = useState(false);
   const activeChatRef = useRef<{ id: string; isGroup: boolean } | null>(null);
   const chatBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const homeBackHandlerRef = useRef<(() => boolean) | null>(null);
   const backHandlerImplRef = useRef<() => boolean>(() => false);
 
   useEffect(() => {
@@ -96,12 +100,25 @@ function RocketShell() {
       collapseIncomingCall();
       return true;
     }
+    if (
+      activeCall &&
+      (activeCall.status === 'outgoing' ||
+        activeCall.status === 'connecting' ||
+        activeCall.status === 'connected') &&
+      !isCallMinimized
+    ) {
+      minimizeCall();
+      return true;
+    }
     if (viewingUserUid) {
       setViewingUserUid(null);
       return true;
     }
     if (showFriends) {
       setShowFriends(false);
+      return true;
+    }
+    if (activeTab === 'home' && homeBackHandlerRef.current?.()) {
       return true;
     }
     if (activeTab === 'chats' && chatBackHandlerRef.current?.()) {
@@ -135,8 +152,16 @@ function RocketShell() {
     Boolean(viewingUserUid) ||
     showFriends ||
     chatThreadOpen ||
+    homeOverlayOpen ||
     activeTab !== 'home' ||
     Boolean(activeCall?.status === 'incoming' && isIncomingCallExpanded) ||
+    Boolean(
+      activeCall &&
+        (activeCall.status === 'outgoing' ||
+          activeCall.status === 'connecting' ||
+          activeCall.status === 'connected') &&
+        !isCallMinimized,
+    ) ||
     Boolean(activeRoom) ||
     Boolean(activeGame);
 
@@ -210,7 +235,10 @@ function RocketShell() {
       {/* Centered Responsive Orbit Column */}
       <main
         className="w-full max-w-[540px] min-w-0 min-h-screen relative overflow-x-hidden sm:border-x"
-        style={{ borderColor: 'var(--rk-border-subtle)' }}
+        style={{
+          borderColor: 'var(--rk-border-subtle)',
+          paddingTop: activeCall && isCallMinimized ? '36px' : undefined,
+        }}
       >
         {/* Live 1-on-1 Voice & Video Calls */}
         <CallOverlay inChatsTab={activeTab === 'chats' && !showFriends && !viewingUserUid} />
@@ -307,6 +335,8 @@ function RocketShell() {
             onOpenFriends={() => setShowFriends(true)}
             onOpenCreatePost={() => setActiveTab('create')}
             onOpenDirectChat={handleOpenDirectChat}
+            backHandlerRef={homeBackHandlerRef}
+            onOverlayChange={setHomeOverlayOpen}
           />
         ) : activeTab === 'together' ? (
           <TogetherScreen />
