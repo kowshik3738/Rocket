@@ -1,6 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  Check,
   ExternalLink,
+  Languages,
+  Loader2,
   Maximize,
   MonitorPlay,
   MonitorStop,
@@ -9,15 +13,18 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  Subtitles,
   Trash2,
+  Upload,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { apiUrl } from '../config';
+import { getIdTokenOrNull } from '../firebase';
 import { canCaptureScreen } from '../native-screen-share';
 import { FloatingReaction } from '../together-client';
 import {
-  extractGoogleDriveEmbedUrl,
   extractGoogleDriveFileId,
   extractYouTubeId,
   formatPlaybackTime,
@@ -67,6 +74,45 @@ interface YTPlayerInstance {
   destroy: () => void;
 }
 
+interface MediaAudioTrack {
+  audioIndex: number;
+  language: string;
+  title: string;
+  codec: string;
+  channels: number;
+  label: string;
+  isDefault: boolean;
+}
+
+interface MediaSubtitleTrack {
+  subIndex: number;
+  language: string;
+  title: string;
+  codec: string;
+  label: string;
+  isTextBased: boolean;
+  isDefault: boolean;
+}
+
+interface CustomSubtitleEntry {
+  id: string;
+  label: string;
+  cues: SubtitleCue[];
+}
+
+interface SubtitleCue {
+  start: number;
+  end: number;
+  text: string;
+}
+
+interface NativeAudioTrackLike {
+  id?: string;
+  language?: string;
+  label?: string;
+  enabled: boolean;
+}
+
 let ytApiPromise: Promise<void> | null = null;
 function loadYouTubeIframeApi(): Promise<void> {
   if (window.YT?.Player) return Promise.resolve();
@@ -89,6 +135,68 @@ function loadYouTubeIframeApi(): Promise<void> {
 }
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2];
+
+function parseTimestampToSeconds(raw: string): number {
+  const clean = raw.trim().replace(',', '.');
+  const parts = clean.split(':');
+  if (parts.length === 3) {
+    return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
+  }
+  if (parts.length === 2) {
+    return Number(parts[0]) * 60 + Number(parts[1]);
+  }
+  return Number(clean) || 0;
+}
+
+function stripSubtitleTags(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, '')
+    .replace(/\{[^}]+\}/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim();
+}
+
+function parseSubtitlesToCues(rawContent: string): SubtitleCue[] {
+  const normalized = rawContent
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: SubtitleCue[] = [];
+  for (const block of blocks) {
+    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0) continue;
+    const timingIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timingIdx < 0) continue;
+    const timingLine = lines[timingIdx];
+    const [startRaw, restRaw] = timingLine.split('-->');
+    if (!startRaw || !restRaw) continue;
+    const endRaw = restRaw.trim().split(/\s+/)[0];
+    const start = parseTimestampToSeconds(startRaw);
+    const end = parseTimestampToSeconds(endRaw);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    const text = lines
+      .slice(timingIdx + 1)
+      .map(stripSubtitleTags)
+      .filter(Boolean)
+      .join('\n');
+    if (text) {
+      cues.push({ start, end, text });
+    }
+  }
+  return cues;
+}
+
+function extractLocalFilename(mediaUrl: string): string | null {
+  const idx = mediaUrl.indexOf('/api/together/media/');
+  if (idx < 0) return null;
+  const rest = mediaUrl.slice(idx + '/api/together/media/'.length).split('?')[0];
+  return /^[a-f0-9-]+\.(mp4|webm|ogg|mov|mkv)$/i.test(rest) ? rest : null;
+}
 
 export function TogetherPlayer({
   room,
@@ -121,38 +229,105 @@ export function TogetherPlayer({
   const screenVideoRef = useRef<HTMLVideoElement>(null);
   const ytHostRef = useRef<HTMLDivElement>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
+  const subFileInputRef = useRef<HTMLInputElement>(null);
   const isRemoteSyncRef = useRef(false);
   const loadedYtVideoIdRef = useRef<string | null>(null);
+  const resumeAfterReloadRef = useRef(false);
+  const seekBaseRef = useRef(0);
 
   const [displayTime, setDisplayTime] = useState(room.playback.currentTime);
   const [duration, setDuration] = useState(0);
   const [muted, setMuted] = useState(false);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [isBuffering, setIsBuffering] = useState(false);
   const [ytReady, setYtReady] = useState(false);
   const [ytError, setYtError] = useState<string | null>(null);
-  const [driveUseIframeFallback, setDriveUseIframeFallback] = useState(false);
+
+  // Language (Audio) & Subtitles (CC) state
+  const [probeLoading, setProbeLoading] = useState(false);
+  const [probeDone, setProbeDone] = useState(false);
+  const [needsRemux, setNeedsRemux] = useState(false);
+  const [fileNameHint, setFileNameHint] = useState('');
+  const [audioTracks, setAudioTracks] = useState<MediaAudioTrack[]>([]);
+  const [subtitleTracks, setSubtitleTracks] = useState<MediaSubtitleTrack[]>([]);
+  const [nativeAudioTracks, setNativeAudioTracks] = useState<Array<{ index: number; label: string }>>([]);
+  const [selectedAudioIndex, setSelectedAudioIndex] = useState<number>(0);
+  const [useServerStream, setUseServerStream] = useState(false);
+  const [seekBaseSec, setSeekBaseSec] = useState(0);
+  const [streamReloadKey, setStreamReloadKey] = useState(0);
+
+  const [activeSubtitleKey, setActiveSubtitleKey] = useState<string>('off'); // 'off' | 'embedded:<idx>' | 'custom:<id>'
+  const [subtitleCues, setSubtitleCues] = useState<SubtitleCue[]>([]);
+  const [subtitleLoading, setSubtitleLoading] = useState(false);
+  const [subtitleError, setSubtitleError] = useState<string | null>(null);
+  const [subtitleOffsetSec, setSubtitleOffsetSec] = useState(0);
+  const [customSubtitles, setCustomSubtitles] = useState<CustomSubtitleEntry[]>([]);
+  const [openMenu, setOpenMenu] = useState<'none' | 'audio' | 'subtitles'>('none');
+  const [activeCueText, setActiveCueText] = useState('');
 
   const canScreenShare = canCaptureScreen();
   const activeScreenStream = localScreenStream || remoteScreenStream;
   const hasMedia = Boolean(room.mediaUrl && room.mediaUrl.trim());
   const ytId = room.sourceType === 'youtube' && hasMedia ? extractYouTubeId(room.mediaUrl) : null;
   const driveFileId = room.sourceType === 'drive' && hasMedia ? extractGoogleDriveFileId(room.mediaUrl) : null;
-  const driveEmbedUrl =
-    room.sourceType === 'drive' && hasMedia ? extractGoogleDriveEmbedUrl(room.mediaUrl) : null;
-  const driveStreamUrl = driveFileId ? apiUrl(`/api/together/drive-stream/${driveFileId}`) : null;
+  const localFilename =
+    room.sourceType === 'local_file' && hasMedia ? extractLocalFilename(room.mediaUrl) : null;
+
   const isHtml5Video =
     hasMedia &&
     (room.sourceType === 'video_url' ||
       room.sourceType === 'local_file' ||
-      (room.sourceType === 'drive' && Boolean(driveStreamUrl) && !driveUseIframeFallback));
-  const resolvedVideoSrc =
-    room.sourceType === 'drive' && driveStreamUrl
-      ? driveStreamUrl
-      : room.mediaUrl.startsWith('/')
-        ? apiUrl(room.mediaUrl)
-        : room.mediaUrl;
+      (room.sourceType === 'drive' && Boolean(driveFileId)));
+
+  const canProbeTracks =
+    isHtml5Video && (Boolean(driveFileId) || Boolean(localFilename) || isValidSafeUrl(room.mediaUrl));
+
   const conf = WATCH_SOURCE_CONFIG[room.sourceType];
+
+  // Wait for Drive/local probe before forcing direct vs remuxed stream so MKV/EAC3 plays seamlessly
+  const isStreamUrlReady = !driveFileId || probeDone || Boolean(videoError);
+
+  const resolvedVideoSrc = useMemo(() => {
+    if (!isHtml5Video || !isStreamUrlReady) return '';
+    if (driveFileId) {
+      if (useServerStream || needsRemux) {
+        const params = new URLSearchParams({
+          remux: '1',
+          audio: String(selectedAudioIndex),
+          start: seekBaseSec.toFixed(1),
+        });
+        if (streamReloadKey > 0) params.set('r', String(streamReloadKey));
+        return apiUrl(`/api/together/drive-stream/${driveFileId}?${params.toString()}`);
+      }
+      return apiUrl(`/api/together/drive-stream/${driveFileId}`);
+    }
+    if (localFilename && (useServerStream || needsRemux)) {
+      const params = new URLSearchParams({
+        audio: String(selectedAudioIndex),
+        start: seekBaseSec.toFixed(1),
+      });
+      if (streamReloadKey > 0) params.set('r', String(streamReloadKey));
+      return apiUrl(`/api/together/media-stream/${localFilename}?${params.toString()}`);
+    }
+    return room.mediaUrl.startsWith('/') ? apiUrl(room.mediaUrl) : room.mediaUrl;
+  }, [
+    isHtml5Video,
+    isStreamUrlReady,
+    driveFileId,
+    localFilename,
+    useServerStream,
+    needsRemux,
+    selectedAudioIndex,
+    seekBaseSec,
+    streamReloadKey,
+    room.mediaUrl,
+  ]);
+
+  const isRemuxedStream = Boolean(
+    (driveFileId || localFilename) && (useServerStream || needsRemux),
+  );
 
   const getExpectedTime = () => {
     const nowServer = Date.now() + serverOffsetMs;
@@ -161,14 +336,113 @@ export function TogetherPlayer({
     return Math.max(0, room.playback.currentTime + elapsed * room.playback.playbackRate);
   };
 
+  const getEffectiveVideoTime = () => {
+    if (!videoRef.current) return displayTime;
+    const raw = Number.isFinite(videoRef.current.currentTime) ? videoRef.current.currentTime : 0;
+    return isRemuxedStream ? seekBaseRef.current + raw : raw;
+  };
+
   // Reset per-video state when switching sources/URLs
   useEffect(() => {
     setAutoplayBlocked(false);
     setVideoError(null);
+    setErrorCode(null);
     setYtError(null);
-    setDriveUseIframeFallback(false);
+    setIsBuffering(false);
     setDuration(0);
+    setProbeDone(false);
+    setNeedsRemux(false);
+    setFileNameHint('');
+    setAudioTracks([]);
+    setSubtitleTracks([]);
+    setNativeAudioTracks([]);
+    setSelectedAudioIndex(0);
+    setUseServerStream(false);
+    setSeekBaseSec(0);
+    seekBaseRef.current = 0;
+    setStreamReloadKey(0);
+    setActiveSubtitleKey('off');
+    setSubtitleCues([]);
+    setSubtitleError(null);
+    setSubtitleOffsetSec(0);
+    setActiveCueText('');
+    setOpenMenu('none');
   }, [room.mediaUrl, room.sourceType]);
+
+  // Discover real audio language tracks, subtitles, duration & codec compatibility via ffprobe
+  const [probeRetryTick, setProbeRetryTick] = useState(0);
+  useEffect(() => {
+    if (!canProbeTracks || activeScreenStream) {
+      setProbeDone(true);
+      return;
+    }
+    let cancelled = false;
+    const controller = new AbortController();
+    setProbeLoading(true);
+    setVideoError(null);
+    setErrorCode(null);
+
+    const params = new URLSearchParams({
+      sourceType: room.sourceType,
+      mediaUrl: room.mediaUrl,
+    });
+    void fetch(apiUrl(`/api/together/media-tracks?${params.toString()}`), {
+      signal: controller.signal,
+    })
+      .then(async (resp) => {
+        const data = (await resp.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+          errorCode?: string;
+          fileName?: string;
+          duration?: number;
+          needsRemux?: boolean;
+          audioTracks?: MediaAudioTrack[];
+          subtitleTracks?: MediaSubtitleTrack[];
+        } | null;
+        if (cancelled) return;
+        if (!resp.ok || data?.ok === false) {
+          setErrorCode(data?.errorCode || 'unavailable');
+          setVideoError(
+            data?.error ||
+              (room.sourceType === 'drive'
+                ? 'Could not stream this Google Drive video. Make sure sharing is set to "Anyone with the link — Viewer".'
+                : 'Could not read this video stream.'),
+          );
+          setProbeDone(true);
+          return;
+        }
+        if (data) {
+          if (data.fileName) setFileNameHint(data.fileName);
+          if (typeof data.duration === 'number' && data.duration > 0) setDuration(data.duration);
+          const aTracks = Array.isArray(data.audioTracks) ? data.audioTracks : [];
+          const sTracks = Array.isArray(data.subtitleTracks) ? data.subtitleTracks : [];
+          setAudioTracks(aTracks);
+          setSubtitleTracks(sTracks);
+          const defaultAudio = aTracks.find((t) => t.isDefault) || aTracks[0];
+          if (defaultAudio) setSelectedAudioIndex(defaultAudio.audioIndex);
+          if (data.needsRemux) {
+            setNeedsRemux(true);
+            setUseServerStream(true);
+          }
+        }
+        setProbeDone(true);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof Error && err.name === 'AbortError') return;
+        // Let HTML5 video still attempt playback if metadata probe fails transiently
+        setProbeDone(true);
+      })
+      .finally(() => {
+        if (!cancelled) setProbeLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [canProbeTracks, room.sourceType, room.mediaUrl, activeScreenStream, probeRetryTick]);
 
   const safePlayVideo = (video: HTMLVideoElement, fromUserGesture = false) => {
     const playPromise = video.play();
@@ -183,11 +457,8 @@ export function TogetherPlayer({
       })
       .catch((err: unknown) => {
         const name = err instanceof Error ? err.name : '';
-        if (name === 'AbortError') {
-          return;
-        }
+        if (name === 'AbortError') return;
         if (fromUserGesture && !video.muted) {
-          // Safari/iOS may require muted playback if audio autoplay is restricted in iframe
           video.muted = true;
           setMuted(true);
           video
@@ -198,20 +469,16 @@ export function TogetherPlayer({
             })
             .catch(() => {
               setAutoplayBlocked(false);
-              setVideoError('This video could not be played in your browser. Try another video link or share your tab.');
             });
           return;
         }
         if (name === 'NotAllowedError') {
           setAutoplayBlocked(true);
-        } else if (fromUserGesture) {
-          setAutoplayBlocked(false);
-          setVideoError('This video could not be played in your browser. Try another video link or share your tab.');
         }
       });
   };
 
-  // Attach live WebRTC screen stream to screen video element
+  // Attach live WebRTC screen stream
   useEffect(() => {
     if (screenVideoRef.current && activeScreenStream) {
       screenVideoRef.current.srcObject = activeScreenStream;
@@ -234,11 +501,7 @@ export function TogetherPlayer({
     let cancelled = false;
     void loadYouTubeIframeApi().then(() => {
       if (cancelled || !ytHostRef.current || !window.YT?.Player) return;
-
-      if (ytPlayerRef.current && loadedYtVideoIdRef.current === ytId) {
-        return;
-      }
-
+      if (ytPlayerRef.current && loadedYtVideoIdRef.current === ytId) return;
       if (ytPlayerRef.current) {
         ytPlayerRef.current.destroy();
         ytPlayerRef.current = null;
@@ -258,6 +521,7 @@ export function TogetherPlayer({
           modestbranding: 1,
           playsinline: 1,
           controls: canControl ? 1 : 0,
+          cc_load_policy: 0,
           origin: window.location.origin,
         },
         events: {
@@ -269,11 +533,8 @@ export function TogetherPlayer({
             isRemoteSyncRef.current = true;
             if (targetTime > 1) e.target.seekTo(targetTime, true);
             e.target.setPlaybackRate(room.playback.playbackRate);
-            if (room.playback.isPlaying) {
-              e.target.playVideo();
-            } else {
-              e.target.pauseVideo();
-            }
+            if (room.playback.isPlaying) e.target.playVideo();
+            else e.target.pauseVideo();
             window.setTimeout(() => {
               isRemoteSyncRef.current = false;
             }, 600);
@@ -309,7 +570,6 @@ export function TogetherPlayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ytId, Boolean(activeScreenStream)]);
 
-  // Cleanup YouTube player on unmount
   useEffect(() => {
     return () => {
       if (ytPlayerRef.current) {
@@ -318,6 +578,28 @@ export function TogetherPlayer({
       }
     };
   }, []);
+
+  // Seek helper for both direct MP4 and server remuxed streams
+  const seekHtml5To = (targetSec: number, keepPlaying: boolean) => {
+    const safeTarget = Math.max(0, targetSec);
+    if (isRemuxedStream) {
+      resumeAfterReloadRef.current = keepPlaying;
+      seekBaseRef.current = safeTarget;
+      setSeekBaseSec(safeTarget);
+      setDisplayTime(safeTarget);
+      setIsBuffering(true);
+      setStreamReloadKey((k) => k + 1);
+      return;
+    }
+    const v = videoRef.current;
+    if (!v) return;
+    try {
+      v.currentTime = safeTarget;
+      setDisplayTime(safeTarget);
+    } catch {
+      // wait for metadata
+    }
+  };
 
   // Apply authoritative playback state changes to YouTube OR HTML5 <video>
   useEffect(() => {
@@ -332,26 +614,20 @@ export function TogetherPlayer({
         player.seekTo(targetTime, true);
       }
       player.setPlaybackRate(room.playback.playbackRate);
-      if (room.playback.isPlaying) {
-        player.playVideo();
-      } else {
-        player.pauseVideo();
-      }
+      if (room.playback.isPlaying) player.playVideo();
+      else player.pauseVideo();
       window.setTimeout(() => {
         isRemoteSyncRef.current = false;
       }, 450);
       return;
     }
 
-    if (videoRef.current && isHtml5Video) {
+    if (videoRef.current && isHtml5Video && resolvedVideoSrc) {
       const v = videoRef.current;
       isRemoteSyncRef.current = true;
-      if (Math.abs(v.currentTime - targetTime) > 1.2) {
-        try {
-          v.currentTime = targetTime;
-        } catch {
-          // wait for metadata
-        }
+      const localTime = getEffectiveVideoTime();
+      if (Math.abs(localTime - targetTime) > 1.8) {
+        seekHtml5To(targetTime, room.playback.isPlaying);
       }
       v.playbackRate = room.playback.playbackRate;
       if (room.playback.isPlaying) {
@@ -372,18 +648,20 @@ export function TogetherPlayer({
     room.playback.updatedAt,
     ytReady,
     isHtml5Video,
+    resolvedVideoSrc,
   ]);
 
-  // Smooth clock ticker + gentle drift correction every 500ms
+  // Smooth clock ticker + gentle drift correction + subtitle cue sync
   useEffect(() => {
     const timer = window.setInterval(() => {
+      let currentSec = displayTime;
       if (ytPlayerRef.current && ytReady) {
-        const cur = ytPlayerRef.current.getCurrentTime?.() || 0;
+        currentSec = ytPlayerRef.current.getCurrentTime?.() || 0;
         const dur = ytPlayerRef.current.getDuration?.() || 0;
-        setDisplayTime(cur);
+        setDisplayTime(currentSec);
         if (dur > 0) setDuration(dur);
         const expected = getExpectedTime();
-        if (room.playback.isPlaying && dur > 0 && Math.abs(cur - expected) > 2.5) {
+        if (room.playback.isPlaying && dur > 0 && Math.abs(currentSec - expected) > 2.5) {
           isRemoteSyncRef.current = true;
           ytPlayerRef.current.seekTo(expected, true);
           window.setTimeout(() => {
@@ -392,33 +670,56 @@ export function TogetherPlayer({
         }
       } else if (videoRef.current && isHtml5Video) {
         const v = videoRef.current;
-        setDisplayTime(v.currentTime);
-        if (Number.isFinite(v.duration) && v.duration > 0) setDuration(v.duration);
+        currentSec = getEffectiveVideoTime();
+        setDisplayTime(currentSec);
+        if (!isRemuxedStream && Number.isFinite(v.duration) && v.duration > 0) {
+          setDuration(v.duration);
+        }
         const expected = getExpectedTime();
-        if (room.playback.isPlaying && !v.paused && Math.abs(v.currentTime - expected) > 2.0) {
+        if (room.playback.isPlaying && !v.paused && Math.abs(currentSec - expected) > 2.5) {
           isRemoteSyncRef.current = true;
-          v.currentTime = expected;
+          if (!isRemuxedStream) {
+            v.currentTime = expected;
+          }
           window.setTimeout(() => {
             isRemoteSyncRef.current = false;
           }, 300);
         }
       } else {
-        setDisplayTime(getExpectedTime());
+        currentSec = getExpectedTime();
+        setDisplayTime(currentSec);
       }
-    }, 500);
+
+      if (subtitleCues.length > 0 && activeSubtitleKey !== 'off') {
+        const t = currentSec - subtitleOffsetSec;
+        const cue = subtitleCues.find((c) => t >= c.start && t <= c.end);
+        setActiveCueText(cue ? cue.text : '');
+      } else {
+        setActiveCueText('');
+      }
+    }, 200);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room.playback, ytReady, isHtml5Video, serverOffsetMs]);
+  }, [
+    room.playback,
+    ytReady,
+    isHtml5Video,
+    isRemuxedStream,
+    serverOffsetMs,
+    subtitleCues,
+    activeSubtitleKey,
+    subtitleOffsetSec,
+  ]);
 
   const handleTogglePlay = () => {
     if (!canControl) return;
     const willPlay = !room.playback.isPlaying;
-    const current = ytPlayerRef.current && ytReady
-      ? ytPlayerRef.current.getCurrentTime()
-      : videoRef.current && isHtml5Video
-        ? videoRef.current.currentTime
-        : displayTime;
-    // Unlock HTML5 video inside the direct user click gesture so Safari/iOS allows playback
+    const current =
+      ytPlayerRef.current && ytReady
+        ? ytPlayerRef.current.getCurrentTime()
+        : videoRef.current && isHtml5Video
+          ? getEffectiveVideoTime()
+          : displayTime;
     if (willPlay && videoRef.current && isHtml5Video) {
       safePlayVideo(videoRef.current, true);
     }
@@ -427,13 +728,20 @@ export function TogetherPlayer({
 
   const handleSeekBy = (deltaSec: number) => {
     if (!canControl) return;
-    const next = Math.max(0, displayTime + deltaSec);
+    const next = Math.max(0, Math.min(duration > 0 ? duration : 86400, displayTime + deltaSec));
+    if (isHtml5Video) seekHtml5To(next, room.playback.isPlaying);
     onSendPlayback('seek', { currentTime: next });
   };
 
   const handleScrub = (nextSec: number) => {
     if (!canControl) return;
     setDisplayTime(nextSec);
+    if (isHtml5Video && !isRemuxedStream) seekHtml5To(nextSec, room.playback.isPlaying);
+  };
+
+  const handleScrubCommit = (nextSec: number) => {
+    if (!canControl) return;
+    if (isHtml5Video) seekHtml5To(nextSec, room.playback.isPlaying);
     onSendPlayback('seek', { currentTime: nextSec });
   };
 
@@ -465,10 +773,147 @@ export function TogetherPlayer({
     onSendPlayback('rate', { playbackRate: nextRate });
   };
 
+  const handleSelectAudioTrack = (trackIndex: number) => {
+    setOpenMenu('none');
+    if (nativeAudioTracks.length > 0 && audioTracks.length === 0 && videoRef.current) {
+      const nativeList = (videoRef.current as unknown as { audioTracks?: ArrayLike<NativeAudioTrackLike> })
+        .audioTracks;
+      if (nativeList) {
+        for (let i = 0; i < nativeList.length; i++) {
+          nativeList[i].enabled = i === trackIndex;
+        }
+        setSelectedAudioIndex(trackIndex);
+        return;
+      }
+    }
+    if (!driveFileId && !localFilename) return;
+    const resumeTime = getEffectiveVideoTime();
+    const wasPlaying = room.playback.isPlaying || Boolean(videoRef.current && !videoRef.current.paused);
+    resumeAfterReloadRef.current = wasPlaying;
+    seekBaseRef.current = resumeTime;
+    setSeekBaseSec(resumeTime);
+    setSelectedAudioIndex(trackIndex);
+    setUseServerStream(true);
+    setIsBuffering(true);
+    setVideoError(null);
+    setStreamReloadKey((k) => k + 1);
+  };
+
+  const handleSelectSubtitle = async (key: string) => {
+    setSubtitleError(null);
+    if (key === 'off') {
+      setActiveSubtitleKey('off');
+      setSubtitleCues([]);
+      setActiveCueText('');
+      setOpenMenu('none');
+      return;
+    }
+    if (key.startsWith('custom:')) {
+      const id = key.slice('custom:'.length);
+      const entry = customSubtitles.find((s) => s.id === id);
+      if (entry) {
+        setActiveSubtitleKey(key);
+        setSubtitleCues(entry.cues);
+        setOpenMenu('none');
+      }
+      return;
+    }
+    if (key.startsWith('embedded:')) {
+      const subIndex = Number(key.slice('embedded:'.length));
+      if (!Number.isInteger(subIndex)) return;
+      setSubtitleLoading(true);
+      setActiveSubtitleKey(key);
+      setOpenMenu('none');
+      try {
+        const params = new URLSearchParams({
+          sourceType: room.sourceType,
+          mediaUrl: room.mediaUrl,
+          subIndex: String(subIndex),
+        });
+        const resp = await fetch(apiUrl(`/api/together/subtitle-track?${params.toString()}`));
+        if (!resp.ok) {
+          const errJson = (await resp.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(errJson?.error || 'Could not load subtitle track.');
+        }
+        const vttText = await resp.text();
+        const cues = parseSubtitlesToCues(vttText);
+        if (cues.length === 0) {
+          throw new Error('This subtitle track appears empty.');
+        }
+        setSubtitleCues(cues);
+      } catch (err) {
+        setSubtitleCues([]);
+        setActiveSubtitleKey('off');
+        setSubtitleError(err instanceof Error ? err.message : 'Subtitle track failed to load.');
+      } finally {
+        setSubtitleLoading(false);
+      }
+    }
+  };
+
+  const handleUploadSubtitleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (subFileInputRef.current) subFileInputRef.current.value = '';
+    if (!file) return;
+    setSubtitleError(null);
+    try {
+      const text = await file.text();
+      const cues = parseSubtitlesToCues(text);
+      if (cues.length === 0) {
+        setSubtitleError('No subtitle cues found. Make sure it is a valid .srt or .vtt file.');
+        return;
+      }
+      const id = `local-${Date.now()}`;
+      const label = file.name.replace(/\.(srt|vtt)$/i, '').slice(0, 48) || 'Custom Subtitles';
+      setCustomSubtitles((prev) => [{ id, label, cues }, ...prev.slice(0, 5)]);
+      setActiveSubtitleKey(`custom:${id}`);
+      setSubtitleCues(cues);
+      setOpenMenu('none');
+
+      // Best-effort upload to server in background for reference
+      const token = await getIdTokenOrNull();
+      if (token) {
+        void fetch(apiUrl('/api/together/subtitles/upload'), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-File-Name': encodeURIComponent(file.name),
+          },
+          body: text,
+        }).catch(() => undefined);
+      }
+    } catch {
+      setSubtitleError('Could not read the selected subtitle file.');
+    }
+  };
+
+  const handleRetryVideo = () => {
+    setVideoError(null);
+    setErrorCode(null);
+    setIsBuffering(true);
+    setProbeDone(false);
+    setProbeRetryTick((t) => t + 1);
+    setStreamReloadKey((k) => k + 1);
+  };
+
+  const totalAudioChoices = audioTracks.length > 0 ? audioTracks.length : nativeAudioTracks.length;
+  const subtitlesActive = activeSubtitleKey !== 'off' && subtitleCues.length > 0;
+  const showLangSubControls = !activeScreenStream && isHtml5Video && hasMedia && !videoError;
+
   return (
-    <div ref={stageRef} className="w-full shrink-0 bg-black flex flex-col">
+    <div ref={stageRef} className="w-full shrink-0 bg-[#07080F] flex flex-col">
       {/* Video Stage */}
-      <div className="relative aspect-video w-full bg-black flex items-center justify-center overflow-hidden">
+      <div className="relative aspect-video w-full bg-[#07080F] flex items-center justify-center overflow-hidden">
+        {/* Hidden custom subtitle file picker */}
+        <input
+          ref={subFileInputRef}
+          type="file"
+          accept=".srt,.vtt,text/vtt,application/x-subrip"
+          onChange={(e) => void handleUploadSubtitleFile(e)}
+          className="hidden"
+        />
+
         {activeScreenStream ? (
           <>
             <video
@@ -478,15 +923,15 @@ export function TogetherPlayer({
               muted={Boolean(localScreenStream) || muted}
               className="w-full h-full object-contain bg-black"
             />
-            <div className="absolute top-3 left-3 flex items-center gap-2 px-2.5 py-1 rounded-full bg-black/70 border border-white/15 text-[11px] font-bold text-white">
+            <div className="absolute top-2.5 left-2.5 flex items-center gap-2 px-2.5 py-1 rounded-full bg-black/75 border border-white/15 text-[11px] font-bold text-white">
               <span className="w-2 h-2 rounded-full bg-[#FF3E83] animate-pulse" />
-              {localScreenStream ? 'You are sharing live screen' : 'Live Friend Screen Stream'}
+              {localScreenStream ? 'Sharing live screen' : 'Live Friend Screen'}
             </div>
             {localScreenStream ? (
               <button
                 type="button"
                 onClick={onStopScreenShare}
-                className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-600/90 hover:bg-red-600 text-white text-[11px] font-bold shadow-lg cursor-pointer"
+                className="absolute top-2.5 right-2.5 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-600/90 hover:bg-red-600 text-white text-[11px] font-bold shadow-lg cursor-pointer"
               >
                 <MonitorStop size={13} /> Stop
               </button>
@@ -496,7 +941,7 @@ export function TogetherPlayer({
           <div className="relative w-full h-full">
             <div ref={ytHostRef} className="w-full h-full" />
             {ytError ? (
-              <div className="absolute inset-0 bg-black/90 p-5 flex flex-col items-center justify-center gap-3 text-center text-white">
+              <div className="absolute inset-0 bg-[#0B0D17]/95 p-5 flex flex-col items-center justify-center gap-3 text-center text-white">
                 <p className="text-xs text-slate-200 max-w-xs leading-relaxed">{ytError}</p>
                 <a
                   href={`https://www.youtube.com/watch?v=${ytId}`}
@@ -509,87 +954,193 @@ export function TogetherPlayer({
               </div>
             ) : null}
           </div>
-        ) : isHtml5Video && (room.sourceType === 'drive' || isValidSafeUrl(room.mediaUrl)) ? (
+        ) : isHtml5Video ? (
           <>
-            <video
-              ref={videoRef}
-              src={resolvedVideoSrc}
-              playsInline
-              muted={muted}
-              className="w-full h-full object-contain bg-black"
-              onLoadedMetadata={() => {
-                if (!videoRef.current) return;
-                setVideoError(null);
-                setDuration(videoRef.current.duration || 0);
-                const target = getExpectedTime();
-                isRemoteSyncRef.current = true;
-                videoRef.current.currentTime = target;
-                if (room.playback.isPlaying) {
-                  safePlayVideo(videoRef.current, false);
-                }
-                window.setTimeout(() => {
-                  isRemoteSyncRef.current = false;
-                }, 350);
-              }}
-              onError={() => {
-                setAutoplayBlocked(false);
-                setVideoError(
-                  room.sourceType === 'drive'
-                    ? 'Could not stream this Google Drive file directly. Make sure sharing is set to "Anyone with the link — Viewer" and it is an MP4/WebM video.'
-                    : 'Could not load this video source. Check the link or try another video.',
-                );
-              }}
-              onClick={handleTogglePlay}
-            />
-            {canControl && onClearMedia ? (
-              <button
-                type="button"
-                onClick={onClearMedia}
-                className="absolute top-3 right-3 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/70 hover:bg-red-600/90 border border-white/15 text-white text-[11px] font-bold shadow cursor-pointer"
-                title="Remove video from room"
-              >
-                <Trash2 size={12} /> Remove
-              </button>
+            {resolvedVideoSrc && !videoError ? (
+              <video
+                key={isRemuxedStream ? `${resolvedVideoSrc}` : room.mediaUrl}
+                ref={videoRef}
+                src={resolvedVideoSrc}
+                playsInline
+                preload="auto"
+                muted={muted}
+                crossOrigin={driveFileId || localFilename ? 'anonymous' : undefined}
+                className="w-full h-full object-contain bg-[#07080F]"
+                onWaiting={() => setIsBuffering(true)}
+                onPlaying={() => setIsBuffering(false)}
+                onCanPlay={() => setIsBuffering(false)}
+                onLoadedMetadata={() => {
+                  const v = videoRef.current;
+                  if (!v) return;
+                  setVideoError(null);
+                  setErrorCode(null);
+                  setIsBuffering(false);
+                  if (!isRemuxedStream && Number.isFinite(v.duration) && v.duration > 0) {
+                    setDuration(v.duration);
+                  }
+                  // Check native HTML5 audioTracks (Safari / supported WebViews)
+                  const nativeList = (v as unknown as { audioTracks?: ArrayLike<NativeAudioTrackLike> })
+                    .audioTracks;
+                  if (nativeList && nativeList.length > 0) {
+                    const items: Array<{ index: number; label: string }> = [];
+                    for (let i = 0; i < nativeList.length; i++) {
+                      const t = nativeList[i];
+                      items.push({
+                        index: i,
+                        label: t.label || t.language || `Audio ${i + 1}`,
+                      });
+                    }
+                    setNativeAudioTracks(items);
+                  }
+                  if (!isRemuxedStream) {
+                    const target = getExpectedTime();
+                    if (Math.abs(v.currentTime - target) > 1.2) {
+                      isRemoteSyncRef.current = true;
+                      try {
+                        v.currentTime = target;
+                      } catch {
+                        // ignore
+                      }
+                      window.setTimeout(() => {
+                        isRemoteSyncRef.current = false;
+                      }, 350);
+                    }
+                  }
+                  if (room.playback.isPlaying || resumeAfterReloadRef.current) {
+                    resumeAfterReloadRef.current = false;
+                    safePlayVideo(v, false);
+                  }
+                }}
+                onError={() => {
+                  setAutoplayBlocked(false);
+                  setIsBuffering(false);
+                  // If a direct Drive/local stream failed to decode (e.g. MKV/EAC3/HEVC),
+                  // auto-fallback once to server ffmpeg fragmented-MP4 remux before showing an error!
+                  if ((driveFileId || localFilename) && !useServerStream && !needsRemux) {
+                    setNeedsRemux(true);
+                    setUseServerStream(true);
+                    setStreamReloadKey((k) => k + 1);
+                    return;
+                  }
+                  setErrorCode('decode');
+                  setVideoError(
+                    room.sourceType === 'drive'
+                      ? 'Could not play this Google Drive video stream. Confirm sharing is set to "Anyone with the link — Viewer" and tap Retry.'
+                      : 'Could not decode this video link. Check that the link is a direct playable video or try another source.',
+                  );
+                }}
+                onClick={() => {
+                  if (openMenu !== 'none') {
+                    setOpenMenu('none');
+                    return;
+                  }
+                  handleTogglePlay();
+                }}
+              />
             ) : null}
+
+            {/* Top-left subtle file/format pill when remuxing */}
+            {!videoError && (fileNameHint || isRemuxedStream) ? (
+              <div className="pointer-events-none absolute top-2.5 left-2.5 max-w-[60%] truncate px-2 py-0.5 rounded-full bg-black/65 border border-white/10 text-[10px] font-semibold text-white/80">
+                {fileNameHint || (isRemuxedStream ? 'HD Transmux' : '')}
+              </div>
+            ) : null}
+
+            {/* Crisp Top-Right Overlay Actions */}
+            <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
+              {canScreenShare && !localScreenStream && !videoError ? (
+                <button
+                  type="button"
+                  onClick={() => void onStartScreenShare()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/70 hover:bg-[#FF3E83]/90 border border-white/15 text-white text-[10px] font-bold shadow cursor-pointer backdrop-blur-sm whitespace-nowrap"
+                  title="Share your screen live"
+                >
+                  <MonitorPlay size={11} /> Share
+                </button>
+              ) : null}
+              {canControl && onClearMedia ? (
+                <button
+                  type="button"
+                  onClick={onClearMedia}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/75 hover:bg-red-600/90 border border-white/20 text-white text-[10px] font-bold shadow cursor-pointer backdrop-blur-sm whitespace-nowrap"
+                  title="Remove video from room"
+                >
+                  <Trash2 size={11} /> Remove
+                </button>
+              ) : null}
+            </div>
+
+            {/* Loading / Buffering Spinner */}
+            {!videoError && (probeLoading || isBuffering || subtitleLoading || !isStreamUrlReady) ? (
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/35">
+                <Loader2 size={28} className="text-[#A78BFA] animate-spin" />
+                <span className="text-[11px] font-semibold text-white/90 bg-black/60 px-2.5 py-0.5 rounded-full">
+                  {subtitleLoading
+                    ? 'Loading subtitles...'
+                    : probeLoading || !isStreamUrlReady
+                      ? room.sourceType === 'drive'
+                        ? 'Connecting to Google Drive...'
+                        : 'Loading video tracks...'
+                      : 'Buffering...'}
+                </span>
+              </div>
+            ) : null}
+
+            {/* Clean Subtitle Cue Overlay (safe React text rendering — no HTML injection) */}
+            {!videoError && activeCueText ? (
+              <div className="pointer-events-none absolute bottom-3 inset-x-3 flex justify-center z-10">
+                <div className="max-w-[92%] text-center whitespace-pre-line rounded-lg bg-black/78 px-3 py-1.5 text-[13px] sm:text-sm font-semibold text-white leading-snug shadow-lg backdrop-blur-[2px]">
+                  {activeCueText}
+                </div>
+              </div>
+            ) : null}
+
+            {/* Subtle subtitle error toast */}
+            {subtitleError && !videoError ? (
+              <div className="absolute bottom-3 inset-x-4 z-20 flex items-center justify-between gap-2 rounded-xl bg-red-950/90 border border-red-500/40 px-3 py-1.5 text-[11px] text-red-100">
+                <span className="truncate">{subtitleError}</span>
+                <button
+                  type="button"
+                  onClick={() => setSubtitleError(null)}
+                  className="shrink-0 cursor-pointer"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            ) : null}
+
+            {/* Clean Diagnostic Error Card (NO broken preview iframe, NO ugly background logo) */}
             {videoError ? (
-              <div className="absolute inset-0 bg-black/85 p-5 flex flex-col items-center justify-center gap-3 text-center text-white">
-                <p className="text-xs text-slate-200 max-w-xs leading-relaxed">{videoError}</p>
-                <div className="flex flex-wrap items-center justify-center gap-2">
+              <div className="absolute inset-0 z-10 bg-[#0B0D18] p-5 flex flex-col items-center justify-center gap-3 text-center">
+                <div className="w-10 h-10 rounded-full bg-red-500/15 border border-red-500/30 flex items-center justify-center text-red-400">
+                  <AlertCircle size={20} />
+                </div>
+                <p className="text-xs text-slate-200 max-w-sm leading-relaxed">
+                  {videoError}
+                </p>
+                {errorCode === 'private' ? (
+                  <p className="text-[11px] text-slate-400 max-w-xs">
+                    Tip: In Google Drive tap ⋮ → Manage access → change Restricted to Anyone with the link.
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
                   <button
                     type="button"
-                    onClick={() => {
-                      setVideoError(null);
-                      if (videoRef.current) {
-                        videoRef.current.load();
-                        safePlayVideo(videoRef.current, true);
-                      }
-                    }}
-                    className="px-4 py-1.5 rounded-full text-xs font-bold text-white cursor-pointer"
+                    onClick={handleRetryVideo}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-bold text-white cursor-pointer"
                     style={{ backgroundColor: 'var(--rk-accent)' }}
                   >
-                    Retry Video
+                    <RefreshCw size={12} /> Retry
                   </button>
-                  {room.sourceType === 'drive' && driveEmbedUrl ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setVideoError(null);
-                          setDriveUseIframeFallback(true);
-                        }}
-                        className="px-3.5 py-1.5 rounded-full text-xs font-bold text-white bg-white/15 border border-white/20 cursor-pointer"
-                      >
-                        Try Preview
-                      </button>
-                      <a
-                        href={room.mediaUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full text-xs font-bold text-white bg-[#34A853]"
-                      >
-                        Open Drive <ExternalLink size={12} />
-                      </a>
-                    </>
+                  {room.sourceType === 'drive' && isValidSafeUrl(room.mediaUrl) ? (
+                    <a
+                      href={room.mediaUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-bold text-white bg-white/12 border border-white/20"
+                    >
+                      Open Drive <ExternalLink size={12} />
+                    </a>
                   ) : null}
                 </div>
               </div>
@@ -600,7 +1151,7 @@ export function TogetherPlayer({
                   if (!videoRef.current) return;
                   safePlayVideo(videoRef.current, true);
                 }}
-                className="absolute inset-0 bg-black/60 flex flex-col items-center justify-center gap-2 text-white cursor-pointer"
+                className="absolute inset-0 z-10 bg-black/60 flex flex-col items-center justify-center gap-2 text-white cursor-pointer"
               >
                 <div className="w-14 h-14 rounded-full bg-[#7052FF] flex items-center justify-center shadow-xl">
                   <Play size={26} fill="currentColor" />
@@ -609,30 +1160,11 @@ export function TogetherPlayer({
               </button>
             ) : null}
           </>
-        ) : driveEmbedUrl ? (
-          <div className="relative w-full h-full">
-            <iframe
-              src={driveEmbedUrl}
-              title={room.mediaTitle}
-              className="w-full h-full border-0 bg-black"
-              allow="autoplay; fullscreen"
-              allowFullScreen
-            />
-            {canControl && onClearMedia ? (
-              <button
-                type="button"
-                onClick={onClearMedia}
-                className="absolute top-3 right-3 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/75 text-white text-[11px] font-bold shadow cursor-pointer"
-              >
-                <Trash2 size={12} /> Remove
-              </button>
-            ) : null}
-          </div>
         ) : !hasMedia && room.sourceType !== 'screen_share' ? (
           <div className="p-6 text-center space-y-2 max-w-xs">
             <div className="text-white font-extrabold text-sm">No video playing right now</div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Open the <span className="font-bold text-white">Change Video</span> tab below to pick YouTube, upload a local video, or paste a public Google Drive link.
+              Open <span className="font-bold text-white">Change Video</span> below to pick YouTube, upload a local video (MP4/MKV), or paste a public Google Drive link.
             </p>
           </div>
         ) : room.sourceType === 'screen_share' ? (
@@ -645,7 +1177,7 @@ export function TogetherPlayer({
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
               {canScreenShare
-                ? 'Share your screen or browser tab so everyone in this room watches together in real time. Note: DRM-protected streaming apps may show a black screen during capture.'
+                ? 'Share your screen or browser tab so everyone in this room watches together in real time. DRM-protected streaming apps may show a black screen during capture.'
                 : 'Install the latest Rocket APK or open Chrome/Edge on a laptop/desktop to share your screen — live streams from friends appear right here.'}
             </p>
             {canScreenShare ? (
@@ -689,8 +1221,178 @@ export function TogetherPlayer({
           </div>
         )}
 
+        {/* Audio Language / Subtitles Popover Sheet inside Video Stage */}
+        {openMenu !== 'none' ? (
+          <div
+            className="absolute inset-0 z-30 bg-black/55 flex items-end justify-end p-2.5"
+            onClick={() => setOpenMenu('none')}
+          >
+            <div
+              className="w-64 max-w-[92%] max-h-[88%] rounded-2xl border border-white/15 bg-[#121422]/98 backdrop-blur-md text-white shadow-2xl overflow-hidden flex flex-col"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-3 py-2 border-b border-white/10">
+                <span className="text-xs font-bold flex items-center gap-1.5">
+                  {openMenu === 'audio' ? (
+                    <>
+                      <Languages size={14} className="text-[#A78BFA]" /> Audio Language
+                    </>
+                  ) : (
+                    <>
+                      <Subtitles size={14} className="text-[#A78BFA]" /> Subtitles (CC)
+                    </>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu('none')}
+                  className="p-0.5 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              <div className="overflow-y-auto p-1.5 space-y-1 text-xs">
+                {openMenu === 'audio' ? (
+                  audioTracks.length > 0 ? (
+                    audioTracks.map((track) => {
+                      const active = selectedAudioIndex === track.audioIndex;
+                      return (
+                        <button
+                          key={track.audioIndex}
+                          type="button"
+                          onClick={() => handleSelectAudioTrack(track.audioIndex)}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer ${
+                            active ? 'bg-[#7052FF]/30 text-white' : 'hover:bg-white/10 text-slate-200'
+                          }`}
+                        >
+                          <span className="truncate font-semibold">{track.label}</span>
+                          {active ? <Check size={13} className="shrink-0 text-[#A78BFA]" /> : null}
+                        </button>
+                      );
+                    })
+                  ) : nativeAudioTracks.length > 0 ? (
+                    nativeAudioTracks.map((track) => {
+                      const active = selectedAudioIndex === track.index;
+                      return (
+                        <button
+                          key={track.index}
+                          type="button"
+                          onClick={() => handleSelectAudioTrack(track.index)}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer ${
+                            active ? 'bg-[#7052FF]/30 text-white' : 'hover:bg-white/10 text-slate-200'
+                          }`}
+                        >
+                          <span className="truncate font-semibold">{track.label}</span>
+                          {active ? <Check size={13} className="shrink-0 text-[#A78BFA]" /> : null}
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="px-2.5 py-3 text-[11px] text-slate-400 leading-relaxed">
+                      {probeLoading
+                        ? 'Scanning audio tracks...'
+                        : 'Only one default audio track was found in this video.'}
+                    </div>
+                  )
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectSubtitle('off')}
+                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-left cursor-pointer ${
+                        activeSubtitleKey === 'off'
+                          ? 'bg-[#7052FF]/30 text-white'
+                          : 'hover:bg-white/10 text-slate-200'
+                      }`}
+                    >
+                      <span className="font-semibold">Off</span>
+                      {activeSubtitleKey === 'off' ? (
+                        <Check size={13} className="text-[#A78BFA]" />
+                      ) : null}
+                    </button>
+
+                    {subtitleTracks.map((track) => {
+                      const key = `embedded:${track.subIndex}`;
+                      const active = activeSubtitleKey === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          disabled={!track.isTextBased}
+                          onClick={() => void handleSelectSubtitle(key)}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                            active ? 'bg-[#7052FF]/30 text-white' : 'hover:bg-white/10 text-slate-200'
+                          }`}
+                        >
+                          <span className="truncate font-semibold">
+                            {track.label}
+                            {!track.isTextBased ? ' (Image-only)' : ''}
+                          </span>
+                          {active ? <Check size={13} className="shrink-0 text-[#A78BFA]" /> : null}
+                        </button>
+                      );
+                    })}
+
+                    {customSubtitles.map((entry) => {
+                      const key = `custom:${entry.id}`;
+                      const active = activeSubtitleKey === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => void handleSelectSubtitle(key)}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer ${
+                            active ? 'bg-[#7052FF]/30 text-white' : 'hover:bg-white/10 text-slate-200'
+                          }`}
+                        >
+                          <span className="truncate font-semibold">{entry.label}</span>
+                          {active ? <Check size={13} className="shrink-0 text-[#A78BFA]" /> : null}
+                        </button>
+                      );
+                    })}
+
+                    <button
+                      type="button"
+                      onClick={() => subFileInputRef.current?.click()}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-[#C4B5FD] bg-[#7052FF]/15 hover:bg-[#7052FF]/25 font-semibold cursor-pointer"
+                    >
+                      <Upload size={13} /> Load .srt / .vtt file
+                    </button>
+
+                    {subtitlesActive ? (
+                      <div className="flex items-center justify-between gap-2 px-2.5 pt-2 pb-1 border-t border-white/10 text-[11px] text-slate-300">
+                        <span>Timing</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setSubtitleOffsetSec((s) => Number((s - 0.5).toFixed(1)))}
+                            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
+                          >
+                            -0.5s
+                          </button>
+                          <span className="w-10 text-center tabular-nums">
+                            {subtitleOffsetSec > 0 ? `+${subtitleOffsetSec}` : subtitleOffsetSec}s
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setSubtitleOffsetSec((s) => Number((s + 0.5).toFixed(1)))}
+                            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
+                          >
+                            +0.5s
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : null}
+
         {/* Animated Floating Emoji Reactions Overlay */}
-        <div className="pointer-events-none absolute inset-0 overflow-hidden">
+        <div className="pointer-events-none absolute inset-0 overflow-hidden z-10">
           {floatingReactions.map((r) => (
             <div
               key={r.id}
@@ -706,9 +1408,9 @@ export function TogetherPlayer({
         </div>
       </div>
 
-      {/* Unified Synchronized Control Bar */}
+      {/* Unified Synchronized Control Bar — crisp single-row mobile layout */}
       <div
-        className="px-3 py-2 border-b space-y-1.5"
+        className="px-2.5 py-2 border-b space-y-1.5"
         style={{
           backgroundColor: 'var(--rk-surface)',
           borderColor: 'var(--rk-border-subtle)',
@@ -717,7 +1419,7 @@ export function TogetherPlayer({
         {/* Seek Scrubber for YouTube & HTML5 Video */}
         {!activeScreenStream && (isHtml5Video || ytId) && duration > 0 ? (
           <div className="flex items-center gap-2">
-            <span className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--rk-text-secondary)' }}>
+            <span className="text-[10px] font-mono tabular-nums shrink-0" style={{ color: 'var(--rk-text-secondary)' }}>
               {formatPlaybackTime(displayTime)}
             </span>
             <input
@@ -727,27 +1429,29 @@ export function TogetherPlayer({
               value={Math.min(Math.floor(displayTime), Math.floor(duration))}
               disabled={!canControl}
               onChange={(e) => handleScrub(Number(e.target.value))}
+              onMouseUp={(e) => handleScrubCommit(Number((e.target as HTMLInputElement).value))}
+              onTouchEnd={(e) => handleScrubCommit(Number((e.target as HTMLInputElement).value))}
               className="flex-1 h-1.5 accent-[#7052FF] cursor-pointer disabled:cursor-not-allowed"
             />
-            <span className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--rk-text-muted)' }}>
+            <span className="text-[10px] font-mono tabular-nums shrink-0" style={{ color: 'var(--rk-text-muted)' }}>
               {formatPlaybackTime(duration)}
             </span>
           </div>
         ) : null}
 
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
+        <div className="flex items-center justify-between gap-1.5 min-w-0">
+          <div className="flex items-center gap-1 shrink-0">
             {!activeScreenStream ? (
               <>
                 <button
                   type="button"
                   disabled={!canControl}
                   onClick={handleTogglePlay}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold text-white cursor-pointer disabled:opacity-45"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-bold text-white cursor-pointer disabled:opacity-45 whitespace-nowrap shrink-0"
                   style={{ backgroundColor: 'var(--rk-accent)' }}
                   title={canControl ? 'Play / Pause for everyone' : 'Host only controls'}
                 >
-                  {room.playback.isPlaying ? <Pause size={13} /> : <Play size={13} />}
+                  {room.playback.isPlaying ? <Pause size={12} /> : <Play size={12} />}
                   {room.playback.isPlaying ? 'Pause' : 'Play'}
                 </button>
 
@@ -755,34 +1459,34 @@ export function TogetherPlayer({
                   type="button"
                   disabled={!canControl}
                   onClick={() => handleSeekBy(-10)}
-                  className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-40"
+                  className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
                   style={{
                     backgroundColor: 'var(--rk-surface-secondary)',
                     color: 'var(--rk-text)',
                   }}
                   title="Back 10s"
                 >
-                  <RotateCcw size={14} />
+                  <RotateCcw size={13} />
                 </button>
                 <button
                   type="button"
                   disabled={!canControl}
                   onClick={() => handleSeekBy(10)}
-                  className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-40"
+                  className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
                   style={{
                     backgroundColor: 'var(--rk-surface-secondary)',
                     color: 'var(--rk-text)',
                   }}
                   title="Forward 10s"
                 >
-                  <RotateCw size={14} />
+                  <RotateCw size={13} />
                 </button>
 
                 <button
                   type="button"
                   disabled={!canControl}
                   onClick={cycleSpeed}
-                  className="px-2 py-1 rounded-full text-[11px] font-bold cursor-pointer disabled:opacity-40"
+                  className="px-2 py-1 rounded-full text-[10px] font-bold cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
                   style={{
                     backgroundColor: 'var(--rk-surface-secondary)',
                     color: 'var(--rk-text-secondary)',
@@ -792,84 +1496,99 @@ export function TogetherPlayer({
                   {room.playback.playbackRate}x
                 </button>
               </>
-            ) : null}
-
-            {localScreenStream ? (
+            ) : localScreenStream ? (
               <button
                 type="button"
                 onClick={onStopScreenShare}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold text-white bg-red-500 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold text-white bg-red-500 cursor-pointer whitespace-nowrap"
               >
                 <MonitorStop size={13} /> Stop Share
-              </button>
-            ) : canScreenShare ? (
-              <button
-                type="button"
-                onClick={() => void onStartScreenShare()}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-bold cursor-pointer"
-                style={{
-                  backgroundColor: 'var(--rk-highlight-subtle)',
-                  color: 'var(--rk-highlight)',
-                }}
-                title="Share your browser tab or screen live"
-              >
-                <MonitorPlay size={13} /> Share Tab
               </button>
             ) : null}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1 shrink-0">
+            {showLangSubControls ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu((m) => (m === 'audio' ? 'none' : 'audio'))}
+                  className="relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer shrink-0"
+                  style={{
+                    backgroundColor:
+                      openMenu === 'audio' ? 'var(--rk-accent-subtle)' : 'var(--rk-surface-secondary)',
+                    color: openMenu === 'audio' ? 'var(--rk-accent)' : 'var(--rk-text)',
+                  }}
+                  title="Audio Language"
+                >
+                  <Languages size={13} />
+                  {totalAudioChoices > 1 ? (
+                    <span className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#7052FF] text-[8px] font-bold text-white flex items-center justify-center">
+                      {totalAudioChoices}
+                    </span>
+                  ) : null}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu((m) => (m === 'subtitles' ? 'none' : 'subtitles'))}
+                  className="relative w-7 h-7 rounded-full flex items-center justify-center cursor-pointer shrink-0"
+                  style={{
+                    backgroundColor:
+                      subtitlesActive || openMenu === 'subtitles'
+                        ? 'var(--rk-accent-subtle)'
+                        : 'var(--rk-surface-secondary)',
+                    color:
+                      subtitlesActive || openMenu === 'subtitles'
+                        ? 'var(--rk-accent)'
+                        : 'var(--rk-text)',
+                  }}
+                  title="Subtitles (CC)"
+                >
+                  <Subtitles size={13} />
+                </button>
+              </>
+            ) : null}
+
             {!activeScreenStream ? (
               <button
                 type="button"
                 onClick={() => onSendPlayback('sync_request')}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-bold cursor-pointer"
+                className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer shrink-0"
                 style={{
                   backgroundColor: 'var(--rk-surface-secondary)',
                   color: 'var(--rk-text-secondary)',
                 }}
-                title="Re-sync with room clock"
+                title="Sync with room clock"
               >
-                <RefreshCw size={12} /> Sync
-              </button>
-            ) : null}
-
-            {canControl && hasMedia && onClearMedia && !activeScreenStream ? (
-              <button
-                type="button"
-                onClick={onClearMedia}
-                className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer text-red-400"
-                style={{ backgroundColor: 'rgba(239, 68, 68, 0.14)' }}
-                title="Stop and remove current video"
-              >
-                <Trash2 size={14} />
+                <RefreshCw size={12} />
               </button>
             ) : null}
 
             <button
               type="button"
               onClick={handleToggleMute}
-              className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer"
+              className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer shrink-0"
               style={{
                 backgroundColor: 'var(--rk-surface-secondary)',
                 color: 'var(--rk-text)',
               }}
               title={muted ? 'Unmute' : 'Mute'}
             >
-              {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+              {muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
             </button>
 
             <button
               type="button"
               onClick={handleFullscreen}
-              className="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer"
+              className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer shrink-0"
               style={{
                 backgroundColor: 'var(--rk-surface-secondary)',
                 color: 'var(--rk-text)',
               }}
               title="Fullscreen"
             >
-              <Maximize size={14} />
+              <Maximize size={13} />
             </button>
           </div>
         </div>

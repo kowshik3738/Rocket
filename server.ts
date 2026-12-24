@@ -1,6 +1,9 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
@@ -465,6 +468,8 @@ const PORT = 3000;
 const HOST = '0.0.0.0';
 const MEDIA_DIR = path.resolve(os.tmpdir(), 'rocket-together-media');
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
+const SUBTITLES_DIR = path.resolve(os.tmpdir(), 'rocket-together-subtitles');
+fs.mkdirSync(SUBTITLES_DIR, { recursive: true });
 const CHAT_FILES_DIR = path.resolve(os.tmpdir(), 'rocket-chat-files');
 fs.mkdirSync(CHAT_FILES_DIR, { recursive: true });
 const CHAT_REGISTRY_PATH = path.join(CHAT_FILES_DIR, 'registry.json');
@@ -1261,6 +1266,8 @@ const ALLOWED_VIDEO_MIMES: Record<string, string> = {
   'video/webm': 'webm',
   'video/ogg': 'ogg',
   'video/quicktime': 'mov',
+  'video/x-matroska': 'mkv',
+  'video/mkv': 'mkv',
 };
 
 const VALID_SOURCES = new Set<WatchSourceType>([
@@ -1283,7 +1290,7 @@ function isSafeMediaUrl(url: string, sourceType: WatchSourceType): boolean {
   if (trimmed.length > 2048) return false;
   if (sourceType === 'youtube' && /^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return true;
   if (trimmed.startsWith('/api/together/media/')) {
-    return /^\/api\/together\/media\/[a-f0-9-]+\.(mp4|webm|ogg|mov)$/.test(trimmed);
+    return /^\/api\/together\/media\/[a-f0-9-]+\.(mp4|webm|ogg|mov|mkv)$/.test(trimmed);
   }
   if (trimmed.startsWith('/api/together/drive-stream/')) {
     return /^\/api\/together\/drive-stream\/[a-zA-Z0-9_-]{15,80}$/.test(trimmed);
@@ -1321,7 +1328,7 @@ function generateRoomCode(): string {
 function cleanupOrphanedRoomMedia(mediaUrl: string) {
   if (!mediaUrl.startsWith('/api/together/media/')) return;
   const filename = mediaUrl.slice('/api/together/media/'.length);
-  if (!/^[a-f0-9-]+\.(mp4|webm|ogg|mov)$/.test(filename)) return;
+  if (!/^[a-f0-9-]+\.(mp4|webm|ogg|mov|mkv)$/.test(filename)) return;
   const stillUsed = Array.from(rooms.values()).some(
     (r) => r.mediaUrl === mediaUrl || r.queue.some((q) => q.mediaUrl === mediaUrl),
   );
@@ -2014,14 +2021,19 @@ async function startServer() {
     '/api/together/upload',
     requireAuth,
     express.raw({
-      type: ['video/mp4', 'video/webm', 'video/ogg', 'video/quicktime'],
+      type: ['video/mp4', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-matroska', 'video/mkv', 'application/octet-stream'],
       limit: '80mb',
     }),
     (req: AuthenticatedRequest, res) => {
       const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-      const rawExt = ALLOWED_VIDEO_MIMES[contentType] || null;
+      const rawName = String(req.headers['x-file-name'] || '').toLowerCase();
+      let rawExt = ALLOWED_VIDEO_MIMES[contentType] || null;
+      if (!rawExt && contentType === 'application/octet-stream') {
+        const extMatch = rawName.match(/\.(mp4|webm|ogg|mov|mkv)$/);
+        rawExt = extMatch ? extMatch[1] : null;
+      }
       if (!rawExt) {
-        res.status(400).json({ error: 'Unsupported video format. Please upload MP4, WebM, OGG, or MOV.' });
+        res.status(400).json({ error: 'Unsupported video format. Please upload MP4, WebM, OGG, MOV, or MKV.' });
         return;
       }
 
@@ -2055,7 +2067,7 @@ async function startServer() {
   // HTTP Range-capable video streaming so all friends can seek smoothly
   app.get('/api/together/media/:filename', (req, res) => {
     const filename = String(req.params.filename || '');
-    if (!/^[a-f0-9-]+\.(mp4|webm|ogg|mov)$/.test(filename)) {
+    if (!/^[a-f0-9-]+\.(mp4|webm|ogg|mov|mkv)$/.test(filename)) {
       res.status(400).json({ error: 'Invalid media identifier.' });
       return;
     }
@@ -2079,6 +2091,7 @@ async function startServer() {
       webm: 'video/webm',
       ogg: 'video/ogg',
       mov: 'video/quicktime',
+      mkv: 'video/x-matroska',
     };
     const contentType = mimeMap[ext] || 'video/mp4';
     const range = req.headers.range;
@@ -2277,53 +2290,1082 @@ async function startServer() {
     res.json({ room: serializeRoomSummary(room), serverTime: Date.now() });
   });
 
-  // Safe range-streaming proxy for PUBLIC Google Drive video files (prevents blank Google logo iframe)
+  // ==================== GOOGLE DRIVE RESOLVER, TRACK PROBE, AUDIO SWITCH & SUBTITLES ====================
+  const DRIVE_UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+  const DRIVE_CACHE_TTL_MS = 20 * 60_000;
+  const PROBE_CACHE_TTL_MS = 15 * 60_000;
+  const SUBTITLE_CACHE_MAX = 40;
+  const BROWSER_VIDEO_CODECS = new Set(['h264', 'vp8', 'vp9', 'av1']);
+  const BROWSER_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac']);
+  const TEXT_SUBTITLE_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
+
+  interface CachedDriveSource {
+    url: string;
+    cookieHeader: string;
+    contentType: string;
+    fileName: string;
+    contentLength: string | null;
+    resolvedAt: number;
+  }
+
+  interface DriveResolveError {
+    ok: false;
+    code: 'private' | 'quota' | 'unavailable';
+    status: number;
+    message: string;
+  }
+
+  interface MediaAudioTrack {
+    audioIndex: number;
+    language: string;
+    title: string;
+    codec: string;
+    channels: number;
+    label: string;
+    isDefault: boolean;
+  }
+
+  interface MediaSubtitleTrack {
+    subIndex: number;
+    language: string;
+    title: string;
+    codec: string;
+    label: string;
+    isTextBased: boolean;
+    isDefault: boolean;
+  }
+
+  interface MediaTracksInfo {
+    ok: true;
+    sourceKind: 'drive' | 'local' | 'remote';
+    fileName: string;
+    duration: number;
+    videoCodec: string;
+    videoPixFmt: string;
+    container: string;
+    needsRemux: boolean;
+    audioTracks: MediaAudioTrack[];
+    subtitleTracks: MediaSubtitleTrack[];
+    cachedAt: number;
+  }
+
+  const driveSourceCache = new Map<string, CachedDriveSource>();
+  const mediaTracksCache = new Map<string, MediaTracksInfo>();
+  const subtitleVttCache = new Map<string, string>();
+
+  const LANG_NAME_MAP: Record<string, string> = {
+    en: 'English', eng: 'English',
+    hi: 'Hindi', hin: 'Hindi',
+    te: 'Telugu', tel: 'Telugu',
+    ta: 'Tamil', tam: 'Tamil',
+    kn: 'Kannada', kan: 'Kannada',
+    ml: 'Malayalam', mal: 'Malayalam',
+    bn: 'Bengali', ben: 'Bengali',
+    mr: 'Marathi', mar: 'Marathi',
+    gu: 'Gujarati', guj: 'Gujarati',
+    pa: 'Punjabi', pan: 'Punjabi',
+    ur: 'Urdu', urd: 'Urdu',
+    or: 'Odia', ori: 'Odia',
+    es: 'Spanish', spa: 'Spanish',
+    fr: 'French', fra: 'French', fre: 'French',
+    de: 'German', deu: 'German', ger: 'German',
+    it: 'Italian', ita: 'Italian',
+    pt: 'Portuguese', por: 'Portuguese',
+    ru: 'Russian', rus: 'Russian',
+    ja: 'Japanese', jpn: 'Japanese',
+    ko: 'Korean', kor: 'Korean',
+    zh: 'Chinese', zho: 'Chinese', chi: 'Chinese',
+    ar: 'Arabic', ara: 'Arabic',
+    tr: 'Turkish', tur: 'Turkish',
+    th: 'Thai', tha: 'Thai',
+    id: 'Indonesian', ind: 'Indonesian',
+    vi: 'Vietnamese', vie: 'Vietnamese',
+    nl: 'Dutch', nld: 'Dutch', dut: 'Dutch',
+    pl: 'Polish', pol: 'Polish',
+    sv: 'Swedish', swe: 'Swedish',
+    und: 'Unknown',
+  };
+
+  function formatLanguageLabel(code: string | undefined): string {
+    const clean = (code || '').trim().toLowerCase();
+    if (!clean) return '';
+    return LANG_NAME_MAP[clean] || clean.toUpperCase();
+  }
+
+  function decodeHtmlEntities(input: string): string {
+    return input
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&#x27;/gi, "'");
+  }
+
+  function isAllowedGoogleHost(urlStr: string): boolean {
+    try {
+      const parsed = new URL(urlStr);
+      if (parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase();
+      return (
+        host === 'drive.google.com' ||
+        host === 'drive.usercontent.google.com' ||
+        host === 'docs.google.com' ||
+        host.endsWith('.googleusercontent.com') ||
+        host.endsWith('.googlevideo.com')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function isPrivateIpAddress(ip: string): boolean {
+    const version = net.isIP(ip);
+    if (version === 4) {
+      const parts = ip.split('.').map(Number);
+      if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+      const [a, b] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a >= 224) return true;
+      return false;
+    }
+    if (version === 6) {
+      const lower = ip.toLowerCase();
+      if (lower === '::1' || lower === '::') return true;
+      if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
+      if (lower.startsWith('fe80:')) return true;
+      if (lower.startsWith('::ffff:')) {
+        return isPrivateIpAddress(lower.slice(7));
+      }
+      return false;
+    }
+    return true;
+  }
+
+  async function validatePublicMediaUrl(rawUrl: string): Promise<string | null> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl.trim());
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+      return null;
+    }
+    if (net.isIP(host)) {
+      return isPrivateIpAddress(host) ? null : parsed.toString();
+    }
+    try {
+      const resolved = await dns.lookup(host, { all: true });
+      if (resolved.length === 0) return null;
+      for (const entry of resolved) {
+        if (isPrivateIpAddress(entry.address)) return null;
+      }
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+
+  function mergeSetCookies(jar: Map<string, string>, headers: Headers) {
+    const getSetCookie = (headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+    const rawCookies: string[] =
+      typeof getSetCookie === 'function'
+        ? getSetCookie.call(headers)
+        : headers.get('set-cookie')
+          ? [headers.get('set-cookie')!]
+          : [];
+    for (const line of rawCookies) {
+      const pair = line.split(';')[0]?.trim();
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).replace(/[\r\n]/g, '').trim();
+      const value = pair.slice(eq + 1).replace(/[\r\n]/g, '').trim();
+      if (name) jar.set(name, value);
+    }
+  }
+
+  function serializeCookies(jar: Map<string, string>): string {
+    return Array.from(jar.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  }
+
+  function extractFilenameFromDisposition(disposition: string | null): string {
+    if (!disposition) return '';
+    const utf8 = disposition.match(/filename\*=UTF-8''([^;\r\n]+)/i);
+    if (utf8) {
+      try {
+        return decodeURIComponent(utf8[1].replace(/["']/g, '')).trim();
+      } catch {
+        // fallback below
+      }
+    }
+    const plain = disposition.match(/filename="?([^";\r\n]+)"?/i);
+    return plain ? plain[1].trim() : '';
+  }
+
+  function inferVideoMime(rawContentType: string, fileName: string): string {
+    const ct = rawContentType.split(';')[0].trim().toLowerCase();
+    if (ct.startsWith('video/') || ct.startsWith('audio/')) return ct;
+    const lowerName = fileName.toLowerCase();
+    if (lowerName.endsWith('.mkv')) return 'video/x-matroska';
+    if (lowerName.endsWith('.webm')) return 'video/webm';
+    if (lowerName.endsWith('.mov')) return 'video/quicktime';
+    if (lowerName.endsWith('.ogg') || lowerName.endsWith('.ogv')) return 'video/ogg';
+    if (lowerName.endsWith('.avi')) return 'video/x-msvideo';
+    return 'video/mp4';
+  }
+
+  function extractGoogleDriveFileIdFromAny(input: string): string | null {
+    const clean = input.trim();
+    if (/^[a-zA-Z0-9_-]{15,80}$/.test(clean)) return clean;
+    const streamMatch = clean.match(/\/api\/together\/drive-stream\/([a-zA-Z0-9_-]{15,80})/);
+    if (streamMatch) return streamMatch[1];
+    const fileMatch = clean.match(/\/file\/d\/([a-zA-Z0-9_-]{10,120})/);
+    if (fileMatch) return fileMatch[1];
+    const openMatch = clean.match(/\/d\/([a-zA-Z0-9_-]{15,120})/);
+    if (openMatch) return openMatch[1];
+    try {
+      const url = new URL(clean);
+      const id = url.searchParams.get('id');
+      if (id && /^[a-zA-Z0-9_-]{10,120}$/.test(id)) return id;
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  async function followGoogleDriveRequest(
+    startUrl: string,
+    cookieJar: Map<string, string>,
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ response: Response; finalUrl: string } | null> {
+    let currentUrl = startUrl;
+    for (let hop = 0; hop < 8; hop++) {
+      if (!isAllowedGoogleHost(currentUrl)) return null;
+      const cookieHeader = serializeCookies(cookieJar);
+      const headers: Record<string, string> = {
+        'User-Agent': DRIVE_UA,
+        Accept: '*/*',
+        ...(extraHeaders || {}),
+      };
+      if (cookieHeader) headers.Cookie = cookieHeader;
+
+      const resp = await fetch(currentUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+      });
+      mergeSetCookies(cookieJar, resp.headers);
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        void resp.body?.cancel().catch(() => undefined);
+        if (!location) return null;
+        const nextUrl = new URL(location, currentUrl).toString();
+        // If redirected to accounts.google.com, file requires sign-in (private)
+        try {
+          if (new URL(nextUrl).hostname.toLowerCase() === 'accounts.google.com') {
+            return { response: resp, finalUrl: nextUrl };
+          }
+        } catch {
+          return null;
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      return { response: resp, finalUrl: currentUrl };
+    }
+    return null;
+  }
+
+  async function readBoundedText(resp: Response, maxBytes = 256 * 1024): Promise<string> {
+    if (!resp.body) return '';
+    const reader = resp.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(Buffer.from(value));
+          total += value.byteLength;
+        }
+      }
+    } finally {
+      void reader.cancel().catch(() => undefined);
+    }
+    return Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8');
+  }
+
+  function extractDriveConfirmUrl(html: string, baseUrl: string, fileId: string): string | null {
+    // 1. Modern Google Drive virus-scan warning <form id="download-form" action="...">
+    const formRegex = /<form[^>]*action=["']([^"']+)["'][^>]*>([\s\S]*?)<\/form>/gi;
+    let formMatch: RegExpExecArray | null;
+    while ((formMatch = formRegex.exec(html)) !== null) {
+      const actionRaw = decodeHtmlEntities(formMatch[1]);
+      if (!/drive\.usercontent\.google\.com|drive\.google\.com/i.test(actionRaw)) continue;
+      let actionUrl: URL;
+      try {
+        actionUrl = new URL(actionRaw, baseUrl);
+      } catch {
+        continue;
+      }
+      if (!isAllowedGoogleHost(actionUrl.toString())) continue;
+      const body = formMatch[2];
+      const inputRegex = /<input[^>]*>/gi;
+      let inputMatch: RegExpExecArray | null;
+      while ((inputMatch = inputRegex.exec(body)) !== null) {
+        const tag = inputMatch[0];
+        const nameMatch = tag.match(/name=["']([^"']+)["']/i);
+        const valueMatch = tag.match(/value=["']([^"']*)["']/i);
+        if (nameMatch) {
+          actionUrl.searchParams.set(
+            decodeHtmlEntities(nameMatch[1]),
+            decodeHtmlEntities(valueMatch ? valueMatch[1] : ''),
+          );
+        }
+      }
+      if (!actionUrl.searchParams.has('id')) actionUrl.searchParams.set('id', fileId);
+      if (!actionUrl.searchParams.has('export')) actionUrl.searchParams.set('export', 'download');
+      if (!actionUrl.searchParams.has('confirm')) actionUrl.searchParams.set('confirm', 't');
+      return actionUrl.toString();
+    }
+
+    // 2. Fallback anchor link containing confirm= / uuid=
+    const hrefMatch = html.match(
+      /href=["'](https:\/\/(?:drive\.usercontent\.google\.com\/download|drive\.google\.com\/uc)[^"']+)["']/i,
+    );
+    if (hrefMatch) {
+      const urlStr = decodeHtmlEntities(hrefMatch[1]);
+      if (isAllowedGoogleHost(urlStr)) return urlStr;
+    }
+
+    // 3. Fallback uuid token extracted from HTML
+    const uuidMatch = html.match(/name=["']uuid["'][^>]*value=["']([a-zA-Z0-9_-]{8,})["']/i)
+      || html.match(/["']uuid["']\s*[:=]\s*["']([a-zA-Z0-9_-]{8,})["']/i);
+    if (uuidMatch) {
+      const url = new URL('https://drive.usercontent.google.com/download');
+      url.searchParams.set('id', fileId);
+      url.searchParams.set('export', 'download');
+      url.searchParams.set('confirm', 't');
+      url.searchParams.set('uuid', uuidMatch[1]);
+      return url.toString();
+    }
+
+    return null;
+  }
+
+  async function resolveGoogleDriveDownload(
+    fileId: string,
+    opts?: { forceRefresh?: boolean },
+  ): Promise<({ ok: true } & CachedDriveSource) | DriveResolveError> {
+    const cached = driveSourceCache.get(fileId);
+    if (!opts?.forceRefresh && cached && Date.now() - cached.resolvedAt < DRIVE_CACHE_TTL_MS) {
+      return { ok: true, ...cached };
+    }
+
+    const entryUrls = [
+      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`,
+      `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}`,
+      `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`,
+    ];
+
+    let sawQuota = false;
+    let sawPrivate = false;
+
+    for (const startUrl of entryUrls) {
+      const cookieJar = new Map<string, string>();
+      try {
+        const first = await followGoogleDriveRequest(startUrl, cookieJar);
+        if (!first) continue;
+
+        if (first.finalUrl.includes('accounts.google.com')) {
+          sawPrivate = true;
+          continue;
+        }
+
+        const firstCt = (first.response.headers.get('content-type') || '').toLowerCase();
+        if (first.response.ok && firstCt && !firstCt.includes('text/html')) {
+          const fileName = extractFilenameFromDisposition(first.response.headers.get('content-disposition')) || `${fileId}.mp4`;
+          const entry: CachedDriveSource = {
+            url: first.finalUrl,
+            cookieHeader: serializeCookies(cookieJar),
+            contentType: inferVideoMime(firstCt, fileName),
+            fileName,
+            contentLength: first.response.headers.get('content-length'),
+            resolvedAt: Date.now(),
+          };
+          void first.response.body?.cancel().catch(() => undefined);
+          driveSourceCache.set(fileId, entry);
+          return { ok: true, ...entry };
+        }
+
+        if (firstCt.includes('text/html')) {
+          const html = await readBoundedText(first.response);
+          const lower = html.toLowerCase();
+          if (lower.includes('quota exceeded') || lower.includes('too many users have viewed or downloaded')) {
+            sawQuota = true;
+            break;
+          }
+          if (lower.includes('you need access') || lower.includes('request access') || lower.includes('accounts.google.com/servicelogin')) {
+            sawPrivate = true;
+            continue;
+          }
+          const confirmUrl = extractDriveConfirmUrl(html, first.finalUrl, fileId);
+          if (confirmUrl) {
+            const second = await followGoogleDriveRequest(confirmUrl, cookieJar);
+            if (!second) continue;
+            if (second.finalUrl.includes('accounts.google.com')) {
+              sawPrivate = true;
+              continue;
+            }
+            const secondCt = (second.response.headers.get('content-type') || '').toLowerCase();
+            if (second.response.ok && secondCt && !secondCt.includes('text/html')) {
+              const fileName =
+                extractFilenameFromDisposition(second.response.headers.get('content-disposition')) || `${fileId}.mp4`;
+              const entry: CachedDriveSource = {
+                url: second.finalUrl,
+                cookieHeader: serializeCookies(cookieJar),
+                contentType: inferVideoMime(secondCt, fileName),
+                fileName,
+                contentLength: second.response.headers.get('content-length'),
+                resolvedAt: Date.now(),
+              };
+              void second.response.body?.cancel().catch(() => undefined);
+              driveSourceCache.set(fileId, entry);
+              return { ok: true, ...entry };
+            }
+            void second.response.body?.cancel().catch(() => undefined);
+          }
+        } else {
+          void first.response.body?.cancel().catch(() => undefined);
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+
+    if (sawQuota) {
+      return {
+        ok: false,
+        code: 'quota',
+        status: 429,
+        message:
+          'Google Drive temporarily hit the download limit for this file. Make a copy in your Google Drive or upload the video file directly.',
+      };
+    }
+    if (sawPrivate) {
+      return {
+        ok: false,
+        code: 'private',
+        status: 403,
+        message:
+          'This Google Drive file is private. Open Google Drive → Share → General access → set to "Anyone with the link" (Viewer), then tap Retry.',
+      };
+    }
+    return {
+      ok: false,
+      code: 'unavailable',
+      status: 403,
+      message:
+        'Google Drive did not return a playable video stream. Make sure sharing is set to "Anyone with the link — Viewer" and that it is a video file (not a folder).',
+    };
+  }
+
+  function buildFfmpegHeaderArg(cookieHeader: string, isDrive: boolean): string | null {
+    if (!isDrive) return null;
+    const lines = [`User-Agent: ${DRIVE_UA}`];
+    if (cookieHeader) {
+      const safeCookie = cookieHeader.replace(/[\r\n]/g, '');
+      if (safeCookie) lines.push(`Cookie: ${safeCookie}`);
+    }
+    return `${lines.join('\r\n')}\r\n`;
+  }
+
+  async function probeMediaTracks(
+    cacheKey: string,
+    inputPathOrUrl: string,
+    opts: { sourceKind: 'drive' | 'local' | 'remote'; fileName: string; cookieHeader?: string },
+  ): Promise<MediaTracksInfo> {
+    const cached = mediaTracksCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < PROBE_CACHE_TTL_MS) {
+      return cached;
+    }
+
+    const args: string[] = ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format'];
+    const headerArg = buildFfmpegHeaderArg(opts.cookieHeader || '', opts.sourceKind === 'drive');
+    if (headerArg) {
+      args.push('-headers', headerArg);
+    }
+    args.push('-i', inputPathOrUrl);
+
+    const jsonText = await new Promise<string>((resolve, reject) => {
+      const proc = spawn('ffprobe', args, { shell: false });
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const timer = setTimeout(() => {
+        proc.kill('SIGKILL');
+        reject(new Error('ffprobe timeout'));
+      }, 20_000);
+
+      proc.stdout.on('data', (chunk: Buffer) => {
+        if (total < 1024 * 1024) {
+          chunks.push(chunk);
+          total += chunk.length;
+        }
+      });
+      proc.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      proc.on('close', (code) => {
+        clearTimeout(timer);
+        if (code !== 0 || total === 0) {
+          reject(new Error(`ffprobe exited with code ${code}`));
+          return;
+        }
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      });
+    });
+
+    const parsed = JSON.parse(jsonText) as {
+      format?: { format_name?: string; duration?: string };
+      streams?: Array<{
+        index?: number;
+        codec_type?: string;
+        codec_name?: string;
+        pix_fmt?: string;
+        channels?: number;
+        tags?: Record<string, string>;
+        disposition?: { default?: number };
+      }>;
+    };
+
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const container = String(parsed.format?.format_name || '').toLowerCase();
+    const durationRaw = Number(parsed.format?.duration || 0);
+    const duration = Number.isFinite(durationRaw) && durationRaw > 0 ? durationRaw : 0;
+
+    let videoCodec = '';
+    let videoPixFmt = '';
+    const audioTracks: MediaAudioTrack[] = [];
+    const subtitleTracks: MediaSubtitleTrack[] = [];
+
+    for (const s of streams) {
+      const ctype = String(s.codec_type || '').toLowerCase();
+      const codec = String(s.codec_name || '').toLowerCase();
+      const tags = s.tags || {};
+      const lang = String(tags.language || tags.LANGUAGE || '').trim();
+      const title = String(tags.title || tags.TITLE || '').trim();
+      const isDefault = Boolean(s.disposition?.default);
+
+      if (ctype === 'video' && !videoCodec) {
+        videoCodec = codec;
+        videoPixFmt = String(s.pix_fmt || '').toLowerCase();
+      } else if (ctype === 'audio') {
+        const audioIndex = audioTracks.length;
+        const langLabel = formatLanguageLabel(lang);
+        const channels = typeof s.channels === 'number' ? s.channels : 2;
+        const chTag = channels >= 6 ? '5.1' : channels === 1 ? 'Mono' : 'Stereo';
+        const baseName = title && langLabel && !title.toLowerCase().includes(langLabel.toLowerCase())
+          ? `${langLabel} · ${title}`
+          : title || langLabel || `Audio ${audioIndex + 1}`;
+        audioTracks.push({
+          audioIndex,
+          language: lang || 'und',
+          title,
+          codec,
+          channels,
+          label: `${baseName} (${codec.toUpperCase()} ${chTag})`,
+          isDefault,
+        });
+      } else if (ctype === 'subtitle') {
+        const subIndex = subtitleTracks.length;
+        const langLabel = formatLanguageLabel(lang);
+        const baseName = title && langLabel && !title.toLowerCase().includes(langLabel.toLowerCase())
+          ? `${langLabel} · ${title}`
+          : title || langLabel || `Subtitle ${subIndex + 1}`;
+        subtitleTracks.push({
+          subIndex,
+          language: lang || 'und',
+          title,
+          codec,
+          label: baseName,
+          isTextBased: TEXT_SUBTITLE_CODECS.has(codec),
+          isDefault,
+        });
+      }
+    }
+
+    const defaultAudio = audioTracks.find((a) => a.isDefault) || audioTracks[0];
+    const isMatroskaOrAvi =
+      container.includes('matroska') || container.includes('avi') || container.includes('mpegts') || container.includes('flv');
+    const badVideo = Boolean(videoCodec && !BROWSER_VIDEO_CODECS.has(videoCodec)) || videoPixFmt.includes('10');
+    const badAudio = Boolean(defaultAudio && defaultAudio.codec && !BROWSER_AUDIO_CODECS.has(defaultAudio.codec));
+    const needsRemux = isMatroskaOrAvi || badVideo || badAudio;
+
+    const info: MediaTracksInfo = {
+      ok: true,
+      sourceKind: opts.sourceKind,
+      fileName: opts.fileName,
+      duration,
+      videoCodec,
+      videoPixFmt,
+      container,
+      needsRemux,
+      audioTracks,
+      subtitleTracks,
+      cachedAt: Date.now(),
+    };
+    mediaTracksCache.set(cacheKey, info);
+    return info;
+  }
+
+  function streamWithFfmpeg(
+    req: express.Request,
+    res: express.Response,
+    inputPathOrUrl: string,
+    opts: {
+      isDrive: boolean;
+      cookieHeader?: string;
+      audioIndex: number;
+      startSec: number;
+      videoCodec?: string;
+      videoPixFmt?: string;
+    },
+  ) {
+    const canCopyVideo =
+      (!opts.videoCodec || opts.videoCodec === 'h264') &&
+      (!opts.videoPixFmt || !opts.videoPixFmt.includes('10'));
+
+    const args: string[] = ['-hide_banner', '-loglevel', 'error'];
+    const headerArg = buildFfmpegHeaderArg(opts.cookieHeader || '', opts.isDrive);
+    if (headerArg) {
+      args.push('-headers', headerArg);
+    }
+    if (opts.startSec > 0.5) {
+      args.push('-ss', opts.startSec.toFixed(2));
+    }
+    args.push('-i', inputPathOrUrl);
+    args.push('-map', '0:v:0');
+    args.push('-map', `0:a:${opts.audioIndex}?`);
+    if (canCopyVideo) {
+      args.push('-c:v', 'copy');
+    } else {
+      args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p');
+    }
+    args.push(
+      '-c:a', 'aac',
+      '-b:a', '160k',
+      '-ac', '2',
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'mp4',
+      'pipe:1',
+    );
+
+    res.status(200);
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const proc = spawn('ffmpeg', args, { shell: false });
+    let killed = false;
+    const cleanup = () => {
+      if (!killed) {
+        killed = true;
+        proc.kill('SIGKILL');
+      }
+    };
+
+    req.on('close', cleanup);
+    proc.stdout.pipe(res);
+    proc.stderr.on('data', () => {
+      // swallow noisy ffmpeg warnings
+    });
+    proc.on('error', () => {
+      cleanup();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Video transcode engine failed to start.' });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+    proc.on('close', () => {
+      req.off('close', cleanup);
+      if (!res.writableEnded) res.end();
+    });
+  }
+
+  function convertSrtToVtt(raw: string): string {
+    const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    if (/^WEBVTT/i.test(normalized)) {
+      return `${normalized}\n`;
+    }
+    // Convert SRT timestamps (00:00:01,500 --> 00:00:04,200) to WebVTT (.500)
+    const converted = normalized.replace(
+      /(\d{2}:\d{2}:\d{2}),(\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}),(\d{3})/g,
+      '$1.$2.$3',
+    );
+    return `WEBVTT\n\n${converted}\n`;
+  }
+
+  function rememberSubtitleVtt(key: string, vtt: string) {
+    if (subtitleVttCache.size >= SUBTITLE_CACHE_MAX) {
+      const oldest = subtitleVttCache.keys().next().value;
+      if (oldest) subtitleVttCache.delete(oldest);
+    }
+    subtitleVttCache.set(key, vtt);
+  }
+
+  async function resolveInputForTrackEndpoint(
+    sourceType: string,
+    mediaUrl: string,
+  ): Promise<
+    | { ok: true; cacheKey: string; input: string; sourceKind: 'drive' | 'local' | 'remote'; fileName: string; cookieHeader: string }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    if (sourceType === 'drive') {
+      const fileId = extractGoogleDriveFileIdFromAny(mediaUrl);
+      if (!fileId || !/^[a-zA-Z0-9_-]{15,80}$/.test(fileId)) {
+        return { ok: false, status: 400, code: 'invalid', message: 'Invalid Google Drive file ID.' };
+      }
+      const resolved = await resolveGoogleDriveDownload(fileId);
+      if (!resolved.ok) {
+        return { ok: false, status: resolved.status, code: resolved.code, message: resolved.message };
+      }
+      return {
+        ok: true,
+        cacheKey: `drive:${fileId}`,
+        input: resolved.url,
+        sourceKind: 'drive',
+        fileName: resolved.fileName,
+        cookieHeader: resolved.cookieHeader,
+      };
+    }
+
+    if (sourceType === 'local_file' || mediaUrl.startsWith('/api/together/media/')) {
+      const prefix = '/api/together/media/';
+      const idx = mediaUrl.indexOf(prefix);
+      const filename = idx >= 0 ? mediaUrl.slice(idx + prefix.length).split('?')[0] : '';
+      if (!/^[a-f0-9-]+\.(mp4|webm|ogg|mov|mkv)$/.test(filename)) {
+        return { ok: false, status: 400, code: 'invalid', message: 'Invalid local media file.' };
+      }
+      const filePath = path.resolve(MEDIA_DIR, filename);
+      if (!filePath.startsWith(MEDIA_DIR + path.sep) || !fs.existsSync(filePath)) {
+        return { ok: false, status: 404, code: 'not_found', message: 'Uploaded video file not found.' };
+      }
+      return {
+        ok: true,
+        cacheKey: `local:${filename}`,
+        input: filePath,
+        sourceKind: 'local',
+        fileName: filename,
+        cookieHeader: '',
+      };
+    }
+
+    const safeUrl = await validatePublicMediaUrl(mediaUrl);
+    if (!safeUrl) {
+      return { ok: false, status: 400, code: 'invalid', message: 'Unsupported or private video URL.' };
+    }
+    return {
+      ok: true,
+      cacheKey: `remote:${crypto.createHash('sha256').update(safeUrl).digest('hex').slice(0, 24)}`,
+      input: safeUrl,
+      sourceKind: 'remote',
+      fileName: path.basename(new URL(safeUrl).pathname) || 'video.mp4',
+      cookieHeader: '',
+    };
+  }
+
+  // Inspect audio language tracks, subtitle tracks, duration, and browser codec compatibility
+  app.get('/api/together/media-tracks', async (req, res) => {
+    const sourceType = String(req.query.sourceType || '').trim();
+    const mediaUrl = String(req.query.mediaUrl || '').trim();
+    if (!sourceType || !mediaUrl) {
+      res.status(400).json({ ok: false, errorCode: 'invalid', error: 'sourceType and mediaUrl are required.' });
+      return;
+    }
+
+    const target = await resolveInputForTrackEndpoint(sourceType, mediaUrl);
+    if (!target.ok) {
+      res.status(target.status).json({ ok: false, errorCode: target.code, error: target.message });
+      return;
+    }
+
+    try {
+      const info = await probeMediaTracks(target.cacheKey, target.input, {
+        sourceKind: target.sourceKind,
+        fileName: target.fileName,
+        cookieHeader: target.cookieHeader,
+      });
+      res.json(info);
+    } catch {
+      res.json({
+        ok: true,
+        sourceKind: target.sourceKind,
+        fileName: target.fileName,
+        duration: 0,
+        videoCodec: '',
+        videoPixFmt: '',
+        container: '',
+        needsRemux: target.fileName.toLowerCase().endsWith('.mkv'),
+        audioTracks: [],
+        subtitleTracks: [],
+        cachedAt: Date.now(),
+      });
+    }
+  });
+
+  // Extract an embedded subtitle track as WebVTT for crisp cross-browser CC rendering
+  app.get('/api/together/subtitle-track', async (req, res) => {
+    const sourceType = String(req.query.sourceType || '').trim();
+    const mediaUrl = String(req.query.mediaUrl || '').trim();
+    const subIndex = Number(req.query.subIndex);
+    if (!sourceType || !mediaUrl || !Number.isInteger(subIndex) || subIndex < 0 || subIndex > 31) {
+      res.status(400).json({ error: 'Invalid subtitle track request.' });
+      return;
+    }
+
+    const target = await resolveInputForTrackEndpoint(sourceType, mediaUrl);
+    if (!target.ok) {
+      res.status(target.status).json({ error: target.message });
+      return;
+    }
+
+    const cacheKey = `${target.cacheKey}:sub:${subIndex}`;
+    const cachedVtt = subtitleVttCache.get(cacheKey);
+    if (cachedVtt) {
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(cachedVtt);
+      return;
+    }
+
+    const args: string[] = ['-hide_banner', '-loglevel', 'error'];
+    const headerArg = buildFfmpegHeaderArg(target.cookieHeader, target.sourceKind === 'drive');
+    if (headerArg) args.push('-headers', headerArg);
+    args.push('-i', target.input, '-map', `0:s:${subIndex}`, '-f', 'webvtt', 'pipe:1');
+
+    const proc = spawn('ffmpeg', args, { shell: false });
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill('SIGKILL');
+    }, 45_000);
+
+    req.on('close', () => {
+      proc.kill('SIGKILL');
+    });
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      if (total < 2 * 1024 * 1024) {
+        chunks.push(chunk);
+        total += chunk.length;
+      }
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      if (!res.headersSent) res.status(500).json({ error: 'Subtitle extraction failed.' });
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (res.writableEnded) return;
+      if (timedOut || code !== 0 || total === 0) {
+        res.status(422).json({ error: 'Could not extract this subtitle track. Try loading an .srt/.vtt file.' });
+        return;
+      }
+      const vtt = Buffer.concat(chunks).toString('utf8');
+      rememberSubtitleVtt(cacheKey, vtt);
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(vtt);
+    });
+  });
+
+  // Upload a custom .srt / .vtt subtitle file (converted to WebVTT cleanly on server)
+  app.post(
+    '/api/together/subtitles/upload',
+    requireAuth,
+    express.raw({ type: '*/*', limit: '2mb' }),
+    (req: AuthenticatedRequest, res) => {
+      const body = req.body;
+      if (!Buffer.isBuffer(body) || body.length === 0) {
+        res.status(400).json({ error: 'Empty subtitle file.' });
+        return;
+      }
+      const id = crypto.randomUUID();
+      const targetPath = path.resolve(SUBTITLES_DIR, `${id}.vtt`);
+      if (!targetPath.startsWith(SUBTITLES_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid subtitle destination.' });
+        return;
+      }
+      const vtt = convertSrtToVtt(body.toString('utf8'));
+      const rawName = sanitizeAttachmentFilename(String(req.headers['x-file-name'] || 'subtitles.vtt'));
+      fs.writeFile(targetPath, vtt, 'utf8', (err) => {
+        if (err) {
+          res.status(500).json({ error: 'Could not save subtitle file.' });
+          return;
+        }
+        res.json({
+          id,
+          label: rawName.replace(/\.(srt|vtt)$/i, '').slice(0, 60) || 'Custom Subtitles',
+          url: `/api/together/subtitles/${id}.vtt`,
+        });
+      });
+    },
+  );
+
+  app.get('/api/together/subtitles/:filename', (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-f0-9-]{36}\.vtt$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid subtitle identifier.' });
+      return;
+    }
+    const targetPath = path.resolve(SUBTITLES_DIR, filename);
+    if (!targetPath.startsWith(SUBTITLES_DIR + path.sep) || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Subtitle file not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    fs.createReadStream(targetPath).pipe(res);
+  });
+
+  // Remux / audio-switch streaming for local uploaded videos (MKV, multi-audio, EAC3, etc.)
+  app.get('/api/together/media-stream/:filename', async (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-f0-9-]+\.(mp4|webm|ogg|mov|mkv)$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid media identifier.' });
+      return;
+    }
+    const filePath = path.resolve(MEDIA_DIR, filename);
+    if (!filePath.startsWith(MEDIA_DIR + path.sep) || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Media file not found.' });
+      return;
+    }
+    const audioIdxRaw = Number(req.query.audio ?? 0);
+    const audioIndex = Number.isInteger(audioIdxRaw) && audioIdxRaw >= 0 && audioIdxRaw <= 31 ? audioIdxRaw : 0;
+    const startRaw = Number(req.query.start ?? 0);
+    const startSec = Number.isFinite(startRaw) && startRaw > 0 ? Math.min(86_400, startRaw) : 0;
+    const cachedInfo = mediaTracksCache.get(`local:${filename}`);
+    streamWithFfmpeg(req, res, filePath, {
+      isDrive: false,
+      audioIndex,
+      startSec,
+      videoCodec: cachedInfo?.videoCodec,
+      videoPixFmt: cachedInfo?.videoPixFmt,
+    });
+  });
+
+  // Smart Google Drive streaming proxy: bypasses virus-scan HTML pages, handles cookies,
+  // supports HTTP Range for direct MP4/WebM AND live fragmented-MP4 remux + audio language switching!
   app.get('/api/together/drive-stream/:fileId', async (req, res) => {
     const fileId = String(req.params.fileId || '').trim();
     if (!/^[a-zA-Z0-9_-]{15,80}$/.test(fileId)) {
       res.status(400).json({ error: 'Invalid Google Drive file ID.' });
       return;
     }
+
+    const wantsRemux = req.query.remux === '1' || req.query.audio !== undefined;
+    const audioIdxRaw = Number(req.query.audio ?? 0);
+    const audioIndex = Number.isInteger(audioIdxRaw) && audioIdxRaw >= 0 && audioIdxRaw <= 31 ? audioIdxRaw : 0;
+    const startRaw = Number(req.query.start ?? 0);
+    const startSec = Number.isFinite(startRaw) && startRaw > 0 ? Math.min(86_400, startRaw) : 0;
+
+    let resolved = await resolveGoogleDriveDownload(fileId);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.message, errorCode: resolved.code });
+      return;
+    }
+
+    if (wantsRemux) {
+      const cachedInfo = mediaTracksCache.get(`drive:${fileId}`);
+      streamWithFfmpeg(req, res, resolved.url, {
+        isDrive: true,
+        cookieHeader: resolved.cookieHeader,
+        audioIndex,
+        startSec,
+        videoCodec: cachedInfo?.videoCodec,
+        videoPixFmt: cachedInfo?.videoPixFmt,
+      });
+      return;
+    }
+
     const upstreamHeaders: Record<string, string> = {
-      'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36',
+      'User-Agent': DRIVE_UA,
+      Accept: '*/*',
     };
+    if (resolved.cookieHeader) upstreamHeaders.Cookie = resolved.cookieHeader;
     if (typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range)) {
       upstreamHeaders.Range = req.headers.range;
     }
 
-    const candidates = [
-      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`,
-      `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}`,
-    ];
-
     let upstream: Response | null = null;
-    for (const url of candidates) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const resp = await fetch(url, { headers: upstreamHeaders, redirect: 'follow' });
-        const ct = (resp.headers.get('content-type') || '').toLowerCase();
-        if (resp.ok && (ct.startsWith('video/') || ct.includes('octet-stream'))) {
-          upstream = resp;
-          break;
+        const jar = new Map<string, string>();
+        if (resolved.cookieHeader) {
+          for (const part of resolved.cookieHeader.split(';')) {
+            const eq = part.indexOf('=');
+            if (eq > 0) jar.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+          }
         }
-        // Cancel unused body to avoid leaking sockets
-        void resp.body?.cancel().catch(() => undefined);
+        const followed = await followGoogleDriveRequest(resolved.url, jar, upstreamHeaders);
+        if (followed) {
+          const ct = (followed.response.headers.get('content-type') || '').toLowerCase();
+          if (followed.response.ok && ct && !ct.includes('text/html')) {
+            upstream = followed.response;
+            break;
+          }
+          void followed.response.body?.cancel().catch(() => undefined);
+        }
       } catch {
-        // try next candidate
+        // retry fresh resolution below
+      }
+      if (attempt === 0) {
+        driveSourceCache.delete(fileId);
+        const refreshed = await resolveGoogleDriveDownload(fileId, { forceRefresh: true });
+        if (!refreshed.ok) {
+          res.status(refreshed.status).json({ error: refreshed.message, errorCode: refreshed.code });
+          return;
+        }
+        resolved = refreshed;
+        if (resolved.cookieHeader) upstreamHeaders.Cookie = resolved.cookieHeader;
+        else delete upstreamHeaders.Cookie;
       }
     }
 
     if (!upstream || !upstream.body) {
       res.status(403).json({
         error:
-          'Google Drive did not return a playable video stream. Make sure sharing is set to "Anyone with the link — Viewer" and the file is a direct MP4/WebM video.',
+          'Could not stream this Google Drive video right now. Verify sharing is "Anyone with the link — Viewer" and try again.',
       });
       return;
     }
 
     const statusCode = upstream.status === 206 ? 206 : 200;
-    const rawCt = upstream.headers.get('content-type') || 'video/mp4';
+    const rawCt = upstream.headers.get('content-type') || resolved.contentType || 'video/mp4';
+    const fileName = extractFilenameFromDisposition(upstream.headers.get('content-disposition')) || resolved.fileName;
     res.status(statusCode);
-    res.setHeader('Content-Type', rawCt.includes('octet-stream') ? 'video/mp4' : rawCt);
+    res.setHeader('Content-Type', inferVideoMime(rawCt, fileName));
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=300');
     res.setHeader('X-Content-Type-Options', 'nosniff');

@@ -1694,14 +1694,17 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         const inferredMime =
           file.type && file.type.startsWith('video/')
             ? file.type
-            : ext === 'webm'
-              ? 'video/webm'
-              : ext === 'ogg' || ext === 'ogv'
-                ? 'video/ogg'
-                : ext === 'mov'
-                  ? 'video/quicktime'
-                  : 'video/mp4';
+            : ext === 'mkv'
+              ? 'video/x-matroska'
+              : ext === 'webm'
+                ? 'video/webm'
+                : ext === 'ogg' || ext === 'ogv'
+                  ? 'video/ogg'
+                  : ext === 'mov'
+                    ? 'video/quicktime'
+                    : 'video/mp4';
         xhr.setRequestHeader('Content-Type', inferredMime);
+        xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'video.mp4'));
         xhr.upload.onprogress = (e) => {
           if (e.lengthComputable && onProgress) {
             onProgress(Math.round((e.loaded / e.total) * 100));
@@ -1870,7 +1873,28 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             if (typeof data.serverTime === 'number') {
               setServerOffsetMs(data.serverTime - Date.now());
             }
-            setActiveRoom(data.room);
+            const me = currentUserRef.current;
+            const hasMe = data.room.participants.some((p) => p.uid === me.uid);
+            setActiveRoom(
+              hasMe || !me.uid
+                ? data.room
+                : {
+                    ...data.room,
+                    participants: [
+                      ...data.room.participants,
+                      {
+                        socketId: socketIdRef.current || `pending-${me.uid}`,
+                        uid: me.uid,
+                        displayName: me.displayName || me.username || 'You',
+                        username: me.username || '',
+                        isHost: data.room.hostUid === me.uid,
+                        isSharingScreen: false,
+                        isMicOn: false,
+                        joinedAt: Date.now(),
+                      },
+                    ],
+                  },
+            );
             if (wsAuthedRef.current) {
               sendWs({ type: 'room:join', roomId: data.room.id });
             }

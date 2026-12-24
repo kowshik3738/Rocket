@@ -801,7 +801,7 @@ export function TogetherScreen() {
                   <input
                     ref={switchFileRef}
                     type="file"
-                    accept="video/mp4,video/webm,video/ogg,video/quicktime"
+                    accept="video/mp4,video/webm,video/ogg,video/quicktime,video/x-matroska,.mkv"
                     onChange={(e) => void handleSwitchLocalFile(e)}
                     className="hidden"
                   />
@@ -1987,7 +1987,7 @@ export function TogetherScreen() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="video/mp4,video/webm,video/ogg,video/quicktime"
+                accept="video/mp4,video/webm,video/ogg,video/quicktime,video/x-matroska,.mkv"
                 onChange={(e) => {
                   const file = e.target.files?.[0] || null;
                   setLocalFile(file);
@@ -2012,7 +2012,7 @@ export function TogetherScreen() {
                 <span className="truncate">
                   {localFile
                     ? `${localFile.name} (${(localFile.size / (1024 * 1024)).toFixed(1)} MB)`
-                    : 'Choose MP4 / WebM / MOV video (up to 80MB)'}
+                    : 'Choose MP4 / MKV / WebM / MOV video (up to 80MB)'}
                 </span>
               </button>
               {uploadProgress !== null ? (

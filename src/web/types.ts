@@ -441,7 +441,7 @@ export const WATCH_SOURCE_CONFIG: Record<WatchSourceType, WatchSourceConfig> = {
     name: 'Local Video',
     badgeColor: '#7052FF',
     description: 'Upload a video from your device so every friend streams it in sync.',
-    placeholder: 'Select MP4 / WebM / MOV video (up to 80MB)',
+    placeholder: 'Select MP4 / MKV / WebM / MOV video (up to 80MB)',
   },
   video_url: {
     name: 'Direct Video',
