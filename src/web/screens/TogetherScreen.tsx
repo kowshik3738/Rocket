@@ -10,12 +10,15 @@ import {
   Globe,
   Hash,
   ListVideo,
+  Loader2,
   MessageCircle,
   Mic,
   MicOff,
   MonitorPlay,
   Play,
   Plus,
+  RefreshCw,
+  Search,
   Send,
   Sparkles,
   Trash2,
@@ -28,8 +31,10 @@ import {
   connectGoogleDrive,
   disconnectGoogleDrive,
   DriveAuthState,
+  DriveVideoItem,
   getDriveAuthState,
   GoogleLogoMark,
+  listDriveVideos,
   subscribeDriveAuth,
 } from '../drive-oauth';
 import { useRocket } from '../store';
@@ -173,8 +178,33 @@ export function TogetherScreen() {
   const [submitting, setSubmitting] = useState(false);
   const [driveAuth, setDriveAuth] = useState<DriveAuthState>(() => getDriveAuthState());
   const [driveBusy, setDriveBusy] = useState(false);
+  const [driveFiles, setDriveFiles] = useState<DriveVideoItem[]>([]);
+  const [driveFilesLoading, setDriveFilesLoading] = useState(false);
+  const [driveFilesError, setDriveFilesError] = useState<string | null>(null);
+  const [driveSearch, setDriveSearch] = useState('');
 
   useEffect(() => subscribeDriveAuth(setDriveAuth), []);
+
+  const fetchUserDriveVideos = async (searchText?: string) => {
+    setDriveFilesLoading(true);
+    setDriveFilesError(null);
+    const res = await listDriveVideos(searchText);
+    if (!res.ok) {
+      setDriveFiles([]);
+      setDriveFilesError(res.error);
+    } else {
+      setDriveFiles(res.files);
+    }
+    setDriveFilesLoading(false);
+  };
+
+  useEffect(() => {
+    if (!modalOpen || selectedSource !== 'drive' || !driveAuth.connected) return;
+    const timer = window.setTimeout(() => {
+      void fetchUserDriveVideos(driveSearch);
+    }, driveSearch ? 300 : 0);
+    return () => window.clearTimeout(timer);
+  }, [modalOpen, selectedSource, driveAuth.connected, driveSearch]);
 
   // Inside-room tabs & modals
   const [roomPanel, setRoomPanel] = useState<'chat' | 'queue' | 'switch'>('chat');
@@ -2049,7 +2079,10 @@ export function TogetherScreen() {
               <input
                 type="text"
                 value={mediaUrl}
-                onChange={(e) => setMediaUrl(e.target.value)}
+                onChange={(e) => {
+                  setMediaUrl(e.target.value);
+                  if (modalError) setModalError('');
+                }}
                 placeholder={WATCH_SOURCE_CONFIG[selectedSource].placeholder}
                 className="w-full rounded-xl px-3.5 py-2.5 text-sm border outline-none"
                 style={{
@@ -2059,42 +2092,157 @@ export function TogetherScreen() {
                 }}
               />
 
-              {/* Per-user Google Drive connection card */}
+              {/* Per-user Google Drive connection card + live video picker */}
               {selectedSource === 'drive' ? (
                 <div
-                  className="rounded-xl p-3 border space-y-2"
+                  className="rounded-xl p-3 border space-y-2.5"
                   style={{
                     backgroundColor: 'var(--rk-surface-secondary)',
                     borderColor: 'var(--rk-border)',
                   }}
                 >
                   {driveAuth.connected ? (
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <GoogleLogoMark size={15} />
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold truncate" style={{ color: 'var(--rk-text)' }}>
-                            Google Drive connected
-                          </div>
-                          {driveAuth.email ? (
-                            <div className="text-[11px] truncate" style={{ color: 'var(--rk-text-secondary)' }}>
-                              {driveAuth.email}
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <GoogleLogoMark size={15} />
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold truncate" style={{ color: 'var(--rk-text)' }}>
+                              Google Drive connected
                             </div>
-                          ) : null}
+                            {driveAuth.email ? (
+                              <div className="text-[11px] truncate" style={{ color: 'var(--rk-text-secondary)' }}>
+                                {driveAuth.email}
+                              </div>
+                            ) : null}
+                          </div>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDriveFiles([]);
+                            setDriveFilesError(null);
+                            void disconnectGoogleDrive();
+                          }}
+                          className="px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer shrink-0"
+                          style={{
+                            borderColor: 'var(--rk-border)',
+                            color: 'var(--rk-text-secondary)',
+                          }}
+                        >
+                          Disconnect
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => void disconnectGoogleDrive()}
-                        className="px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer shrink-0"
-                        style={{
-                          borderColor: 'var(--rk-border)',
-                          color: 'var(--rk-text-secondary)',
-                        }}
-                      >
-                        Disconnect
-                      </button>
-                    </div>
+
+                      {/* Search & refresh bar */}
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1 min-w-0">
+                          <Search
+                            size={13}
+                            className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                            style={{ color: 'var(--rk-text-muted)' }}
+                          />
+                          <input
+                            type="text"
+                            value={driveSearch}
+                            onChange={(e) => setDriveSearch(e.target.value)}
+                            placeholder="Search your Drive videos..."
+                            className="w-full rounded-lg pl-7 pr-2.5 py-1.5 text-xs border outline-none"
+                            style={{
+                              backgroundColor: 'var(--rk-surface)',
+                              borderColor: 'var(--rk-border)',
+                              color: 'var(--rk-text)',
+                            }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={driveFilesLoading}
+                          onClick={() => void fetchUserDriveVideos(driveSearch)}
+                          title="Refresh Drive videos"
+                          className="w-7 h-7 rounded-lg border flex items-center justify-center cursor-pointer disabled:opacity-50 shrink-0"
+                          style={{
+                            backgroundColor: 'var(--rk-surface)',
+                            borderColor: 'var(--rk-border)',
+                            color: 'var(--rk-text-secondary)',
+                          }}
+                        >
+                          <RefreshCw size={12} className={driveFilesLoading ? 'animate-spin' : ''} />
+                        </button>
+                      </div>
+
+                      {/* Scrollable Drive video list */}
+                      {driveFilesLoading && driveFiles.length === 0 ? (
+                        <div className="flex items-center justify-center gap-2 py-4 text-xs" style={{ color: 'var(--rk-text-secondary)' }}>
+                          <Loader2 size={14} className="animate-spin" style={{ color: 'var(--rk-accent)' }} />
+                          Loading your Google Drive videos...
+                        </div>
+                      ) : driveFilesError ? (
+                        <div className="rounded-lg bg-red-500/10 border border-red-500/30 px-2.5 py-2 text-[11px] text-red-300">
+                          {driveFilesError}
+                        </div>
+                      ) : driveFiles.length === 0 ? (
+                        <div className="text-center py-3 text-[11px]" style={{ color: 'var(--rk-text-muted)' }}>
+                          {driveSearch.trim()
+                            ? 'No matching videos found in your Google Drive.'
+                            : 'No video files found in your Google Drive yet. Upload one or paste a link above.'}
+                        </div>
+                      ) : (
+                        <div className="max-h-44 overflow-y-auto space-y-1 pr-0.5">
+                          {driveFiles.map((file) => {
+                            const fileUrl = `https://drive.google.com/file/d/${file.id}/view`;
+                            const selected = mediaUrl.includes(file.id);
+                            const sizeLabel =
+                              file.size && file.size > 0
+                                ? file.size >= 1024 * 1024 * 1024
+                                  ? `${(file.size / (1024 * 1024 * 1024)).toFixed(2)} GB`
+                                  : `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+                                : '';
+                            return (
+                              <button
+                                key={file.id}
+                                type="button"
+                                onClick={() => {
+                                  setMediaUrl(fileUrl);
+                                  const cleanTitle = file.name.replace(/\.[^/.]+$/, '').trim();
+                                  if (cleanTitle) setRoomTitle(cleanTitle);
+                                  setModalError('');
+                                }}
+                                className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left border cursor-pointer transition-colors"
+                                style={{
+                                  backgroundColor: selected ? 'var(--rk-accent-subtle)' : 'var(--rk-surface)',
+                                  borderColor: selected ? 'var(--rk-accent)' : 'var(--rk-border)',
+                                }}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <Film
+                                    size={14}
+                                    style={{ color: selected ? 'var(--rk-accent)' : 'var(--rk-text-secondary)' }}
+                                    className="shrink-0"
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-semibold truncate" style={{ color: 'var(--rk-text)' }}>
+                                      {file.name}
+                                    </div>
+                                    {sizeLabel ? (
+                                      <div className="text-[10px]" style={{ color: 'var(--rk-text-muted)' }}>
+                                        {sizeLabel}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                </div>
+                                {selected ? (
+                                  <Check size={14} style={{ color: 'var(--rk-accent)' }} className="shrink-0" />
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <p className="text-[10px] leading-snug" style={{ color: 'var(--rk-text-muted)' }}>
+                        Only you can see this list. To let friends watch smoothly too, share the file as &ldquo;Anyone with the link — Viewer&rdquo;.
+                      </p>
+                    </>
                   ) : (
                     <div className="space-y-2">
                       <button
@@ -2116,7 +2264,7 @@ export function TogetherScreen() {
                         {driveBusy ? 'Connecting...' : 'Connect Google Drive'}
                       </button>
                       <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
-                        Optional: bypasses Google&apos;s 24h anonymous download limit. Each person uses their own Google account — friends never see your Drive files.
+                        Optional: browse your own Drive videos and bypass Google&apos;s 24h anonymous download limit. Friends never see your files.
                       </p>
                     </div>
                   )}

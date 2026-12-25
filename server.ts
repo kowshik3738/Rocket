@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -6,7 +6,10 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import express from 'express';
+import ffmpegStatic from 'ffmpeg-static';
 import { WebSocket, WebSocketServer } from 'ws';
 
 type WatchSourceType =
@@ -2453,9 +2456,79 @@ async function startServer() {
     videoPixFmt: string;
     container: string;
     needsRemux: boolean;
+    ffmpegAvailable?: boolean;
     audioTracks: MediaAudioTrack[];
     subtitleTracks: MediaSubtitleTrack[];
     cachedAt: number;
+  }
+
+  interface ResolvedBinary {
+    path: string;
+    source: 'system' | 'bundled';
+  }
+  const binaryPathCache = new Map<'ffmpeg' | 'ffprobe', ResolvedBinary | null>();
+
+  function getBundledBinaryPath(name: 'ffmpeg' | 'ffprobe'): string | null {
+    if (name !== 'ffmpeg') return null;
+    try {
+      const mod = ffmpegStatic as unknown as string | { default?: string | null } | null;
+      if (typeof mod === 'string' && mod) return mod;
+      if (mod && typeof mod === 'object' && typeof mod.default === 'string' && mod.default) {
+        return mod.default;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveBinary(name: 'ffmpeg' | 'ffprobe'): ResolvedBinary | null {
+    if (binaryPathCache.has(name)) {
+      return binaryPathCache.get(name) ?? null;
+    }
+
+    // 1. Prefer system binary if installed on PATH
+    try {
+      const check = spawnSync(name, ['-version'], { stdio: 'ignore', timeout: 3000 });
+      if (!check.error && check.status === 0) {
+        const resolved: ResolvedBinary = { path: name, source: 'system' };
+        binaryPathCache.set(name, resolved);
+        return resolved;
+      }
+    } catch {
+      // fall through to bundled binary
+    }
+
+    // 2. Fall back to bundled static binary from npm dependencies (for Cloud Run / production hosts)
+    const bundled = getBundledBinaryPath(name);
+    if (bundled && fs.existsSync(bundled)) {
+      try {
+        fs.chmodSync(bundled, 0o755);
+      } catch {
+        // ignore chmod errors on read-only filesystems
+      }
+      try {
+        const check = spawnSync(bundled, ['-version'], { stdio: 'ignore', timeout: 5000 });
+        if (!check.error && check.status === 0) {
+          const resolved: ResolvedBinary = { path: bundled, source: 'bundled' };
+          binaryPathCache.set(name, resolved);
+          return resolved;
+        }
+      } catch {
+        // fall through to null
+      }
+    }
+
+    binaryPathCache.set(name, null);
+    return null;
+  }
+
+  function resolveBinaryPath(name: 'ffmpeg' | 'ffprobe'): string | null {
+    return resolveBinary(name)?.path ?? null;
+  }
+
+  function isBinaryAvailable(name: 'ffmpeg' | 'ffprobe'): boolean {
+    return resolveBinary(name) !== null;
   }
 
   const driveSourceCache = new Map<string, CachedDriveSource>();
@@ -3115,11 +3188,19 @@ async function startServer() {
     };
   }
 
+  const authDriveMetaCache = new Map<string, { value: { ok: true } & CachedDriveSource; expiresAt: number }>();
+
   async function resolveGoogleDriveSourceWithToken(
     fileId: string,
     accessToken: string,
   ): Promise<({ ok: true } & CachedDriveSource) | DriveResolveError> {
     const authHeader = `Bearer ${accessToken}`;
+    const tokenHash = crypto.createHash('sha256').update(accessToken).digest('hex').slice(0, 16);
+    const cacheKey = `${fileId}:${tokenHash}`;
+    const cached = authDriveMetaCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
     try {
       const metaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=name,mimeType,size&supportsAllDrives=true`;
       const metaResp = await fetch(metaUrl, {
@@ -3130,6 +3211,7 @@ async function startServer() {
         },
       });
       if (metaResp.status === 401) {
+        authDriveMetaCache.delete(cacheKey);
         return {
           ok: false,
           code: 'drive_auth_expired',
@@ -3199,7 +3281,7 @@ async function startServer() {
         mimeType?: string;
         size?: string;
       };
-      return {
+      const value: { ok: true } & CachedDriveSource = {
         ok: true,
         url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true`,
         cookieHeader: '',
@@ -3209,6 +3291,12 @@ async function startServer() {
         contentLength: typeof meta.size === 'string' ? meta.size : null,
         resolvedAt: Date.now(),
       };
+      if (authDriveMetaCache.size >= 200) {
+        const oldestKey = authDriveMetaCache.keys().next().value;
+        if (oldestKey) authDriveMetaCache.delete(oldestKey);
+      }
+      authDriveMetaCache.set(cacheKey, { value, expiresAt: Date.now() + 3 * 60 * 1000 });
+      return value;
     } catch {
       return {
         ok: false,
@@ -3271,6 +3359,282 @@ async function startServer() {
     return null;
   }
 
+  interface MediaBridgeEntry {
+    url: string;
+    isDrive: boolean;
+    cookieHeader?: string;
+    authHeader?: string;
+    cachedDirectUrl?: string;
+    cachedDirectExpiresAt?: number;
+    lastStatus?: number;
+    lastError?: string;
+    createdAt: number;
+  }
+
+  interface MediaBridgeHandle {
+    url: string;
+    getLastStatus: () => number | undefined;
+    getLastError: () => string | undefined;
+    dispose: () => void;
+  }
+
+  const mediaBridgeEntries = new Map<string, MediaBridgeEntry>();
+  let mediaBridgeServer: http.Server | null = null;
+  let mediaBridgePort: number | null = null;
+  let mediaBridgeStartPromise: Promise<number> | null = null;
+
+  async function followValidatedPublicRequest(
+    startUrl: string,
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ response: Response; finalUrl: string } | null> {
+    let currentUrl = startUrl;
+    for (let hop = 0; hop < 6; hop++) {
+      const safeUrl = await validatePublicMediaUrl(currentUrl);
+      if (!safeUrl) return null;
+      const resp = await fetch(safeUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': DRIVE_UA,
+          Accept: '*/*',
+          ...(extraHeaders || {}),
+        },
+        redirect: 'manual',
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        void resp.body?.cancel().catch(() => undefined);
+        if (!location) return null;
+        currentUrl = new URL(location, safeUrl).toString();
+        continue;
+      }
+      return { response: resp, finalUrl: safeUrl };
+    }
+    return null;
+  }
+
+  async function ensureMediaBridgeServer(): Promise<number> {
+    if (mediaBridgePort !== null && mediaBridgeServer?.listening) {
+      return mediaBridgePort;
+    }
+    if (mediaBridgeStartPromise) return mediaBridgeStartPromise;
+
+    mediaBridgeStartPromise = new Promise<number>((resolve, reject) => {
+      const srv = http.createServer(async (req, res) => {
+        const remote = req.socket.remoteAddress || '';
+        if (remote !== '127.0.0.1' && remote !== '::1' && remote !== '::ffff:127.0.0.1') {
+          res.statusCode = 403;
+          res.end('Forbidden');
+          return;
+        }
+        const token = String(req.url || '').split('?')[0].replace(/^\/+/, '');
+        const entry = mediaBridgeEntries.get(token);
+        if (!entry) {
+          res.statusCode = 404;
+          res.end('Not found');
+          return;
+        }
+
+        const extraHeaders: Record<string, string> = {
+          'User-Agent': DRIVE_UA,
+          Accept: '*/*',
+        };
+        if (entry.isDrive && !entry.authHeader) {
+          extraHeaders.Referer = 'https://drive.google.com/';
+        }
+        if (entry.cookieHeader) {
+          extraHeaders.Cookie = entry.cookieHeader;
+        }
+        if (typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range)) {
+          extraHeaders.Range = req.headers.range;
+        }
+
+        let upstreamResp: Response | null = null;
+        try {
+          let followed: { response: Response; finalUrl: string } | null = null;
+          const hasCachedDirect =
+            entry.cachedDirectUrl &&
+            entry.cachedDirectExpiresAt &&
+            entry.cachedDirectExpiresAt > Date.now();
+
+          if (hasCachedDirect && entry.cachedDirectUrl) {
+            try {
+              const directResp = await fetch(entry.cachedDirectUrl, {
+                method: 'GET',
+                headers: extraHeaders,
+                redirect: 'manual',
+              });
+              if (directResp.ok || directResp.status === 416) {
+                followed = { response: directResp, finalUrl: entry.cachedDirectUrl };
+              } else {
+                void directResp.body?.cancel().catch(() => undefined);
+                entry.cachedDirectUrl = undefined;
+                entry.cachedDirectExpiresAt = undefined;
+              }
+            } catch {
+              entry.cachedDirectUrl = undefined;
+              entry.cachedDirectExpiresAt = undefined;
+            }
+          }
+
+          if (!followed) {
+            if (entry.isDrive && entry.authHeader) {
+              followed = await followAuthenticatedDriveRequest(entry.url, entry.authHeader, extraHeaders);
+            } else if (entry.isDrive) {
+              const jar = new Map<string, string>();
+              if (entry.cookieHeader) {
+                for (const part of entry.cookieHeader.split(';')) {
+                  const eq = part.indexOf('=');
+                  if (eq > 0) jar.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+                }
+              }
+              followed = await followGoogleDriveRequest(entry.url, jar, extraHeaders);
+            } else {
+              followed = await followValidatedPublicRequest(entry.url, extraHeaders);
+            }
+            // Cache redirected signed CDN URL briefly so Range seeks skip redirect hops
+            if (followed && followed.finalUrl && followed.finalUrl !== entry.url && isAllowedGoogleHost(followed.finalUrl)) {
+              entry.cachedDirectUrl = followed.finalUrl;
+              entry.cachedDirectExpiresAt = Date.now() + 2 * 60 * 1000;
+            }
+          }
+
+          if (!followed) {
+            entry.lastStatus = 502;
+            entry.lastError = 'Could not reach the remote video URL.';
+            res.statusCode = 502;
+            res.end('Bad gateway');
+            return;
+          }
+
+          upstreamResp = followed.response;
+          const status = upstreamResp.status;
+          const ct = (upstreamResp.headers.get('content-type') || '').toLowerCase();
+
+          if (status === 416) {
+            const contentRange = upstreamResp.headers.get('content-range');
+            if (contentRange) res.setHeader('Content-Range', contentRange);
+            res.statusCode = 416;
+            void upstreamResp.body?.cancel().catch(() => undefined);
+            res.end();
+            return;
+          }
+
+          if (!upstreamResp.ok) {
+            entry.lastStatus = status;
+            entry.lastError = `Upstream HTTP ${status}`;
+            void upstreamResp.body?.cancel().catch(() => undefined);
+            res.statusCode = status;
+            res.end(`Upstream HTTP ${status}`);
+            return;
+          }
+
+          if (ct.includes('text/html') || ct.includes('application/json')) {
+            entry.lastStatus = 422;
+            entry.lastError = `Google Drive returned ${ct} instead of video bytes`;
+            void upstreamResp.body?.cancel().catch(() => undefined);
+            res.statusCode = 422;
+            res.end('Invalid media content type');
+            return;
+          }
+
+          req.socket.setNoDelay(true);
+          res.statusCode = status === 206 ? 206 : 200;
+          if (ct) res.setHeader('Content-Type', ct);
+          const contentLength = upstreamResp.headers.get('content-length');
+          if (contentLength) res.setHeader('Content-Length', contentLength);
+          const contentRange = upstreamResp.headers.get('content-range');
+          if (contentRange) res.setHeader('Content-Range', contentRange);
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.flushHeaders();
+
+          if (req.method === 'HEAD' || !upstreamResp.body) {
+            void upstreamResp.body?.cancel().catch(() => undefined);
+            res.end();
+            return;
+          }
+
+          const nodeStream = Readable.fromWeb(upstreamResp.body as unknown as NodeWebReadableStream<Uint8Array>, {
+            highWaterMark: 1024 * 1024,
+          });
+          const abortUpstream = () => {
+            if (!nodeStream.destroyed) nodeStream.destroy();
+          };
+          req.once('close', abortUpstream);
+          res.once('close', abortUpstream);
+          nodeStream.on('error', () => {
+            if (!res.writableEnded) res.destroy();
+          });
+          nodeStream.pipe(res);
+        } catch (err) {
+          entry.lastStatus = 502;
+          entry.lastError = err instanceof Error ? err.message : 'Upstream fetch error';
+          if (upstreamResp?.body) void upstreamResp.body.cancel().catch(() => undefined);
+          if (!res.headersSent) {
+            res.statusCode = 502;
+            res.end('Upstream fetch error');
+          } else if (!res.writableEnded) {
+            res.destroy();
+          }
+        }
+      });
+
+      srv.on('error', (err) => {
+        mediaBridgeStartPromise = null;
+        reject(err);
+      });
+
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') {
+          mediaBridgeStartPromise = null;
+          reject(new Error('Failed to bind internal media bridge'));
+          return;
+        }
+        mediaBridgeServer = srv;
+        mediaBridgePort = addr.port;
+        resolve(addr.port);
+      });
+    });
+
+    return mediaBridgeStartPromise;
+  }
+
+  async function createInternalMediaBridgeIfRemote(
+    inputPathOrUrl: string,
+    opts: { isDrive: boolean; cookieHeader?: string; authHeader?: string },
+  ): Promise<MediaBridgeHandle | null> {
+    if (!/^https?:\/\//i.test(inputPathOrUrl)) return null;
+
+    // Sweep stale entries defensively
+    const now = Date.now();
+    if (mediaBridgeEntries.size > 200) {
+      for (const [k, v] of mediaBridgeEntries) {
+        if (now - v.createdAt > 6 * 60 * 60 * 1000) {
+          mediaBridgeEntries.delete(k);
+        }
+      }
+    }
+
+    const port = await ensureMediaBridgeServer();
+    const token = crypto.randomBytes(24).toString('hex');
+    const entry: MediaBridgeEntry = {
+      url: inputPathOrUrl,
+      isDrive: opts.isDrive,
+      cookieHeader: opts.cookieHeader,
+      authHeader: opts.authHeader,
+      createdAt: now,
+    };
+    mediaBridgeEntries.set(token, entry);
+    return {
+      url: `http://127.0.0.1:${port}/${token}`,
+      getLastStatus: () => entry.lastStatus,
+      getLastError: () => entry.lastError,
+      dispose: () => {
+        mediaBridgeEntries.delete(token);
+      },
+    };
+  }
+
   function buildFfmpegHeaderArg(
     cookieHeader: string,
     isDrive: boolean,
@@ -3294,6 +3658,168 @@ async function startServer() {
     return `${lines.join('\r\n')}\r\n`;
   }
 
+  function parseFfmpegProbeStderr(
+    stderrText: string,
+    opts: { sourceKind: 'drive' | 'local' | 'remote'; fileName: string },
+  ): MediaTracksInfo {
+    const inputMatch = stderrText.match(/^\s*Input #0,\s*([^,\r\n]+(?:,[^,\r\n]+)*?),\s*from\s+/m);
+    if (!inputMatch) {
+      throw new Error('ffmpeg probe found no input container');
+    }
+    const container = String(inputMatch[1] || '').trim().toLowerCase();
+
+    let duration = 0;
+    const durMatch = stderrText.match(/^\s*Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/m);
+    if (durMatch) {
+      const hrs = Number(durMatch[1] || 0);
+      const mins = Number(durMatch[2] || 0);
+      const secs = Number(durMatch[3] || 0);
+      const total = hrs * 3600 + mins * 60 + secs;
+      if (Number.isFinite(total) && total > 0) duration = total;
+    }
+
+    let videoCodec = '';
+    let videoPixFmt = '';
+    const audioTracks: MediaAudioTrack[] = [];
+    const subtitleTracks: MediaSubtitleTrack[] = [];
+
+    interface RawStreamMeta {
+      kind: 'video' | 'audio' | 'subtitle';
+      codec: string;
+      lang: string;
+      title: string;
+      channels: number;
+      isDefault: boolean;
+    }
+    const rawStreams: RawStreamMeta[] = [];
+    let currentStream: RawStreamMeta | null = null;
+
+    for (const line of stderrText.split(/\r?\n/)) {
+      const streamMatch = line.match(
+        /^\s*Stream #0:\d+(?:\[[^\]]*\])?(?:\(([^)]+)\))?:\s*(Video|Audio|Subtitle):\s*(.+)$/i,
+      );
+      if (streamMatch) {
+        const langRaw = String(streamMatch[1] || '').trim();
+        const kind = streamMatch[2].toLowerCase() as 'video' | 'audio' | 'subtitle';
+        const rest = streamMatch[3].trim();
+        const parts = rest.split(',').map((p) => p.trim());
+        const codecMatch = (parts[0] || '').match(/^([a-z0-9_+-]+)/i);
+        const codec = codecMatch ? codecMatch[1].toLowerCase() : '';
+        const isDefault = /\(default\)/i.test(rest);
+
+        if (kind === 'video') {
+          if (!videoCodec) {
+            videoCodec = codec;
+            for (const p of parts.slice(1)) {
+              const pixMatch = p.match(/\b(yuv[a-z0-9_]+|nv12|p010[a-z0-9]*|rgb[a-z0-9_]*|gbrp[a-z0-9_]*)\b/i);
+              if (pixMatch) {
+                videoPixFmt = pixMatch[1].toLowerCase();
+                break;
+              }
+            }
+          }
+          currentStream = { kind, codec, lang: langRaw, title: '', channels: 0, isDefault };
+        } else {
+          let channels = 2;
+          if (kind === 'audio') {
+            for (const p of parts.slice(1)) {
+              if (/\bmono\b|\b1\s*channels?\b/i.test(p)) {
+                channels = 1;
+                break;
+              }
+              if (/\bstereo\b|\b2\s*channels?\b/i.test(p)) {
+                channels = 2;
+                break;
+              }
+              const chMatch = p.match(/\b(5\.1|6\.1|7\.1)\b/i);
+              if (chMatch) {
+                channels = chMatch[1] === '7.1' ? 8 : chMatch[1] === '6.1' ? 7 : 6;
+                break;
+              }
+              const numChMatch = p.match(/\b(\d+)\s*channels?\b/i);
+              if (numChMatch) {
+                channels = Number(numChMatch[1]) || 2;
+                break;
+              }
+            }
+          }
+          currentStream = { kind, codec, lang: langRaw, title: '', channels, isDefault };
+          rawStreams.push(currentStream);
+        }
+        continue;
+      }
+
+      if (/^\s*(Input|Output) #|^\s*At least one output/i.test(line)) {
+        currentStream = null;
+        continue;
+      }
+
+      if (currentStream) {
+        const metaMatch = line.match(/^\s{4,}(title|language)\s*:\s*(.+)$/i);
+        if (metaMatch) {
+          const key = metaMatch[1].toLowerCase();
+          const val = metaMatch[2].trim();
+          if (key === 'title' && !currentStream.title) {
+            currentStream.title = val;
+          } else if (key === 'language' && !currentStream.lang) {
+            currentStream.lang = val;
+          }
+        }
+      }
+    }
+
+    for (const s of rawStreams) {
+      const langLabel = formatLanguageLabel(s.lang);
+      const baseName = s.title && langLabel && !s.title.toLowerCase().includes(langLabel.toLowerCase())
+        ? `${langLabel} · ${s.title}`
+        : s.title || langLabel || (s.kind === 'audio' ? `Audio ${audioTracks.length + 1}` : `Subtitle ${subtitleTracks.length + 1}`);
+      if (s.kind === 'audio') {
+        const chTag = s.channels >= 6 ? '5.1' : s.channels === 1 ? 'Mono' : 'Stereo';
+        audioTracks.push({
+          audioIndex: audioTracks.length,
+          language: s.lang || 'und',
+          title: s.title,
+          codec: s.codec,
+          channels: s.channels,
+          label: `${baseName} (${s.codec.toUpperCase()} ${chTag})`,
+          isDefault: s.isDefault,
+        });
+      } else if (s.kind === 'subtitle') {
+        subtitleTracks.push({
+          subIndex: subtitleTracks.length,
+          language: s.lang || 'und',
+          title: s.title,
+          codec: s.codec,
+          label: baseName,
+          isTextBased: TEXT_SUBTITLE_CODECS.has(s.codec),
+          isDefault: s.isDefault,
+        });
+      }
+    }
+
+    const defaultAudio = audioTracks.find((a) => a.isDefault) || audioTracks[0];
+    const isMatroskaOrAvi =
+      container.includes('matroska') || container.includes('avi') || container.includes('mpegts') || container.includes('flv');
+    const badVideo = Boolean(videoCodec && !BROWSER_VIDEO_CODECS.has(videoCodec)) || videoPixFmt.includes('10');
+    const badAudio = Boolean(defaultAudio && defaultAudio.codec && !BROWSER_AUDIO_CODECS.has(defaultAudio.codec));
+    const needsRemux = isMatroskaOrAvi || badVideo || badAudio;
+
+    return {
+      ok: true,
+      sourceKind: opts.sourceKind,
+      fileName: opts.fileName,
+      duration,
+      videoCodec,
+      videoPixFmt,
+      container,
+      needsRemux: isBinaryAvailable('ffmpeg') ? needsRemux : false,
+      ffmpegAvailable: isBinaryAvailable('ffmpeg'),
+      audioTracks,
+      subtitleTracks,
+      cachedAt: Date.now(),
+    };
+  }
+
   async function probeMediaTracks(
     cacheKey: string,
     inputPathOrUrl: string,
@@ -3309,47 +3835,103 @@ async function startServer() {
       return cached;
     }
 
-    const args: string[] = ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format'];
-    const headerArg = buildFfmpegHeaderArg(
-      opts.cookieHeader || '',
-      opts.sourceKind === 'drive',
-      opts.authHeader,
-    );
-    if (headerArg) {
-      args.push('-headers', headerArg);
-    }
-    args.push('-i', inputPathOrUrl);
-
-    const jsonText = await new Promise<string>((resolve, reject) => {
-      const proc = spawn('ffprobe', args, { shell: false });
-      const chunks: Buffer[] = [];
-      let total = 0;
-      const timer = setTimeout(() => {
-        proc.kill('SIGKILL');
-        reject(new Error('ffprobe timeout'));
-      }, 20_000);
-
-      proc.stdout.on('data', (chunk: Buffer) => {
-        if (total < 1024 * 1024) {
-          chunks.push(chunk);
-          total += chunk.length;
-        }
-      });
-      proc.on('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-      proc.on('close', (code) => {
-        clearTimeout(timer);
-        if (code !== 0 || total === 0) {
-          reject(new Error(`ffprobe exited with code ${code}`));
-          return;
-        }
-        resolve(Buffer.concat(chunks).toString('utf8'));
-      });
+    const bridge = await createInternalMediaBridgeIfRemote(inputPathOrUrl, {
+      isDrive: opts.sourceKind === 'drive',
+      cookieHeader: opts.cookieHeader,
+      authHeader: opts.authHeader,
     });
+    const effectiveInput = bridge ? bridge.url : inputPathOrUrl;
+    const headerArg = bridge
+      ? null
+      : buildFfmpegHeaderArg(
+          opts.cookieHeader || '',
+          opts.sourceKind === 'drive',
+          opts.authHeader,
+        );
 
-    const parsed = JSON.parse(jsonText) as {
+    try {
+      const ffprobePath = resolveBinaryPath('ffprobe');
+      if (!ffprobePath) {
+        const ffmpegPath = resolveBinaryPath('ffmpeg');
+        if (!ffmpegPath) {
+          throw new Error('ffmpeg/ffprobe binary unavailable');
+        }
+        const ffArgs: string[] = [
+          '-hide_banner',
+          '-probesize', '1000000',
+          '-analyzeduration', '1000000',
+        ];
+        if (headerArg) ffArgs.push('-headers', headerArg);
+        ffArgs.push('-i', effectiveInput);
+        const stderrText = await new Promise<string>((resolve, reject) => {
+          const proc = spawn(ffmpegPath, ffArgs, { shell: false });
+          const chunks: Buffer[] = [];
+          let total = 0;
+          const timer = setTimeout(() => {
+            proc.kill('SIGKILL');
+            reject(new Error('ffmpeg probe timeout'));
+          }, 20_000);
+          proc.stderr.on('data', (chunk: Buffer) => {
+            if (total < 512 * 1024) {
+              chunks.push(chunk);
+              total += chunk.length;
+            }
+          });
+          proc.on('error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          proc.on('close', () => {
+            clearTimeout(timer);
+            const text = Buffer.concat(chunks).toString('utf8');
+            if (!/Input #0,/i.test(text)) {
+              reject(new Error('ffmpeg probe failed'));
+              return;
+            }
+            resolve(text);
+          });
+        });
+        const info = parseFfmpegProbeStderr(stderrText, opts);
+        mediaTracksCache.set(cacheKey, info);
+        return info;
+      }
+
+      const args: string[] = ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format'];
+      if (headerArg) {
+        args.push('-headers', headerArg);
+      }
+      args.push('-i', effectiveInput);
+
+      const jsonText = await new Promise<string>((resolve, reject) => {
+        const proc = spawn(ffprobePath, args, { shell: false });
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const timer = setTimeout(() => {
+          proc.kill('SIGKILL');
+          reject(new Error('ffprobe timeout'));
+        }, 20_000);
+
+        proc.stdout.on('data', (chunk: Buffer) => {
+          if (total < 1024 * 1024) {
+            chunks.push(chunk);
+            total += chunk.length;
+          }
+        });
+        proc.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        proc.on('close', (code) => {
+          clearTimeout(timer);
+          if (code !== 0 || total === 0) {
+            reject(new Error(`ffprobe exited with code ${code}`));
+            return;
+          }
+          resolve(Buffer.concat(chunks).toString('utf8'));
+        });
+      });
+
+      const parsed = JSON.parse(jsonText) as {
       format?: { format_name?: string; duration?: string };
       streams?: Array<{
         index?: number;
@@ -3433,17 +4015,27 @@ async function startServer() {
       videoCodec,
       videoPixFmt,
       container,
-      needsRemux,
+      needsRemux: isBinaryAvailable('ffmpeg') ? needsRemux : false,
+      ffmpegAvailable: isBinaryAvailable('ffmpeg'),
       audioTracks,
       subtitleTracks,
       cachedAt: Date.now(),
     };
-    mediaTracksCache.set(cacheKey, info);
-    return info;
+      mediaTracksCache.set(cacheKey, info);
+      return info;
+    } finally {
+      bridge?.dispose();
+    }
   }
 
-  function classifyFfmpegError(stderrText: string, timedOut: boolean): { status: number; code: string; message: string } {
-    const lower = stderrText.toLowerCase();
+  function classifyFfmpegError(
+    stderrText: string,
+    timedOut: boolean,
+    upstreamStatus?: number,
+    upstreamError?: string,
+    exitSignal?: NodeJS.Signals | null,
+  ): { status: number; code: string; message: string } {
+    const lower = `${stderrText}\n${upstreamError || ''}`.toLowerCase();
     if (timedOut) {
       return {
         status: 504,
@@ -3451,42 +4043,42 @@ async function startServer() {
         message: 'Timed out while starting the video stream from Google Drive. Tap Retry or try uploading the video directly.',
       };
     }
-    if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('invalid credentials')) {
+    if (upstreamStatus === 401 || lower.includes('401') || lower.includes('unauthorized') || lower.includes('invalid credentials')) {
       return {
         status: 401,
         code: 'drive_auth_expired',
         message: 'Your Google Drive connection expired. Tap Connect Google Drive to sign in again.',
       };
     }
-    if (lower.includes('429') || lower.includes('too many requests') || lower.includes('quota')) {
+    if (upstreamStatus === 429 || lower.includes('429') || lower.includes('too many requests') || lower.includes('quota')) {
       return {
         status: 429,
         code: 'quota',
         message: 'Google Drive temporarily hit the download limit for this file. Make a copy in your Google Drive or upload the video directly.',
       };
     }
-    if (lower.includes('403') || lower.includes('forbidden')) {
+    if (upstreamStatus === 403 || lower.includes('403') || lower.includes('forbidden')) {
       return {
         status: 403,
         code: 'private',
         message: 'Google Drive rejected access to this video stream (HTTP 403). Double-check sharing is "Anyone with the link — Viewer" or make a copy.',
       };
     }
-    if (lower.includes('404') || lower.includes('not found')) {
+    if (upstreamStatus === 404 || lower.includes('404') || lower.includes('not found')) {
       return {
         status: 404,
         code: 'unavailable',
         message: 'The Google Drive video file could not be found (HTTP 404). Verify the link is valid.',
       };
     }
-    if (lower.includes('invalid data found') || lower.includes('moov atom not found')) {
+    if (upstreamStatus === 422 || lower.includes('invalid data found') || lower.includes('moov atom not found')) {
       return {
         status: 422,
         code: 'decode',
         message: 'Google Drive did not return a valid playable video file (it may be a web page, unsupported codec, or corrupted file).',
       };
     }
-    const detail = stderrText.trim().split(/\r?\n/).filter(Boolean).pop() || '';
+    const detail = stderrText.trim().split(/\r?\n/).filter(Boolean).pop() || upstreamError || (exitSignal ? `signal ${exitSignal}` : '');
     return {
       status: 502,
       code: 'unavailable',
@@ -3508,136 +4100,211 @@ async function startServer() {
       startSec: number;
       videoCodec?: string;
       videoPixFmt?: string;
+      forceTranscode?: boolean;
       onFailBeforeHeaders?: (stderrText: string, timedOut: boolean) => boolean;
     },
   ) {
     const canCopyVideo =
-      (!opts.videoCodec || opts.videoCodec === 'h264') &&
-      (!opts.videoPixFmt || !opts.videoPixFmt.includes('10'));
+      !opts.forceTranscode &&
+      opts.videoCodec === 'h264' &&
+      (!opts.videoPixFmt || opts.videoPixFmt === 'yuv420p');
 
-    const args: string[] = ['-hide_banner', '-loglevel', 'error'];
-    const isRemoteHttp = /^https?:\/\//i.test(inputPathOrUrl);
-    if (isRemoteHttp) {
-      args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
-    }
-    const headerArg = buildFfmpegHeaderArg(opts.cookieHeader || '', opts.isDrive, opts.authHeader);
-    if (headerArg) {
-      args.push('-headers', headerArg);
-    }
-    if (opts.startSec > 0.5) {
-      args.push('-ss', opts.startSec.toFixed(2));
-    }
-    args.push('-i', inputPathOrUrl);
-    args.push('-map', '0:v:0');
-    args.push('-map', `0:a:${opts.audioIndex}?`);
-    if (canCopyVideo) {
-      args.push('-c:v', 'copy');
-    } else {
-      args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p');
-    }
-    args.push(
-      '-c:a', 'aac',
-      '-b:a', '160k',
-      '-ac', '2',
-      '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
-      '-f', 'mp4',
-      'pipe:1',
-    );
-
-    const proc = spawn('ffmpeg', args, { shell: false });
-    let killed = false;
-    let headersCommitted = false;
-    let clientAborted = false;
-    let timedOut = false;
-    let handledFailure = false;
-    let stderrBuf = '';
-
-    const cleanup = () => {
-      if (!killed) {
-        killed = true;
-        proc.kill('SIGKILL');
-      }
-    };
-
-    const startupTimer = setTimeout(() => {
-      if (!headersCommitted && !handledFailure) {
-        timedOut = true;
-        cleanup();
-      }
-    }, 25_000);
-
-    const onResClose = () => {
-      if (!res.writableEnded) {
-        clientAborted = true;
-        clearTimeout(startupTimer);
-        cleanup();
-      }
-    };
-    res.on('close', onResClose);
-
-    proc.stderr.on('data', (chunk: Buffer) => {
-      if (stderrBuf.length < 4096) {
-        stderrBuf += chunk.toString('utf8');
-      }
-    });
-
-    const onFirstChunk = (chunk: Buffer) => {
-      if (clientAborted || res.writableEnded) {
-        cleanup();
-        return;
-      }
-      if (!headersCommitted) {
-        headersCommitted = true;
-        clearTimeout(startupTimer);
-        res.status(200);
-        res.setHeader('Content-Type', 'video/mp4');
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      }
-      if (!res.write(chunk)) {
-        proc.stdout.pause();
-        res.once('drain', () => proc.stdout.resume());
-      }
-    };
-
-    proc.stdout.on('data', onFirstChunk);
-    proc.stdout.on('end', () => {
-      if (headersCommitted && !res.writableEnded) {
-        res.end();
-      }
-    });
-
-    proc.on('error', () => {
-      clearTimeout(startupTimer);
-      res.off('close', onResClose);
-      cleanup();
-      if (handledFailure || clientAborted) return;
-      handledFailure = true;
+    const ffmpegPath = resolveBinaryPath('ffmpeg');
+    if (!ffmpegPath) {
       if (!res.headersSent) {
-        res.status(500).json({ errorCode: 'unavailable', error: 'Video transcode engine failed to start.' });
-      } else if (!res.writableEnded) {
-        res.end();
+        res.status(501).json({
+          errorCode: 'remux_unavailable',
+          error: 'Live video transcoding (ffmpeg) is not installed on this server. Try an MP4 (H.264/AAC) video or Screen Share.',
+        });
       }
-    });
+      return;
+    }
 
-    proc.on('close', () => {
-      clearTimeout(startupTimer);
-      res.off('close', onResClose);
-      if (handledFailure || clientAborted) return;
-      if (!headersCommitted) {
-        handledFailure = true;
-        if (opts.onFailBeforeHeaders && opts.onFailBeforeHeaders(stderrBuf, timedOut)) {
+    let clientAborted = false;
+    const onEarlyClose = () => {
+      if (!res.writableEnded) clientAborted = true;
+    };
+    res.on('close', onEarlyClose);
+
+    void createInternalMediaBridgeIfRemote(inputPathOrUrl, {
+      isDrive: opts.isDrive,
+      cookieHeader: opts.cookieHeader,
+      authHeader: opts.authHeader,
+    })
+      .then((bridge) => {
+        res.off('close', onEarlyClose);
+        if (clientAborted || res.writableEnded) {
+          bridge?.dispose();
           return;
         }
-        if (!res.headersSent) {
-          const info = classifyFfmpegError(stderrBuf, timedOut);
-          res.status(info.status).json({ errorCode: info.code, error: info.message });
+
+        const effectiveInput = bridge ? bridge.url : inputPathOrUrl;
+        const args: string[] = [
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-probesize', '1500000',
+          '-analyzeduration', '1500000',
+          '-fflags', '+genpts',
+        ];
+        if (opts.startSec > 0.5) {
+          args.push('-ss', opts.startSec.toFixed(2));
         }
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    });
+        args.push('-i', effectiveInput);
+        args.push('-map', '0:v:0');
+        args.push('-map', `0:a:${opts.audioIndex}?`);
+        if (canCopyVideo) {
+          args.push('-c:v', 'copy');
+        } else {
+          args.push(
+            '-vf', "scale='min(1280,iw)':-2",
+            '-c:v', 'libx264',
+            '-preset', 'ultrafast',
+            '-tune', 'zerolatency',
+            '-threads', '0',
+            '-crf', '25',
+            '-maxrate', '2500k',
+            '-bufsize', '5000k',
+            '-profile:v', 'main',
+            '-pix_fmt', 'yuv420p',
+            '-g', '48',
+            '-keyint_min', '48',
+            '-sc_threshold', '0',
+          );
+        }
+        args.push(
+          '-c:a', 'aac',
+          '-b:a', '128k',
+          '-ac', '2',
+          '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+        );
+        if (!canCopyVideo) {
+          args.push('-frag_duration', '1000000');
+        }
+        args.push('-f', 'mp4', 'pipe:1');
+
+        const proc = spawn(ffmpegPath, args, { shell: false });
+        let killed = false;
+        let headersCommitted = false;
+        let timedOut = false;
+        let handledFailure = false;
+        let stderrBuf = '';
+
+        const cleanup = () => {
+          if (!killed) {
+            killed = true;
+            proc.kill('SIGKILL');
+          }
+          bridge?.dispose();
+        };
+
+        const startupTimer = setTimeout(() => {
+          if (!headersCommitted && !handledFailure) {
+            timedOut = true;
+            cleanup();
+          }
+        }, 25_000);
+
+        const onResClose = () => {
+          if (!res.writableEnded) {
+            clientAborted = true;
+            clearTimeout(startupTimer);
+            cleanup();
+          }
+        };
+        res.on('close', onResClose);
+
+        proc.stderr.on('data', (chunk: Buffer) => {
+          if (stderrBuf.length < 4096) {
+            stderrBuf += chunk.toString('utf8');
+          }
+        });
+
+        const onFirstChunk = (chunk: Buffer) => {
+          if (clientAborted || res.writableEnded) {
+            cleanup();
+            return;
+          }
+          if (!headersCommitted) {
+            headersCommitted = true;
+            clearTimeout(startupTimer);
+            res.socket?.setNoDelay(true);
+            res.status(200);
+            res.setHeader('Content-Type', 'video/mp4');
+            res.setHeader('Accept-Ranges', 'none');
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+            res.flushHeaders();
+          }
+          if (!res.write(chunk)) {
+            proc.stdout.pause();
+            res.once('drain', () => proc.stdout.resume());
+          }
+        };
+
+        proc.stdout.on('data', onFirstChunk);
+        proc.stdout.on('end', () => {
+          if (headersCommitted && !res.writableEnded) {
+            res.end();
+          }
+        });
+
+        proc.on('error', (err: NodeJS.ErrnoException) => {
+          clearTimeout(startupTimer);
+          res.off('close', onResClose);
+          cleanup();
+          if (handledFailure || clientAborted) return;
+          handledFailure = true;
+          if (err?.code === 'ENOENT') {
+            binaryPathCache.set('ffmpeg', null);
+          }
+          if (!res.headersSent) {
+            res.status(err?.code === 'ENOENT' ? 501 : 500).json({
+              errorCode: err?.code === 'ENOENT' ? 'remux_unavailable' : 'unavailable',
+              error:
+                err?.code === 'ENOENT'
+                  ? 'Live video transcoding (ffmpeg) is not installed on this server. Try an MP4 (H.264/AAC) video or Screen Share.'
+                  : 'Video transcode engine failed to start.',
+            });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        });
+
+        proc.on('close', (_code, signal) => {
+          clearTimeout(startupTimer);
+          res.off('close', onResClose);
+          bridge?.dispose();
+          if (handledFailure || clientAborted) return;
+          if (!headersCommitted) {
+            handledFailure = true;
+            if (opts.onFailBeforeHeaders && opts.onFailBeforeHeaders(stderrBuf, timedOut)) {
+              return;
+            }
+            if (!res.headersSent) {
+              const info = classifyFfmpegError(
+                stderrBuf,
+                timedOut,
+                bridge?.getLastStatus(),
+                bridge?.getLastError(),
+                signal,
+              );
+              res.status(info.status).json({ errorCode: info.code, error: info.message });
+            }
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        });
+      })
+      .catch(() => {
+        res.off('close', onEarlyClose);
+        if (!clientAborted && !res.headersSent && !res.writableEnded) {
+          res.status(502).json({
+            errorCode: 'unavailable',
+            error: 'Could not initialize the video streaming bridge. Tap Retry.',
+          });
+        }
+      });
   }
 
   function convertSrtToVtt(raw: string): string {
@@ -3771,6 +4438,25 @@ async function startServer() {
       return;
     }
 
+    const ffmpegOk = isBinaryAvailable('ffmpeg');
+    if (!ffmpegOk && !isBinaryAvailable('ffprobe')) {
+      res.json({
+        ok: true,
+        sourceKind: target.sourceKind,
+        fileName: target.fileName,
+        duration: 0,
+        videoCodec: '',
+        videoPixFmt: '',
+        container: '',
+        needsRemux: false,
+        ffmpegAvailable: ffmpegOk,
+        audioTracks: [],
+        subtitleTracks: [],
+        cachedAt: Date.now(),
+      });
+      return;
+    }
+
     try {
       const info = await probeMediaTracks(target.cacheKey, target.input, {
         sourceKind: target.sourceKind,
@@ -3778,7 +4464,11 @@ async function startServer() {
         cookieHeader: target.cookieHeader,
         authHeader: target.authHeader,
       });
-      res.json(info);
+      res.json({
+        ...info,
+        needsRemux: ffmpegOk ? info.needsRemux : false,
+        ffmpegAvailable: ffmpegOk,
+      });
     } catch {
       res.json({
         ok: true,
@@ -3788,7 +4478,8 @@ async function startServer() {
         videoCodec: '',
         videoPixFmt: '',
         container: '',
-        needsRemux: target.fileName.toLowerCase().endsWith('.mkv'),
+        needsRemux: ffmpegOk && target.fileName.toLowerCase().endsWith('.mkv'),
+        ffmpegAvailable: ffmpegOk,
         audioTracks: [],
         subtitleTracks: [],
         cachedAt: Date.now(),
@@ -3822,16 +4513,38 @@ async function startServer() {
       return;
     }
 
-    const args: string[] = ['-hide_banner', '-loglevel', 'error'];
-    const headerArg = buildFfmpegHeaderArg(
-      target.cookieHeader,
-      target.sourceKind === 'drive',
-      target.authHeader,
-    );
-    if (headerArg) args.push('-headers', headerArg);
-    args.push('-i', target.input, '-map', `0:s:${subIndex}`, '-f', 'webvtt', 'pipe:1');
+    const ffmpegPath = resolveBinaryPath('ffmpeg');
+    if (!ffmpegPath) {
+      res.status(501).json({ error: 'Subtitle extraction is unavailable on this server.' });
+      return;
+    }
 
-    const proc = spawn('ffmpeg', args, { shell: false });
+    let bridge: MediaBridgeHandle | null = null;
+    try {
+      bridge = await createInternalMediaBridgeIfRemote(target.input, {
+        isDrive: target.sourceKind === 'drive',
+        cookieHeader: target.cookieHeader,
+        authHeader: target.authHeader,
+      });
+    } catch {
+      res.status(502).json({ error: 'Could not open subtitle stream.' });
+      return;
+    }
+
+    const args: string[] = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-i',
+      bridge ? bridge.url : target.input,
+      '-map',
+      `0:s:${subIndex}`,
+      '-f',
+      'webvtt',
+      'pipe:1',
+    ];
+
+    const proc = spawn(ffmpegPath, args, { shell: false });
     const chunks: Buffer[] = [];
     let total = 0;
     let timedOut = false;
@@ -3842,6 +4555,7 @@ async function startServer() {
 
     req.on('close', () => {
       proc.kill('SIGKILL');
+      bridge?.dispose();
     });
 
     proc.stdout.on('data', (chunk: Buffer) => {
@@ -3852,10 +4566,12 @@ async function startServer() {
     });
     proc.on('error', () => {
       clearTimeout(timer);
+      bridge?.dispose();
       if (!res.headersSent) res.status(500).json({ error: 'Subtitle extraction failed.' });
     });
     proc.on('close', (code) => {
       clearTimeout(timer);
+      bridge?.dispose();
       if (res.writableEnded) return;
       if (timedOut || code !== 0 || total === 0) {
         res.status(422).json({ error: 'Could not extract this subtitle track. Try loading an .srt/.vtt file.' });
@@ -3937,13 +4653,32 @@ async function startServer() {
     const audioIndex = Number.isInteger(audioIdxRaw) && audioIdxRaw >= 0 && audioIdxRaw <= 31 ? audioIdxRaw : 0;
     const startRaw = Number(req.query.start ?? 0);
     const startSec = Number.isFinite(startRaw) && startRaw > 0 ? Math.min(86_400, startRaw) : 0;
-    const cachedInfo = mediaTracksCache.get(`local:${filename}`);
+    if (!isBinaryAvailable('ffmpeg')) {
+      res.status(501).json({
+        errorCode: 'remux_unavailable',
+        error: 'Live video transcoding (ffmpeg) is not installed on this server. Try an MP4 (H.264/AAC) video or Screen Share.',
+      });
+      return;
+    }
+    const forceTranscode = req.query.transcode === '1';
+    let cachedInfo = mediaTracksCache.get(`local:${filename}`);
+    if (!cachedInfo && !forceTranscode) {
+      try {
+        cachedInfo = await probeMediaTracks(`local:${filename}`, filePath, {
+          sourceKind: 'local',
+          fileName: filename,
+        });
+      } catch {
+        // Fall through to safe libx264 transcode
+      }
+    }
     streamWithFfmpeg(req, res, filePath, {
       isDrive: false,
       audioIndex,
       startSec,
       videoCodec: cachedInfo?.videoCodec,
       videoPixFmt: cachedInfo?.videoPixFmt,
+      forceTranscode,
     });
   });
 
@@ -3984,8 +4719,21 @@ async function startServer() {
       return;
     }
 
-    if (wantsRemux) {
-      const cachedInfo = mediaTracksCache.get(`drive:${fileId}`);
+    if (wantsRemux && isBinaryAvailable('ffmpeg')) {
+      const forceTranscode = req.query.transcode === '1';
+      let cachedInfo = mediaTracksCache.get(`drive:${fileId}`);
+      if (!cachedInfo && !forceTranscode) {
+        try {
+          cachedInfo = await probeMediaTracks(`drive:${fileId}`, resolved.url, {
+            sourceKind: 'drive',
+            fileName: resolved.fileName,
+            cookieHeader: resolved.cookieHeader,
+            authHeader: resolved.authHeader,
+          });
+        } catch {
+          // Fall through to safe libx264 transcode
+        }
+      }
       streamWithFfmpeg(req, res, resolved.url, {
         isDrive: true,
         cookieHeader: resolved.cookieHeader,
@@ -3994,6 +4742,7 @@ async function startServer() {
         startSec,
         videoCodec: cachedInfo?.videoCodec,
         videoPixFmt: cachedInfo?.videoPixFmt,
+        forceTranscode,
         onFailBeforeHeaders: usingDriveAuth
           ? undefined
           : (stderrText) => {
@@ -4116,6 +4865,7 @@ async function startServer() {
     const statusCode = upstream.status === 206 ? 206 : 200;
     const rawCt = upstream.headers.get('content-type') || resolved.contentType || 'video/mp4';
     const fileName = extractFilenameFromDisposition(upstream.headers.get('content-disposition')) || resolved.fileName;
+    res.socket?.setNoDelay(true);
     res.status(statusCode);
     res.setHeader('Content-Type', inferVideoMime(rawCt, fileName));
     res.setHeader('Accept-Ranges', 'bytes');
@@ -4126,32 +4876,23 @@ async function startServer() {
     if (contentRange) res.setHeader('Content-Range', contentRange);
     const contentLength = upstream.headers.get('content-length');
     if (contentLength) res.setHeader('Content-Length', contentLength);
+    res.flushHeaders();
 
-    const reader = upstream.body.getReader();
+    const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream<Uint8Array>, {
+      highWaterMark: 1024 * 1024,
+    });
     const abort = () => {
-      void reader.cancel().catch(() => undefined);
+      if (!nodeStream.destroyed) nodeStream.destroy();
     };
-    req.on('close', abort);
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (res.writableEnded) {
-          abort();
-          break;
-        }
-        if (value) {
-          if (!res.write(Buffer.from(value))) {
-            await new Promise<void>((resolve) => res.once('drain', resolve));
-          }
-        }
-      }
-    } catch {
-      // client disconnected mid-stream
-    } finally {
-      req.off('close', abort);
+    req.once('close', abort);
+    res.once('close', abort);
+    nodeStream.on('error', () => {
+      if (!res.writableEnded) res.destroy();
+    });
+    nodeStream.on('end', () => {
       if (!res.writableEnded) res.end();
-    }
+    });
+    nodeStream.pipe(res);
   });
 
   // Upload any chat attachment or post image up to 50MB
@@ -6176,7 +6917,12 @@ export class ErrorOverlay {}
   });
 
   httpServer.listen(PORT, HOST, () => {
+    const ffmpegBin = resolveBinary('ffmpeg');
+    const ffprobeBin = resolveBinary('ffprobe');
     console.log(`[Rocket] Server listening on http://${HOST}:${PORT}`);
+    console.log(
+      `[Rocket Media] ffmpeg=${ffmpegBin ? ffmpegBin.source : 'missing'} ffprobe=${ffprobeBin ? ffprobeBin.source : 'missing'}`,
+    );
   });
 }
 

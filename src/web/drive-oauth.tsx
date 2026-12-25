@@ -159,6 +159,112 @@ export async function disconnectGoogleDrive(): Promise<void> {
   }
 }
 
+export interface DriveVideoItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number | null;
+  modifiedTime: string | null;
+}
+
+export async function listDriveVideos(searchQuery?: string): Promise<
+  | {
+      ok: true;
+      files: DriveVideoItem[];
+    }
+  | {
+      ok: false;
+      code: 'no_token' | 'drive_auth_expired' | 'api_disabled' | 'error';
+      error: string;
+    }
+> {
+  const token = getDriveAccessToken();
+  if (!token) {
+    return { ok: false, code: 'no_token', error: 'Connect Google Drive to browse your videos.' };
+  }
+
+  const trimmed = (searchQuery || '').trim().replace(/['\\]/g, '');
+  const qParts = ["mimeType contains 'video/'", 'trashed = false'];
+  if (trimmed) {
+    qParts.push(`name contains '${trimmed}'`);
+  }
+
+  const params = new URLSearchParams({
+    q: qParts.join(' and '),
+    fields: 'files(id,name,mimeType,size,modifiedTime)',
+    pageSize: '30',
+    orderBy: 'modifiedTime desc',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+
+  try {
+    const resp = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+    });
+    if (resp.status === 401) {
+      invalidateDriveToken();
+      return {
+        ok: false,
+        code: 'drive_auth_expired',
+        error: 'Your Google Drive connection expired. Tap Connect Google Drive again.',
+      };
+    }
+    const data = (await resp.json().catch(() => null)) as {
+      files?: Array<{
+        id?: string;
+        name?: string;
+        mimeType?: string;
+        size?: string;
+        modifiedTime?: string;
+      }>;
+      error?: {
+        message?: string;
+        errors?: Array<{ reason?: string }>;
+      };
+    } | null;
+
+    if (!resp.ok) {
+      const reasons = (data?.error?.errors || []).map((e) => (e.reason || '').toLowerCase());
+      if (reasons.some((r) => r.includes('accessnotconfigured'))) {
+        return {
+          ok: false,
+          code: 'api_disabled',
+          error:
+            'Google Drive API is not enabled on rocket-87c6a yet. Enable it in Google Cloud Console and refresh.',
+        };
+      }
+      return {
+        ok: false,
+        code: 'error',
+        error: data?.error?.message || 'Could not load your Google Drive videos right now.',
+      };
+    }
+
+    const files: DriveVideoItem[] = Array.isArray(data?.files)
+      ? data.files
+          .filter((f): f is { id: string; name?: string; mimeType?: string; size?: string; modifiedTime?: string } =>
+            typeof f?.id === 'string' && f.id.length > 0,
+          )
+          .map((f) => ({
+            id: f.id,
+            name: f.name || 'Untitled video',
+            mimeType: f.mimeType || 'video/mp4',
+            size: f.size && /^\d+$/.test(f.size) ? Number(f.size) : null,
+            modifiedTime: typeof f.modifiedTime === 'string' ? f.modifiedTime : null,
+          }))
+      : [];
+
+    return { ok: true, files };
+  } catch {
+    return { ok: false, code: 'error', error: 'Could not reach Google Drive. Check your connection.' };
+  }
+}
+
 /**
  * Exchanges the in-memory Google Drive access token (sent via header, never URL)
  * for a short-lived opaque server ticket scoped to a single Drive fileId.

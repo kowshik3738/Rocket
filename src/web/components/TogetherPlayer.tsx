@@ -42,6 +42,61 @@ import {
   WATCH_SOURCE_CONFIG,
 } from '../types';
 
+type MseConstructor = typeof MediaSource;
+
+function getMseConstructor(): MseConstructor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { ManagedMediaSource?: MseConstructor; MediaSource?: MseConstructor };
+  return w.MediaSource || w.ManagedMediaSource || null;
+}
+
+function findAsciiBox(bytes: Uint8Array, tag: string, start = 0): number {
+  const c0 = tag.charCodeAt(0);
+  const c1 = tag.charCodeAt(1);
+  const c2 = tag.charCodeAt(2);
+  const c3 = tag.charCodeAt(3);
+  const limit = bytes.length - 4;
+  for (let i = start; i <= limit; i++) {
+    if (bytes[i] === c0 && bytes[i + 1] === c1 && bytes[i + 2] === c2 && bytes[i + 3] === c3) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function detectFmp4Mime(initBytes: Uint8Array, MseCtor: MseConstructor): string | null {
+  const hasMp4a = findAsciiBox(initBytes, 'mp4a') >= 0;
+  const avccIdx = findAsciiBox(initBytes, 'avcC');
+  const candidates: string[] = [];
+  if (avccIdx >= 0 && avccIdx + 8 <= initBytes.length) {
+    const p = initBytes[avccIdx + 5].toString(16).padStart(2, '0');
+    const c = initBytes[avccIdx + 6].toString(16).padStart(2, '0');
+    const l = initBytes[avccIdx + 7].toString(16).padStart(2, '0');
+    candidates.push(`video/mp4; codecs="avc1.${p}${c}${l}${hasMp4a ? ',mp4a.40.2' : ''}"`);
+  }
+  const audioSuffix = hasMp4a ? ',mp4a.40.2' : '';
+  candidates.push(
+    `video/mp4; codecs="avc1.640028${audioSuffix}"`,
+    `video/mp4; codecs="avc1.4d401f${audioSuffix}"`,
+    `video/mp4; codecs="avc1.42e01e${audioSuffix}"`,
+  );
+  for (const mime of candidates) {
+    try {
+      if (MseCtor.isTypeSupported(mime)) return mime;
+    } catch {
+      // ignore unsupported candidate
+    }
+  }
+  return null;
+}
+
+function concatUint8(a: Uint8Array, b: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(a.byteLength + b.byteLength));
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
 declare global {
   interface Window {
     YT?: {
@@ -258,14 +313,21 @@ export function TogetherPlayer({
   const [probeLoading, setProbeLoading] = useState(false);
   const [probeDone, setProbeDone] = useState(false);
   const [needsRemux, setNeedsRemux] = useState(false);
+  const [ffmpegAvailable, setFfmpegAvailable] = useState(true);
   const [fileNameHint, setFileNameHint] = useState('');
   const [audioTracks, setAudioTracks] = useState<MediaAudioTrack[]>([]);
   const [subtitleTracks, setSubtitleTracks] = useState<MediaSubtitleTrack[]>([]);
   const [nativeAudioTracks, setNativeAudioTracks] = useState<Array<{ index: number; label: string }>>([]);
   const [selectedAudioIndex, setSelectedAudioIndex] = useState<number>(0);
   const [useServerStream, setUseServerStream] = useState(false);
+  const [forceTranscode, setForceTranscode] = useState(false);
+  const [mseDisabledForSrc, setMseDisabledForSrc] = useState<string | null>(null);
   const [seekBaseSec, setSeekBaseSec] = useState(0);
   const [streamReloadKey, setStreamReloadKey] = useState(0);
+  const durationRef = useRef(0);
+  useEffect(() => {
+    durationRef.current = duration;
+  }, [duration]);
 
   const [activeSubtitleKey, setActiveSubtitleKey] = useState<string>('off'); // 'off' | 'embedded:<idx>' | 'custom:<id>'
   const [subtitleCues, setSubtitleCues] = useState<SubtitleCue[]>([]);
@@ -321,6 +383,7 @@ export function TogetherPlayer({
         params.set('remux', '1');
         params.set('audio', String(selectedAudioIndex));
         params.set('start', seekBaseSec.toFixed(1));
+        if (forceTranscode) params.set('transcode', '1');
         if (streamReloadKey > 0) params.set('r', String(streamReloadKey));
       } else if (streamReloadKey > 0) {
         params.set('r', String(streamReloadKey));
@@ -333,6 +396,7 @@ export function TogetherPlayer({
         audio: String(selectedAudioIndex),
         start: seekBaseSec.toFixed(1),
       });
+      if (forceTranscode) params.set('transcode', '1');
       if (streamReloadKey > 0) params.set('r', String(streamReloadKey));
       return apiUrl(`/api/together/media-stream/${localFilename}?${params.toString()}`);
     }
@@ -345,6 +409,7 @@ export function TogetherPlayer({
     localFilename,
     useServerStream,
     needsRemux,
+    forceTranscode,
     selectedAudioIndex,
     seekBaseSec,
     streamReloadKey,
@@ -353,6 +418,14 @@ export function TogetherPlayer({
 
   const isRemuxedStream = Boolean(
     (driveFileId || localFilename) && (useServerStream || needsRemux),
+  );
+  const mseCtor = useMemo(() => getMseConstructor(), []);
+  const shouldUseMse = Boolean(
+    isRemuxedStream &&
+      resolvedVideoSrc &&
+      !videoError &&
+      mseCtor &&
+      mseDisabledForSrc !== resolvedVideoSrc,
   );
 
   const getExpectedTime = () => {
@@ -384,6 +457,8 @@ export function TogetherPlayer({
     setNativeAudioTracks([]);
     setSelectedAudioIndex(0);
     setUseServerStream(false);
+    setForceTranscode(false);
+    setMseDisabledForSrc(null);
     setSeekBaseSec(0);
     seekBaseRef.current = 0;
     setStreamReloadKey(0);
@@ -396,6 +471,402 @@ export function TogetherPlayer({
     setDriveTicketState(null);
     setDriveConnectMsg(null);
   }, [room.mediaUrl, room.sourceType]);
+
+  // Stream remuxed fMP4 through MediaSource/ManagedMediaSource so Safari plays chunked live transcodes natively
+  useEffect(() => {
+    if (!shouldUseMse || !mseCtor || !resolvedVideoSrc) return;
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+
+    let cancelled = false;
+    const controller = new AbortController();
+    let objectUrl: string | null = null;
+    let ms: MediaSource | null = null;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+    const sleep = (msWait: number) =>
+      new Promise<void>((resolve) => {
+        if (cancelled) {
+          resolve();
+          return;
+        }
+        const t = window.setTimeout(resolve, msWait);
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            window.clearTimeout(t);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+
+    const waitForUpdateEnd = (sb: SourceBuffer) =>
+      new Promise<void>((resolve, reject) => {
+        if (!sb.updating) {
+          resolve();
+          return;
+        }
+        const onDone = () => {
+          sb.removeEventListener('updateend', onDone);
+          sb.removeEventListener('error', onErr);
+          resolve();
+        };
+        const onErr = () => {
+          sb.removeEventListener('updateend', onDone);
+          sb.removeEventListener('error', onErr);
+          reject(new Error('SourceBuffer error'));
+        };
+        sb.addEventListener('updateend', onDone);
+        sb.addEventListener('error', onErr);
+      });
+
+    const run = async () => {
+      setIsBuffering(true);
+      let resp: Response;
+      try {
+        resp = await fetch(resolvedVideoSrc, { signal: controller.signal });
+      } catch (err) {
+        if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+        setIsBuffering(false);
+        setErrorCode('unavailable');
+        setVideoError('Could not reach the Rocket streaming server for this video. Check your connection and tap Retry.');
+        return;
+      }
+
+      if (cancelled) {
+        void resp.body?.cancel().catch(() => undefined);
+        return;
+      }
+
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!resp.ok) {
+        const data = (await resp.json().catch(() => null)) as { error?: string; errorCode?: string } | null;
+        if (cancelled) return;
+        if (resp.status === 401 || data?.errorCode === 'drive_auth_expired') {
+          invalidateDriveToken();
+          setDriveTicketState(null);
+        }
+        setIsBuffering(false);
+        setErrorCode(data?.errorCode || 'unavailable');
+        setVideoError(data?.error || `Google Drive stream failed (HTTP ${resp.status}). Tap Retry or upload the video directly.`);
+        return;
+      }
+
+      if (!resp.body || ct.includes('text/html') || ct.includes('application/json')) {
+        void resp.body?.cancel().catch(() => undefined);
+        setIsBuffering(false);
+        setErrorCode('decode');
+        setVideoError('Google Drive did not return a playable video stream. Connect Google Drive or pick an MP4 file.');
+        return;
+      }
+
+      reader = resp.body.getReader();
+
+      // Accumulate init segment (ftyp + moov) to detect the exact H.264/AAC codec string
+      let initBuf = new Uint8Array(0);
+      while (!cancelled && initBuf.byteLength < 1024 * 1024) {
+        const next = await reader.read();
+        if (cancelled) return;
+        if (next.done) break;
+        if (next.value && next.value.byteLength > 0) {
+          initBuf = concatUint8(initBuf, next.value);
+          if (findAsciiBox(initBuf, 'moof') >= 0 || (findAsciiBox(initBuf, 'moov') >= 0 && initBuf.byteLength >= 32 * 1024)) {
+            break;
+          }
+        }
+      }
+
+      if (cancelled) return;
+      if (initBuf.byteLength < 64) {
+        setIsBuffering(false);
+        setErrorCode('decode');
+        setVideoError('The server returned an empty video stream. Tap Retry or try uploading the video directly.');
+        return;
+      }
+
+      const mime = detectFmp4Mime(initBuf, mseCtor);
+      if (!mime) {
+        void reader.cancel().catch(() => undefined);
+        if (!forceTranscode) {
+          setForceTranscode(true);
+          setStreamReloadKey((k) => k + 1);
+          return;
+        }
+        setMseDisabledForSrc(resolvedVideoSrc);
+        return;
+      }
+
+      ms = new mseCtor();
+      if ('ManagedMediaSource' in window && videoEl.disableRemotePlayback !== undefined) {
+        try {
+          videoEl.disableRemotePlayback = true;
+        } catch {
+          // ignore
+        }
+      }
+      objectUrl = URL.createObjectURL(ms);
+      videoEl.src = objectUrl;
+
+      await new Promise<void>((resolve, reject) => {
+        if (!ms) {
+          reject(new Error('No MediaSource'));
+          return;
+        }
+        if (ms.readyState === 'open') {
+          resolve();
+          return;
+        }
+        const onOpen = () => {
+          ms?.removeEventListener('sourceopen', onOpen);
+          resolve();
+        };
+        const t = window.setTimeout(() => {
+          ms?.removeEventListener('sourceopen', onOpen);
+          reject(new Error('MediaSource open timeout'));
+        }, 10_000);
+        ms.addEventListener('sourceopen', () => {
+          window.clearTimeout(t);
+          onOpen();
+        });
+      });
+
+      if (cancelled || !ms || ms.readyState !== 'open') return;
+
+      let sb: SourceBuffer;
+      try {
+        sb = ms.addSourceBuffer(mime);
+      } catch {
+        void reader.cancel().catch(() => undefined);
+        if (!forceTranscode) {
+          setForceTranscode(true);
+          setStreamReloadKey((k) => k + 1);
+          return;
+        }
+        setMseDisabledForSrc(resolvedVideoSrc);
+        return;
+      }
+
+      const appendChunk = async (chunk: Uint8Array) => {
+        if (cancelled || !ms || ms.readyState !== 'open') return;
+        await waitForUpdateEnd(sb);
+        if (cancelled || ms.readyState !== 'open') return;
+        const copy = new Uint8Array(chunk.byteLength);
+        copy.set(chunk);
+        try {
+          sb.appendBuffer(copy);
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'QuotaExceededError') {
+            const evictEnd = Math.max(0, videoEl.currentTime - 15);
+            if (evictEnd > 0.5 && sb.buffered.length > 0 && sb.buffered.start(0) < evictEnd) {
+              try {
+                sb.remove(0, evictEnd);
+                await waitForUpdateEnd(sb);
+                if (!cancelled && ms.readyState === 'open') {
+                  sb.appendBuffer(copy);
+                }
+              } catch {
+                // ignore eviction failure
+              }
+            }
+          } else {
+            throw err;
+          }
+        }
+        await waitForUpdateEnd(sb);
+      };
+
+      try {
+        await appendChunk(initBuf);
+        if (durationRef.current > 0 && Number.isFinite(durationRef.current) && ms.readyState === 'open') {
+          try {
+            ms.duration = durationRef.current;
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        void reader.cancel().catch(() => undefined);
+        if (!cancelled) {
+          if (!forceTranscode) {
+            setForceTranscode(true);
+            setStreamReloadKey((k) => k + 1);
+            return;
+          }
+          setIsBuffering(false);
+          setErrorCode('decode');
+          setVideoError('Could not initialize playback for this video stream. Tap Retry or try uploading an MP4 (H.264/AAC) copy.');
+        }
+        return;
+      }
+
+      // Concurrent network reader + coalesced MSE append loop:
+      // keeps the download pipe saturated while cutting SourceBuffer overhead ~15x
+      let lastEvictAt = 0;
+      const pendingChunks: Uint8Array[] = [];
+      let pendingBytes = 0;
+      let streamDone = false;
+      let streamFailed = false;
+      let wakePump: (() => void) | null = null;
+      const signalPump = () => {
+        if (wakePump) {
+          const fn = wakePump;
+          wakePump = null;
+          fn();
+        }
+      };
+
+      const mergePending = (limitBytes: number): Uint8Array | null => {
+        if (pendingChunks.length === 0) return null;
+        let take = 0;
+        let count = 0;
+        while (count < pendingChunks.length && (count === 0 || take + pendingChunks[count].byteLength <= limitBytes)) {
+          take += pendingChunks[count].byteLength;
+          count++;
+        }
+        if (count === 1) {
+          const single = pendingChunks.shift()!;
+          pendingBytes -= single.byteLength;
+          return single;
+        }
+        const merged = new Uint8Array(take);
+        let offset = 0;
+        for (let i = 0; i < count; i++) {
+          const c = pendingChunks.shift()!;
+          merged.set(c, offset);
+          offset += c.byteLength;
+        }
+        pendingBytes -= take;
+        return merged;
+      };
+
+      const pumpLoop = (async () => {
+        const activeReader = reader!;
+        while (!cancelled && !streamFailed) {
+          // Pause reading only when we already hold a generous 60s buffer ahead + 4 MB queued
+          while (!cancelled && !streamFailed && ms && ms.readyState === 'open') {
+            const bufAhead = sb.buffered.length > 0 ? sb.buffered.end(sb.buffered.length - 1) - videoEl.currentTime : 0;
+            if (bufAhead < 60 && pendingBytes < 4 * 1024 * 1024) break;
+            await sleep(300);
+          }
+          if (cancelled || streamFailed) break;
+          let next: ReadableStreamReadResult<Uint8Array>;
+          try {
+            next = await activeReader.read();
+          } catch {
+            streamFailed = true;
+            signalPump();
+            break;
+          }
+          if (next.done) {
+            streamDone = true;
+            signalPump();
+            break;
+          }
+          if (next.value && next.value.byteLength > 0) {
+            pendingChunks.push(next.value);
+            pendingBytes += next.value.byteLength;
+            signalPump();
+          }
+        }
+      })();
+
+      while (!cancelled && ms.readyState === 'open') {
+        const bufAhead = sb.buffered.length > 0 ? sb.buffered.end(sb.buffered.length - 1) - videoEl.currentTime : 0;
+        const minBatch = bufAhead < 8 || streamDone ? 1 : 256 * 1024;
+        if (pendingBytes < minBatch && !streamDone && !streamFailed) {
+          await new Promise<void>((resolve) => {
+            const t = window.setTimeout(() => {
+              if (wakePump === onWake) wakePump = null;
+              resolve();
+            }, bufAhead < 8 ? 60 : 180);
+            const onWake = () => {
+              window.clearTimeout(t);
+              resolve();
+            };
+            wakePump = onWake;
+          });
+          if (cancelled || ms.readyState !== 'open') break;
+        }
+
+        // Only evict old played data when we have comfortable buffer ahead
+        const now = Date.now();
+        if (
+          now - lastEvictAt > 10_000 &&
+          videoEl.currentTime > 90 &&
+          bufAhead > 15 &&
+          sb.buffered.length > 0 &&
+          !sb.updating
+        ) {
+          const evictEnd = videoEl.currentTime - 60;
+          if (sb.buffered.start(0) < evictEnd) {
+            lastEvictAt = now;
+            try {
+              sb.remove(0, evictEnd);
+              await waitForUpdateEnd(sb);
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        const batch = mergePending(1024 * 1024);
+        if (batch && batch.byteLength > 0) {
+          try {
+            await appendChunk(batch);
+          } catch {
+            if (!cancelled) {
+              if (!forceTranscode) {
+                setForceTranscode(true);
+                setStreamReloadKey((k) => k + 1);
+                return;
+              }
+              setIsBuffering(false);
+              setErrorCode('decode');
+              setVideoError('Video decoding stopped on an unsupported segment. Tap Retry or upload an MP4 copy.');
+            }
+            break;
+          }
+        } else if (streamDone || streamFailed) {
+          try {
+            await waitForUpdateEnd(sb);
+            if (!cancelled && ms.readyState === 'open') {
+              ms.endOfStream();
+            }
+          } catch {
+            // ignore
+          }
+          break;
+        }
+      }
+      await pumpLoop;
+    };
+
+    void run().catch(() => {
+      if (!cancelled) {
+        setMseDisabledForSrc(resolvedVideoSrc);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (reader) {
+        void reader.cancel().catch(() => undefined);
+      }
+      if (objectUrl) {
+        try {
+          if (videoEl.src === objectUrl) {
+            videoEl.removeAttribute('src');
+            videoEl.load();
+          }
+        } catch {
+          // ignore
+        }
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [shouldUseMse, mseCtor, resolvedVideoSrc, forceTranscode]);
 
   // Discover real audio language tracks, subtitles, duration & codec compatibility via ffprobe
   const [probeRetryTick, setProbeRetryTick] = useState(0);
@@ -449,6 +920,7 @@ export function TogetherPlayer({
         fileName?: string;
         duration?: number;
         needsRemux?: boolean;
+        ffmpegAvailable?: boolean;
         audioTracks?: MediaAudioTrack[];
         subtitleTracks?: MediaSubtitleTrack[];
       } | null;
@@ -469,6 +941,8 @@ export function TogetherPlayer({
         return;
       }
       if (data) {
+        const canRemux = data.ffmpegAvailable !== false;
+        setFfmpegAvailable(canRemux);
         if (data.fileName) setFileNameHint(data.fileName);
         if (typeof data.duration === 'number' && data.duration > 0) setDuration(data.duration);
         const aTracks = Array.isArray(data.audioTracks) ? data.audioTracks : [];
@@ -477,7 +951,7 @@ export function TogetherPlayer({
         setSubtitleTracks(sTracks);
         const defaultAudio = aTracks.find((t) => t.isDefault) || aTracks[0];
         if (defaultAudio) setSelectedAudioIndex(defaultAudio.audioIndex);
-        if (data.needsRemux) {
+        if (data.needsRemux && canRemux) {
           setNeedsRemux(true);
           setUseServerStream(true);
         }
@@ -1042,7 +1516,7 @@ export function TogetherPlayer({
               <video
                 key={isRemuxedStream ? `${resolvedVideoSrc}` : room.mediaUrl}
                 ref={videoRef}
-                src={resolvedVideoSrc}
+                src={shouldUseMse ? undefined : resolvedVideoSrc}
                 playsInline
                 preload="auto"
                 muted={muted}
@@ -1096,9 +1570,18 @@ export function TogetherPlayer({
                   const mediaErrCode = e.currentTarget.error?.code;
                   setAutoplayBlocked(false);
                   setIsBuffering(false);
-                  // If a direct Drive/local stream failed to decode (e.g. MKV/EAC3/HEVC),
-                  // auto-fallback once to server ffmpeg fragmented-MP4 remux before showing an error!
-                  if ((driveFileId || localFilename) && !useServerStream && !needsRemux) {
+                  // If MSE stream hit a decode error with copied H.264, retry once with safe libx264 transcode
+                  if (shouldUseMse) {
+                    if (!forceTranscode) {
+                      setForceTranscode(true);
+                      setStreamReloadKey((k) => k + 1);
+                      return;
+                    }
+                    setErrorCode('decode');
+                    setVideoError('Could not play this video stream even after live transcoding. Try an MP4 (H.264/AAC) copy or Screen Share.');
+                    return;
+                  }
+                  if (localFilename && !useServerStream && !needsRemux && ffmpegAvailable) {
                     setNeedsRemux(true);
                     setUseServerStream(true);
                     setStreamReloadKey((k) => k + 1);
@@ -1135,8 +1618,8 @@ export function TogetherPlayer({
                           }
                           return;
                         }
-                        if (ct.includes('text/html')) {
-                          setVideoError('Google Drive returned a web page instead of a playable video stream. Make a copy in Drive or upload the video directly.');
+                        if (ct.includes('text/html') || ct.includes('application/json')) {
+                          setVideoError('Google Drive returned a web page instead of a playable video stream. Connect your Google Drive account or pick an MP4 file.');
                           return;
                         }
                         const reader = r.body?.getReader();
@@ -1148,6 +1631,22 @@ export function TogetherPlayer({
                             setVideoError('The server returned an empty video stream for this Google Drive link. Tap Retry or upload the video directly.');
                             return;
                           }
+                        }
+                        // Real video bytes arrived but browser couldn't decode directly:
+                        // only switch to server ffmpeg remux if ffmpeg is actually installed on the server.
+                        if (!useServerStream && !needsRemux && ffmpegAvailable) {
+                          setVideoError(null);
+                          setErrorCode(null);
+                          setNeedsRemux(true);
+                          setUseServerStream(true);
+                          setStreamReloadKey((k) => k + 1);
+                          return;
+                        }
+                        if (!ffmpegAvailable) {
+                          setVideoError(
+                            'This video format or audio codec isn’t directly playable in this browser, and live transcoding isn’t available on the server. Try an MP4 (H.264/AAC) copy or Screen Share.',
+                          );
+                          return;
                         }
                         const errLabel =
                           mediaErrCode === 3
