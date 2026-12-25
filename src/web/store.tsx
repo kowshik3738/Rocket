@@ -42,6 +42,7 @@ import {
   usernameToAuthEmail,
 } from './firebase';
 import { resolveMediaUrl } from './config';
+import { disconnectGoogleDrive } from './drive-oauth';
 import {
   getHideNotificationContentLocal,
   notifyServerOfMessage,
@@ -713,13 +714,25 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
   // 1. Auth Readiness Gate
   useEffect(() => {
+    let settled = false;
+    const markAuthReady = () => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(readyTimer);
+        setAuthReady(true);
+      }
+    };
+    const readyTimer = window.setTimeout(() => {
+      markAuthReady();
+    }, 6000);
+
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setFirebaseUser(null);
         setNeedsProfileSetup(false);
         setCurrentUser(EMPTY_USER);
         resetAllState();
-        setAuthReady(true);
+        markAuthReady();
         return;
       }
 
@@ -727,11 +740,31 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       setLocalPrefs(loadLocalPrefs(fbUser.uid));
       const userDocPath = `users/${fbUser.uid}`;
       try {
-        const snap = await getDoc(doc(db, 'users', fbUser.uid));
+        const snap = await Promise.race([
+          getDoc(doc(db, 'users', fbUser.uid)),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
+        ]);
+        if (!snap) {
+          // Firestore took too long on startup; unlock the UI cleanly and let live listeners sync.
+          const fallbackHandle = normalizeUsername((fbUser.email || '').split('@')[0] || '') || 'user';
+          setCurrentUser({
+            uid: fbUser.uid,
+            displayName: fbUser.displayName || 'Rocket User',
+            username: fallbackHandle,
+            email: fbUser.email || '',
+            bio: '',
+            photoUrl: null,
+            online: true,
+            accountPrivacy: 'private',
+          });
+          setNeedsProfileSetup(false);
+          markAuthReady();
+          return;
+        }
         if (!snap.exists()) {
           setCurrentUser(EMPTY_USER);
           setNeedsProfileSetup(true);
-          setAuthReady(true);
+          markAuthReady();
           return;
         }
         const data = snap.data();
@@ -752,7 +785,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         };
         setCurrentUser(profile);
         setNeedsProfileSetup(false);
-        setAuthReady(true);
+        markAuthReady();
 
         // Publish online presence in /userPresence (original Rocket schema)
         void setDoc(doc(db, 'userPresence', fbUser.uid), {
@@ -762,11 +795,18 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           updatedAt: serverTimestamp(),
         }).catch(() => undefined);
       } catch (error) {
-        setAuthReady(true);
-        handleFirestoreError(error, OperationType.GET, userDocPath);
+        markAuthReady();
+        try {
+          handleFirestoreError(error, OperationType.GET, userDocPath);
+        } catch {
+          // Allow UI to finish loading instead of hanging on unhandled async rejection
+        }
       }
     });
-    return unsubscribe;
+    return () => {
+      window.clearTimeout(readyTimer);
+      unsubscribe();
+    };
   }, [resetAllState]);
 
   // 2. Live Firestore subscriptions matching the original rocket-87c6a rules
@@ -2004,6 +2044,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       },
 
       signOut: async () => {
+        await disconnectGoogleDrive();
         await unregisterPushNotifications();
         if (signedInUid) {
           await setDoc(doc(db, 'userPresence', signedInUid), {

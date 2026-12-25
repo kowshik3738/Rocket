@@ -24,6 +24,14 @@ import {
   Users,
   Youtube,
 } from 'lucide-react';
+import {
+  connectGoogleDrive,
+  disconnectGoogleDrive,
+  DriveAuthState,
+  getDriveAuthState,
+  GoogleLogoMark,
+  subscribeDriveAuth,
+} from '../drive-oauth';
 import { useRocket } from '../store';
 import { useTogether } from '../together-client';
 import {
@@ -163,6 +171,10 @@ export function TogetherScreen() {
   const [selectedFriends, setSelectedFriends] = useState<string[]>([]);
   const [modalError, setModalError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [driveAuth, setDriveAuth] = useState<DriveAuthState>(() => getDriveAuthState());
+  const [driveBusy, setDriveBusy] = useState(false);
+
+  useEffect(() => subscribeDriveAuth(setDriveAuth), []);
 
   // Inside-room tabs & modals
   const [roomPanel, setRoomPanel] = useState<'chat' | 'queue' | 'switch'>('chat');
@@ -2046,6 +2058,70 @@ export function TogetherScreen() {
                   color: 'var(--rk-text)',
                 }}
               />
+
+              {/* Per-user Google Drive connection card */}
+              {selectedSource === 'drive' ? (
+                <div
+                  className="rounded-xl p-3 border space-y-2"
+                  style={{
+                    backgroundColor: 'var(--rk-surface-secondary)',
+                    borderColor: 'var(--rk-border)',
+                  }}
+                >
+                  {driveAuth.connected ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <GoogleLogoMark size={15} />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold truncate" style={{ color: 'var(--rk-text)' }}>
+                            Google Drive connected
+                          </div>
+                          {driveAuth.email ? (
+                            <div className="text-[11px] truncate" style={{ color: 'var(--rk-text-secondary)' }}>
+                              {driveAuth.email}
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void disconnectGoogleDrive()}
+                        className="px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer shrink-0"
+                        style={{
+                          borderColor: 'var(--rk-border)',
+                          color: 'var(--rk-text-secondary)',
+                        }}
+                      >
+                        Disconnect
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        disabled={driveBusy}
+                        onClick={() => {
+                          setDriveBusy(true);
+                          setModalError('');
+                          void connectGoogleDrive()
+                            .then((res) => {
+                              if (!res.ok) setModalError(res.error);
+                              else showToast('Google Drive connected for streaming!');
+                            })
+                            .finally(() => setDriveBusy(false));
+                        }}
+                        className="w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold text-[#1F1F1F] bg-white border border-[#DADCE0] hover:bg-slate-50 cursor-pointer disabled:opacity-60"
+                      >
+                        <GoogleLogoMark size={15} />
+                        {driveBusy ? 'Connecting...' : 'Connect Google Drive'}
+                      </button>
+                      <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+                        Optional: bypasses Google&apos;s 24h anonymous download limit. Each person uses their own Google account — friends never see your Drive files.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              ) : null}
 
               {/* Quick picks for YouTube & Direct Video */}
               {selectedSource === 'youtube' || selectedSource === 'video_url' ? (

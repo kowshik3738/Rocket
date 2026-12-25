@@ -21,6 +21,15 @@ import {
   X,
 } from 'lucide-react';
 import { apiUrl } from '../config';
+import {
+  connectGoogleDrive,
+  createDriveStreamTicket,
+  DriveAuthState,
+  getDriveAuthState,
+  GoogleLogoMark,
+  invalidateDriveToken,
+  subscribeDriveAuth,
+} from '../drive-oauth';
 import { getIdTokenOrNull } from '../firebase';
 import { canCaptureScreen } from '../native-screen-share';
 import { FloatingReaction } from '../together-client';
@@ -266,6 +275,12 @@ export function TogetherPlayer({
   const [customSubtitles, setCustomSubtitles] = useState<CustomSubtitleEntry[]>([]);
   const [openMenu, setOpenMenu] = useState<'none' | 'audio' | 'subtitles'>('none');
   const [activeCueText, setActiveCueText] = useState('');
+  const [driveAuth, setDriveAuth] = useState<DriveAuthState>(() => getDriveAuthState());
+  const [driveTicketState, setDriveTicketState] = useState<{ fileId: string; ticket: string } | null>(null);
+  const [driveConnecting, setDriveConnecting] = useState(false);
+  const [driveConnectMsg, setDriveConnectMsg] = useState<string | null>(null);
+
+  useEffect(() => subscribeDriveAuth(setDriveAuth), []);
 
   const canScreenShare = canCaptureScreen();
   const activeScreenStream = localScreenStream || remoteScreenStream;
@@ -289,6 +304,9 @@ export function TogetherPlayer({
   // Wait for Drive/local probe before forcing direct vs remuxed stream so MKV/EAC3 plays seamlessly
   const isStreamUrlReady = !driveFileId || probeDone || Boolean(videoError);
 
+  const activeDriveTicket =
+    driveFileId && driveTicketState?.fileId === driveFileId ? driveTicketState.ticket : null;
+
   const resolvedVideoSrc = useMemo(() => {
     if (!isHtml5Video || !isStreamUrlReady) return '';
     if (driveFileId) {
@@ -296,11 +314,16 @@ export function TogetherPlayer({
       if (room.mediaUrl && /^https?:\/\//i.test(room.mediaUrl.trim())) {
         params.set('url', room.mediaUrl.trim());
       }
+      if (activeDriveTicket) {
+        params.set('ticket', activeDriveTicket);
+      }
       if (useServerStream || needsRemux) {
         params.set('remux', '1');
         params.set('audio', String(selectedAudioIndex));
         params.set('start', seekBaseSec.toFixed(1));
         if (streamReloadKey > 0) params.set('r', String(streamReloadKey));
+      } else if (streamReloadKey > 0) {
+        params.set('r', String(streamReloadKey));
       }
       const qs = params.toString();
       return apiUrl(`/api/together/drive-stream/${driveFileId}${qs ? `?${qs}` : ''}`);
@@ -318,6 +341,7 @@ export function TogetherPlayer({
     isHtml5Video,
     isStreamUrlReady,
     driveFileId,
+    activeDriveTicket,
     localFilename,
     useServerStream,
     needsRemux,
@@ -369,6 +393,8 @@ export function TogetherPlayer({
     setSubtitleOffsetSec(0);
     setActiveCueText('');
     setOpenMenu('none');
+    setDriveTicketState(null);
+    setDriveConnectMsg(null);
   }, [room.mediaUrl, room.sourceType]);
 
   // Discover real audio language tracks, subtitles, duration & codec compatibility via ffprobe
@@ -384,52 +410,82 @@ export function TogetherPlayer({
     setVideoError(null);
     setErrorCode(null);
 
-    const params = new URLSearchParams({
-      sourceType: room.sourceType,
-      mediaUrl: room.mediaUrl,
-    });
-    void fetch(apiUrl(`/api/together/media-tracks?${params.toString()}`), {
-      signal: controller.signal,
-    })
-      .then(async (resp) => {
-        const data = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          error?: string;
-          errorCode?: string;
-          fileName?: string;
-          duration?: number;
-          needsRemux?: boolean;
-          audioTracks?: MediaAudioTrack[];
-          subtitleTracks?: MediaSubtitleTrack[];
-        } | null;
+    const runProbe = async () => {
+      let ticketForCall: string | null = null;
+      if (driveFileId && driveAuth.connected) {
+        const ticketRes = await createDriveStreamTicket(driveFileId);
         if (cancelled) return;
-        if (!resp.ok || data?.ok === false) {
-          setErrorCode(data?.errorCode || 'unavailable');
+        if (ticketRes.ok) {
+          ticketForCall = ticketRes.ticket;
+          setDriveTicketState({ fileId: driveFileId, ticket: ticketRes.ticket });
+        } else if (ticketRes.code === 'drive_auth_expired') {
+          setDriveTicketState(null);
+          setErrorCode('drive_auth_expired');
           setVideoError(
-            data?.error ||
-              (room.sourceType === 'drive'
-                ? 'Could not stream this Google Drive video. Make sure sharing is set to "Anyone with the link — Viewer".'
-                : 'Could not read this video stream.'),
+            ticketRes.error || 'Your Google Drive connection expired. Tap Connect Google Drive to sign in again.',
           );
           setProbeDone(true);
+          setProbeLoading(false);
           return;
         }
-        if (data) {
-          if (data.fileName) setFileNameHint(data.fileName);
-          if (typeof data.duration === 'number' && data.duration > 0) setDuration(data.duration);
-          const aTracks = Array.isArray(data.audioTracks) ? data.audioTracks : [];
-          const sTracks = Array.isArray(data.subtitleTracks) ? data.subtitleTracks : [];
-          setAudioTracks(aTracks);
-          setSubtitleTracks(sTracks);
-          const defaultAudio = aTracks.find((t) => t.isDefault) || aTracks[0];
-          if (defaultAudio) setSelectedAudioIndex(defaultAudio.audioIndex);
-          if (data.needsRemux) {
-            setNeedsRemux(true);
-            setUseServerStream(true);
-          }
+      } else {
+        setDriveTicketState(null);
+      }
+
+      const params = new URLSearchParams({
+        sourceType: room.sourceType,
+        mediaUrl: room.mediaUrl,
+      });
+      if (ticketForCall) {
+        params.set('ticket', ticketForCall);
+      }
+      const resp = await fetch(apiUrl(`/api/together/media-tracks?${params.toString()}`), {
+        signal: controller.signal,
+      });
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        errorCode?: string;
+        fileName?: string;
+        duration?: number;
+        needsRemux?: boolean;
+        audioTracks?: MediaAudioTrack[];
+        subtitleTracks?: MediaSubtitleTrack[];
+      } | null;
+      if (cancelled) return;
+      if (!resp.ok || data?.ok === false) {
+        if (resp.status === 401 || data?.errorCode === 'drive_auth_expired') {
+          invalidateDriveToken();
+          setDriveTicketState(null);
         }
+        setErrorCode(data?.errorCode || 'unavailable');
+        setVideoError(
+          data?.error ||
+            (room.sourceType === 'drive'
+              ? 'Could not stream this Google Drive video. Make sure sharing is set to "Anyone with the link — Viewer".'
+              : 'Could not read this video stream.'),
+        );
         setProbeDone(true);
-      })
+        return;
+      }
+      if (data) {
+        if (data.fileName) setFileNameHint(data.fileName);
+        if (typeof data.duration === 'number' && data.duration > 0) setDuration(data.duration);
+        const aTracks = Array.isArray(data.audioTracks) ? data.audioTracks : [];
+        const sTracks = Array.isArray(data.subtitleTracks) ? data.subtitleTracks : [];
+        setAudioTracks(aTracks);
+        setSubtitleTracks(sTracks);
+        const defaultAudio = aTracks.find((t) => t.isDefault) || aTracks[0];
+        if (defaultAudio) setSelectedAudioIndex(defaultAudio.audioIndex);
+        if (data.needsRemux) {
+          setNeedsRemux(true);
+          setUseServerStream(true);
+        }
+      }
+      setProbeDone(true);
+    };
+
+    void runProbe()
       .catch((err: unknown) => {
         if (cancelled) return;
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -444,7 +500,7 @@ export function TogetherPlayer({
       cancelled = true;
       controller.abort();
     };
-  }, [canProbeTracks, room.sourceType, room.mediaUrl, activeScreenStream, probeRetryTick]);
+  }, [canProbeTracks, room.sourceType, room.mediaUrl, driveFileId, driveAuth.connected, activeScreenStream, probeRetryTick]);
 
   const safePlayVideo = (video: HTMLVideoElement, fromUserGesture = false) => {
     const playPromise = video.play();
@@ -832,6 +888,9 @@ export function TogetherPlayer({
           mediaUrl: room.mediaUrl,
           subIndex: String(subIndex),
         });
+        if (activeDriveTicket) {
+          params.set('ticket', activeDriveTicket);
+        }
         const resp = await fetch(apiUrl(`/api/together/subtitle-track?${params.toString()}`));
         if (!resp.ok) {
           const errJson = (await resp.json().catch(() => null)) as { error?: string } | null;
@@ -893,10 +952,31 @@ export function TogetherPlayer({
   const handleRetryVideo = () => {
     setVideoError(null);
     setErrorCode(null);
+    setDriveConnectMsg(null);
     setIsBuffering(true);
     setProbeDone(false);
     setProbeRetryTick((t) => t + 1);
     setStreamReloadKey((k) => k + 1);
+  };
+
+  const handleConnectDrive = async () => {
+    setDriveConnecting(true);
+    setDriveConnectMsg(null);
+    try {
+      const res = await connectGoogleDrive();
+      if (!res.ok) {
+        setDriveConnectMsg(res.error);
+        return;
+      }
+      setVideoError(null);
+      setErrorCode(null);
+      setIsBuffering(true);
+      setProbeDone(false);
+      setProbeRetryTick((t) => t + 1);
+      setStreamReloadKey((k) => k + 1);
+    } finally {
+      setDriveConnecting(false);
+    }
   };
 
   const totalAudioChoices = audioTracks.length > 0 ? audioTracks.length : nativeAudioTracks.length;
@@ -1012,7 +1092,8 @@ export function TogetherPlayer({
                     safePlayVideo(v, false);
                   }
                 }}
-                onError={() => {
+                onError={(e) => {
+                  const mediaErrCode = e.currentTarget.error?.code;
                   setAutoplayBlocked(false);
                   setIsBuffering(false);
                   // If a direct Drive/local stream failed to decode (e.g. MKV/EAC3/HEVC),
@@ -1026,23 +1107,62 @@ export function TogetherPlayer({
                   setErrorCode('decode');
                   setVideoError(
                     room.sourceType === 'drive'
-                      ? 'Could not play this Google Drive video stream. Confirm sharing is set to "Anyone with the link — Viewer" and tap Retry.'
+                      ? 'Could not play this Google Drive video stream. Checking stream details...'
                       : 'Could not decode this video link. Check that the link is a direct playable video or try another source.',
                   );
                   if (driveFileId && resolvedVideoSrc) {
-                    void fetch(resolvedVideoSrc, { headers: { Range: 'bytes=0-1' } })
+                    const controller = new AbortController();
+                    void fetch(resolvedVideoSrc, {
+                      headers: { Range: 'bytes=0-1' },
+                      signal: controller.signal,
+                    })
                       .then(async (r) => {
-                        if (r.ok) return;
-                        const data = (await r.json().catch(() => null)) as {
-                          error?: string;
-                          errorCode?: string;
-                        } | null;
-                        if (data?.error) {
-                          if (data.errorCode) setErrorCode(data.errorCode);
-                          setVideoError(data.error);
+                        const ct = (r.headers.get('content-type') || '').toLowerCase();
+                        if (!r.ok) {
+                          const data = (await r.json().catch(() => null)) as {
+                            error?: string;
+                            errorCode?: string;
+                          } | null;
+                          if (r.status === 401 || data?.errorCode === 'drive_auth_expired') {
+                            invalidateDriveToken();
+                            setDriveTicketState(null);
+                          }
+                          if (data?.error) {
+                            if (data.errorCode) setErrorCode(data.errorCode);
+                            setVideoError(data.error);
+                          } else {
+                            setVideoError(`Google Drive stream failed (HTTP ${r.status}). Tap Retry or try uploading the video directly.`);
+                          }
+                          return;
                         }
+                        if (ct.includes('text/html')) {
+                          setVideoError('Google Drive returned a web page instead of a playable video stream. Make a copy in Drive or upload the video directly.');
+                          return;
+                        }
+                        const reader = r.body?.getReader();
+                        if (reader) {
+                          const first = await reader.read().catch(() => ({ done: true, value: undefined }));
+                          void reader.cancel().catch(() => undefined);
+                          controller.abort();
+                          if (first.done || !first.value || first.value.byteLength === 0) {
+                            setVideoError('The server returned an empty video stream for this Google Drive link. Tap Retry or upload the video directly.');
+                            return;
+                          }
+                        }
+                        const errLabel =
+                          mediaErrCode === 3
+                            ? 'decode error (unsupported video/audio codec)'
+                            : mediaErrCode === 2
+                              ? 'network error while streaming'
+                              : mediaErrCode === 4
+                                ? 'unsupported video format'
+                                : 'playback error';
+                        setVideoError(`Could not play this Google Drive video (${errLabel}). Tap Retry or try uploading the video directly.`);
                       })
-                      .catch(() => undefined);
+                      .catch((err: unknown) => {
+                        if (err instanceof Error && err.name === 'AbortError') return;
+                        setVideoError('Could not reach the Rocket streaming server for this Google Drive video. Check your connection and tap Retry.');
+                      });
                   }
                 }}
                 onClick={() => {
@@ -1136,14 +1256,36 @@ export function TogetherPlayer({
                 </p>
                 {errorCode === 'private' ? (
                   <p className="text-[11px] text-slate-400 max-w-xs">
-                    Tip: In Google Drive tap ⋮ → Manage access → change Restricted to Anyone with the link.
+                    Tip: Connect your Google account below if you have access, or ask the owner to change Share → Anyone with the link.
                   </p>
                 ) : errorCode === 'quota' ? (
                   <p className="text-[11px] text-slate-400 max-w-xs">
-                    Tip: Popular Drive links hit Google&apos;s 24h limit. Making a copy creates a fresh link that plays immediately.
+                    Connect your own Google Drive to stream past Google&apos;s anonymous 24h limit (friends never see your files).
+                  </p>
+                ) : errorCode === 'drive_auth_expired' ? (
+                  <p className="text-[11px] text-slate-400 max-w-xs">
+                    Your Google Drive session expired for security. Reconnect your account to keep streaming.
                   </p>
                 ) : null}
+                {driveConnectMsg ? (
+                  <p className="text-[11px] text-amber-300 max-w-xs">{driveConnectMsg}</p>
+                ) : null}
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                  {room.sourceType === 'drive' &&
+                  (errorCode === 'quota' ||
+                    errorCode === 'private' ||
+                    errorCode === 'unavailable' ||
+                    errorCode === 'drive_auth_expired') ? (
+                    <button
+                      type="button"
+                      disabled={driveConnecting}
+                      onClick={() => void handleConnectDrive()}
+                      className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-xs font-semibold text-[#1F1F1F] bg-white border border-[#DADCE0] hover:bg-slate-50 cursor-pointer disabled:opacity-60"
+                    >
+                      {driveConnecting ? <Loader2 size={13} className="animate-spin text-slate-700" /> : <GoogleLogoMark size={14} />}
+                      {driveAuth.connected ? 'Switch Google Account' : 'Connect Google Drive'}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     onClick={handleRetryVideo}

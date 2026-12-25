@@ -2040,7 +2040,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type,X-File-Name,Range');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type,X-File-Name,Range,X-Drive-Token');
       res.setHeader('Access-Control-Expose-Headers', 'Content-Range,Accept-Ranges,Content-Length,Content-Type');
     }
     if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
@@ -2338,6 +2338,7 @@ async function startServer() {
   interface CachedDriveSource {
     url: string;
     cookieHeader: string;
+    authHeader?: string;
     contentType: string;
     fileName: string;
     contentLength: string | null;
@@ -2346,10 +2347,82 @@ async function startServer() {
 
   interface DriveResolveError {
     ok: false;
-    code: 'private' | 'quota' | 'unavailable';
+    code: 'private' | 'quota' | 'unavailable' | 'drive_auth_expired';
     status: number;
     message: string;
   }
+
+  interface DriveStreamTicket {
+    accessToken: string;
+    fileId: string;
+    createdAt: number;
+    expiresAt: number;
+  }
+
+  const DRIVE_TICKET_TTL_MS = 30 * 60 * 1000;
+  const DRIVE_TICKET_MAX = 1000;
+  const driveStreamTickets = new Map<string, DriveStreamTicket>();
+
+  function pruneDriveTickets() {
+    const now = Date.now();
+    for (const [key, entry] of driveStreamTickets.entries()) {
+      if (now >= entry.expiresAt) driveStreamTickets.delete(key);
+    }
+    while (driveStreamTickets.size >= DRIVE_TICKET_MAX) {
+      const oldest = driveStreamTickets.keys().next().value;
+      if (!oldest) break;
+      driveStreamTickets.delete(oldest);
+    }
+  }
+
+  function sanitizeDriveAccessToken(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const clean = raw.trim();
+    if (clean.length < 20 || clean.length > 4096 || /[\r\n\s]/.test(clean)) return null;
+    return clean;
+  }
+
+  function getDriveTokenFromRequest(
+    req: express.Request,
+    expectedFileId: string,
+  ): { token: string | null; ticketInvalid: boolean } {
+    const headerToken = sanitizeDriveAccessToken(req.headers['x-drive-token']);
+    if (headerToken) return { token: headerToken, ticketInvalid: false };
+
+    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+    if (!ticket) return { token: null, ticketInvalid: false };
+    const entry = driveStreamTickets.get(ticket);
+    if (!entry || Date.now() >= entry.expiresAt || entry.fileId !== expectedFileId) {
+      if (entry && Date.now() >= entry.expiresAt) driveStreamTickets.delete(ticket);
+      return { token: null, ticketInvalid: true };
+    }
+    return { token: entry.accessToken, ticketInvalid: false };
+  }
+
+  // Exchange a client-side Google Drive OAuth token (header only) for an opaque, file-scoped ticket
+  // so <video src="..."> can stream authenticated Drive videos without placing tokens in URLs.
+  app.post('/api/together/drive-session', (req, res) => {
+    const fileId = typeof req.body?.fileId === 'string' ? req.body.fileId.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{15,80}$/.test(fileId)) {
+      res.status(400).json({ ok: false, errorCode: 'invalid', error: 'Invalid Google Drive file ID.' });
+      return;
+    }
+    const accessToken = sanitizeDriveAccessToken(req.headers['x-drive-token']);
+    if (!accessToken) {
+      res.status(401).json({
+        ok: false,
+        errorCode: 'drive_auth_expired',
+        error: 'Missing or invalid Google Drive authorization token.',
+      });
+      return;
+    }
+    pruneDriveTickets();
+    const ticket = crypto.randomBytes(24).toString('base64url');
+    const now = Date.now();
+    const expiresAt = now + DRIVE_TICKET_TTL_MS;
+    driveStreamTickets.set(ticket, { accessToken, fileId, createdAt: now, expiresAt });
+    res.json({ ok: true, ticket, expiresAt });
+  });
 
   interface MediaAudioTrack {
     audioIndex: number;
@@ -3042,12 +3115,178 @@ async function startServer() {
     };
   }
 
-  function buildFfmpegHeaderArg(cookieHeader: string, isDrive: boolean): string | null {
-    if (!isDrive) return null;
+  async function resolveGoogleDriveSourceWithToken(
+    fileId: string,
+    accessToken: string,
+  ): Promise<({ ok: true } & CachedDriveSource) | DriveResolveError> {
+    const authHeader = `Bearer ${accessToken}`;
+    try {
+      const metaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=name,mimeType,size&supportsAllDrives=true`;
+      const metaResp = await fetch(metaUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: authHeader,
+          Accept: 'application/json',
+        },
+      });
+      if (metaResp.status === 401) {
+        return {
+          ok: false,
+          code: 'drive_auth_expired',
+          status: 401,
+          message: 'Your Google Drive connection expired. Tap Connect Google Drive to sign in again.',
+        };
+      }
+      if (metaResp.status === 404) {
+        return {
+          ok: false,
+          code: 'unavailable',
+          status: 404,
+          message: 'This Google Drive file was not found or your Google account does not have access to it.',
+        };
+      }
+      if (metaResp.status === 429) {
+        return {
+          ok: false,
+          code: 'quota',
+          status: 429,
+          message: 'Google Drive temporarily hit the download limit for this file even on your account. Make a copy in Drive or upload the video directly.',
+        };
+      }
+      if (metaResp.status === 403) {
+        const body = (await metaResp.json().catch(() => null)) as {
+          error?: { errors?: Array<{ reason?: string }>; message?: string };
+        } | null;
+        const reasons = (body?.error?.errors || []).map((e) => (e.reason || '').toLowerCase());
+        const isNotConfigured = reasons.some((r) => r.includes('accessnotconfigured'));
+        if (isNotConfigured) {
+          return {
+            ok: false,
+            code: 'unavailable',
+            status: 403,
+            message:
+              'Google Drive API is not enabled yet on your Firebase project (rocket-87c6a). Enable Google Drive API in Google Cloud Console and tap Retry.',
+          };
+        }
+        const isQuota = reasons.some((r) =>
+          r.includes('quota') || r.includes('ratelimit') || r.includes('limit'),
+        );
+        if (isQuota) {
+          return {
+            ok: false,
+            code: 'quota',
+            status: 429,
+            message: 'Google Drive temporarily hit the download limit for this file even on your account. Make a copy in Drive or upload the video directly.',
+          };
+        }
+        return {
+          ok: false,
+          code: 'private',
+          status: 403,
+          message: 'Your connected Google account does not have permission to view this Drive file. Ask the owner to share it or switch accounts.',
+        };
+      }
+      if (!metaResp.ok) {
+        return {
+          ok: false,
+          code: 'unavailable',
+          status: metaResp.status || 502,
+          message: 'Google Drive could not read this file metadata. Try reconnecting Google Drive or retrying.',
+        };
+      }
+      const meta = (await metaResp.json().catch(() => ({}))) as {
+        name?: string;
+        mimeType?: string;
+        size?: string;
+      };
+      return {
+        ok: true,
+        url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true`,
+        cookieHeader: '',
+        authHeader,
+        contentType: meta.mimeType || 'video/mp4',
+        fileName: meta.name || `${fileId}.mp4`,
+        contentLength: typeof meta.size === 'string' ? meta.size : null,
+        resolvedAt: Date.now(),
+      };
+    } catch {
+      return {
+        ok: false,
+        code: 'unavailable',
+        status: 502,
+        message: 'Could not reach Google Drive API with your account. Check your connection and try again.',
+      };
+    }
+  }
+
+  async function followAuthenticatedDriveRequest(
+    startUrl: string,
+    authHeader: string,
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ response: Response; finalUrl: string } | null> {
+    let currentUrl = startUrl;
+    for (let hop = 0; hop < 6; hop++) {
+      let allowed = false;
+      try {
+        const parsed = new URL(currentUrl);
+        if (parsed.protocol === 'https:') {
+          const host = parsed.hostname.toLowerCase();
+          allowed =
+            (hop === 0 && host === 'www.googleapis.com' && parsed.pathname.startsWith('/drive/v3/files/')) ||
+            isAllowedGoogleHost(currentUrl);
+        }
+      } catch {
+        allowed = false;
+      }
+      if (!allowed) return null;
+
+      const headers: Record<string, string> = {
+        'User-Agent': DRIVE_UA,
+        Accept: '*/*',
+        ...(extraHeaders || {}),
+      };
+      // Only attach the Google Bearer token to www.googleapis.com Drive API requests.
+      try {
+        if (new URL(currentUrl).hostname.toLowerCase() === 'www.googleapis.com') {
+          headers.Authorization = authHeader;
+        }
+      } catch {
+        return null;
+      }
+
+      const resp = await fetch(currentUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        void resp.body?.cancel().catch(() => undefined);
+        if (!location) return null;
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      return { response: resp, finalUrl: currentUrl };
+    }
+    return null;
+  }
+
+  function buildFfmpegHeaderArg(
+    cookieHeader: string,
+    isDrive: boolean,
+    authHeader?: string,
+  ): string | null {
+    if (!isDrive && !authHeader) return null;
     const lines = [
       `User-Agent: ${DRIVE_UA}`,
-      'Referer: https://drive.google.com/',
     ];
+    if (isDrive && !authHeader) {
+      lines.push('Referer: https://drive.google.com/');
+    }
+    if (authHeader) {
+      const safeAuth = authHeader.replace(/[\r\n]/g, '');
+      if (safeAuth) lines.push(`Authorization: ${safeAuth}`);
+    }
     if (cookieHeader) {
       const safeCookie = cookieHeader.replace(/[\r\n]/g, '');
       if (safeCookie) lines.push(`Cookie: ${safeCookie}`);
@@ -3058,7 +3297,12 @@ async function startServer() {
   async function probeMediaTracks(
     cacheKey: string,
     inputPathOrUrl: string,
-    opts: { sourceKind: 'drive' | 'local' | 'remote'; fileName: string; cookieHeader?: string },
+    opts: {
+      sourceKind: 'drive' | 'local' | 'remote';
+      fileName: string;
+      cookieHeader?: string;
+      authHeader?: string;
+    },
   ): Promise<MediaTracksInfo> {
     const cached = mediaTracksCache.get(cacheKey);
     if (cached && Date.now() - cached.cachedAt < PROBE_CACHE_TTL_MS) {
@@ -3066,7 +3310,11 @@ async function startServer() {
     }
 
     const args: string[] = ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format'];
-    const headerArg = buildFfmpegHeaderArg(opts.cookieHeader || '', opts.sourceKind === 'drive');
+    const headerArg = buildFfmpegHeaderArg(
+      opts.cookieHeader || '',
+      opts.sourceKind === 'drive',
+      opts.authHeader,
+    );
     if (headerArg) {
       args.push('-headers', headerArg);
     }
@@ -3194,6 +3442,60 @@ async function startServer() {
     return info;
   }
 
+  function classifyFfmpegError(stderrText: string, timedOut: boolean): { status: number; code: string; message: string } {
+    const lower = stderrText.toLowerCase();
+    if (timedOut) {
+      return {
+        status: 504,
+        code: 'timeout',
+        message: 'Timed out while starting the video stream from Google Drive. Tap Retry or try uploading the video directly.',
+      };
+    }
+    if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('invalid credentials')) {
+      return {
+        status: 401,
+        code: 'drive_auth_expired',
+        message: 'Your Google Drive connection expired. Tap Connect Google Drive to sign in again.',
+      };
+    }
+    if (lower.includes('429') || lower.includes('too many requests') || lower.includes('quota')) {
+      return {
+        status: 429,
+        code: 'quota',
+        message: 'Google Drive temporarily hit the download limit for this file. Make a copy in your Google Drive or upload the video directly.',
+      };
+    }
+    if (lower.includes('403') || lower.includes('forbidden')) {
+      return {
+        status: 403,
+        code: 'private',
+        message: 'Google Drive rejected access to this video stream (HTTP 403). Double-check sharing is "Anyone with the link — Viewer" or make a copy.',
+      };
+    }
+    if (lower.includes('404') || lower.includes('not found')) {
+      return {
+        status: 404,
+        code: 'unavailable',
+        message: 'The Google Drive video file could not be found (HTTP 404). Verify the link is valid.',
+      };
+    }
+    if (lower.includes('invalid data found') || lower.includes('moov atom not found')) {
+      return {
+        status: 422,
+        code: 'decode',
+        message: 'Google Drive did not return a valid playable video file (it may be a web page, unsupported codec, or corrupted file).',
+      };
+    }
+    const detail = stderrText.trim().split(/\r?\n/).filter(Boolean).pop() || '';
+    return {
+      status: 502,
+      code: 'unavailable',
+      message: detail
+        ? `Could not transcode this video stream: ${detail.slice(0, 140)}`
+        : 'Could not start the video stream. Try retrying or uploading the video directly.',
+    };
+  }
+
   function streamWithFfmpeg(
     req: express.Request,
     res: express.Response,
@@ -3201,10 +3503,12 @@ async function startServer() {
     opts: {
       isDrive: boolean;
       cookieHeader?: string;
+      authHeader?: string;
       audioIndex: number;
       startSec: number;
       videoCodec?: string;
       videoPixFmt?: string;
+      onFailBeforeHeaders?: (stderrText: string, timedOut: boolean) => boolean;
     },
   ) {
     const canCopyVideo =
@@ -3212,7 +3516,11 @@ async function startServer() {
       (!opts.videoPixFmt || !opts.videoPixFmt.includes('10'));
 
     const args: string[] = ['-hide_banner', '-loglevel', 'error'];
-    const headerArg = buildFfmpegHeaderArg(opts.cookieHeader || '', opts.isDrive);
+    const isRemoteHttp = /^https?:\/\//i.test(inputPathOrUrl);
+    if (isRemoteHttp) {
+      args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    }
+    const headerArg = buildFfmpegHeaderArg(opts.cookieHeader || '', opts.isDrive, opts.authHeader);
     if (headerArg) {
       args.push('-headers', headerArg);
     }
@@ -3236,14 +3544,14 @@ async function startServer() {
       'pipe:1',
     );
 
-    res.status(200);
-    res.setHeader('Content-Type', 'video/mp4');
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-
     const proc = spawn('ffmpeg', args, { shell: false });
     let killed = false;
+    let headersCommitted = false;
+    let clientAborted = false;
+    let timedOut = false;
+    let handledFailure = false;
+    let stderrBuf = '';
+
     const cleanup = () => {
       if (!killed) {
         killed = true;
@@ -3251,22 +3559,84 @@ async function startServer() {
       }
     };
 
-    req.on('close', cleanup);
-    proc.stdout.pipe(res);
-    proc.stderr.on('data', () => {
-      // swallow noisy ffmpeg warnings
+    const startupTimer = setTimeout(() => {
+      if (!headersCommitted && !handledFailure) {
+        timedOut = true;
+        cleanup();
+      }
+    }, 25_000);
+
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        clientAborted = true;
+        clearTimeout(startupTimer);
+        cleanup();
+      }
+    };
+    res.on('close', onResClose);
+
+    proc.stderr.on('data', (chunk: Buffer) => {
+      if (stderrBuf.length < 4096) {
+        stderrBuf += chunk.toString('utf8');
+      }
     });
+
+    const onFirstChunk = (chunk: Buffer) => {
+      if (clientAborted || res.writableEnded) {
+        cleanup();
+        return;
+      }
+      if (!headersCommitted) {
+        headersCommitted = true;
+        clearTimeout(startupTimer);
+        res.status(200);
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      }
+      if (!res.write(chunk)) {
+        proc.stdout.pause();
+        res.once('drain', () => proc.stdout.resume());
+      }
+    };
+
+    proc.stdout.on('data', onFirstChunk);
+    proc.stdout.on('end', () => {
+      if (headersCommitted && !res.writableEnded) {
+        res.end();
+      }
+    });
+
     proc.on('error', () => {
+      clearTimeout(startupTimer);
+      res.off('close', onResClose);
       cleanup();
+      if (handledFailure || clientAborted) return;
+      handledFailure = true;
       if (!res.headersSent) {
-        res.status(500).json({ error: 'Video transcode engine failed to start.' });
+        res.status(500).json({ errorCode: 'unavailable', error: 'Video transcode engine failed to start.' });
       } else if (!res.writableEnded) {
         res.end();
       }
     });
+
     proc.on('close', () => {
-      req.off('close', cleanup);
-      if (!res.writableEnded) res.end();
+      clearTimeout(startupTimer);
+      res.off('close', onResClose);
+      if (handledFailure || clientAborted) return;
+      if (!headersCommitted) {
+        handledFailure = true;
+        if (opts.onFailBeforeHeaders && opts.onFailBeforeHeaders(stderrBuf, timedOut)) {
+          return;
+        }
+        if (!res.headersSent) {
+          const info = classifyFfmpegError(stderrBuf, timedOut);
+          res.status(info.status).json({ errorCode: info.code, error: info.message });
+        }
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     });
   }
 
@@ -3294,14 +3664,47 @@ async function startServer() {
   async function resolveInputForTrackEndpoint(
     sourceType: string,
     mediaUrl: string,
+    req?: express.Request,
   ): Promise<
-    | { ok: true; cacheKey: string; input: string; sourceKind: 'drive' | 'local' | 'remote'; fileName: string; cookieHeader: string }
+    | {
+        ok: true;
+        cacheKey: string;
+        input: string;
+        sourceKind: 'drive' | 'local' | 'remote';
+        fileName: string;
+        cookieHeader: string;
+        authHeader?: string;
+      }
     | { ok: false; status: number; code: string; message: string }
   > {
     if (sourceType === 'drive') {
       const fileId = extractGoogleDriveFileIdFromAny(mediaUrl);
       if (!fileId || !/^[a-zA-Z0-9_-]{15,80}$/.test(fileId)) {
         return { ok: false, status: 400, code: 'invalid', message: 'Invalid Google Drive file ID.' };
+      }
+      const tokenCheck = req ? getDriveTokenFromRequest(req, fileId) : { token: null, ticketInvalid: false };
+      if (tokenCheck.ticketInvalid) {
+        return {
+          ok: false,
+          status: 401,
+          code: 'drive_auth_expired',
+          message: 'Your Google Drive streaming session expired. Tap Retry or reconnect Google Drive.',
+        };
+      }
+      if (tokenCheck.token) {
+        const resolved = await resolveGoogleDriveSourceWithToken(fileId, tokenCheck.token);
+        if (!resolved.ok) {
+          return { ok: false, status: resolved.status, code: resolved.code, message: resolved.message };
+        }
+        return {
+          ok: true,
+          cacheKey: `drive:${fileId}`,
+          input: resolved.url,
+          sourceKind: 'drive',
+          fileName: resolved.fileName,
+          cookieHeader: '',
+          authHeader: resolved.authHeader,
+        };
       }
       const resourceKey = extractGoogleDriveResourceKey(mediaUrl);
       const resolved = await resolveGoogleDriveDownload(fileId, { resourceKey });
@@ -3362,7 +3765,7 @@ async function startServer() {
       return;
     }
 
-    const target = await resolveInputForTrackEndpoint(sourceType, mediaUrl);
+    const target = await resolveInputForTrackEndpoint(sourceType, mediaUrl, req);
     if (!target.ok) {
       res.status(target.status).json({ ok: false, errorCode: target.code, error: target.message });
       return;
@@ -3373,6 +3776,7 @@ async function startServer() {
         sourceKind: target.sourceKind,
         fileName: target.fileName,
         cookieHeader: target.cookieHeader,
+        authHeader: target.authHeader,
       });
       res.json(info);
     } catch {
@@ -3402,7 +3806,7 @@ async function startServer() {
       return;
     }
 
-    const target = await resolveInputForTrackEndpoint(sourceType, mediaUrl);
+    const target = await resolveInputForTrackEndpoint(sourceType, mediaUrl, req);
     if (!target.ok) {
       res.status(target.status).json({ error: target.message });
       return;
@@ -3419,7 +3823,11 @@ async function startServer() {
     }
 
     const args: string[] = ['-hide_banner', '-loglevel', 'error'];
-    const headerArg = buildFfmpegHeaderArg(target.cookieHeader, target.sourceKind === 'drive');
+    const headerArg = buildFfmpegHeaderArg(
+      target.cookieHeader,
+      target.sourceKind === 'drive',
+      target.authHeader,
+    );
     if (headerArg) args.push('-headers', headerArg);
     args.push('-i', target.input, '-map', `0:s:${subIndex}`, '-f', 'webvtt', 'pipe:1');
 
@@ -3558,7 +3966,19 @@ async function startServer() {
     const resourceKey = originalUrl ? extractGoogleDriveResourceKey(originalUrl) : null;
     const driveCacheKey = resourceKey ? `${fileId}:${resourceKey}` : fileId;
 
-    let resolved = await resolveGoogleDriveDownload(fileId, { resourceKey });
+    const tokenCheck = getDriveTokenFromRequest(req, fileId);
+    if (tokenCheck.ticketInvalid) {
+      res.status(401).json({
+        errorCode: 'drive_auth_expired',
+        error: 'Your Google Drive streaming session expired. Tap Retry or reconnect Google Drive.',
+      });
+      return;
+    }
+
+    const usingDriveAuth = Boolean(tokenCheck.token);
+    let resolved = tokenCheck.token
+      ? await resolveGoogleDriveSourceWithToken(fileId, tokenCheck.token)
+      : await resolveGoogleDriveDownload(fileId, { resourceKey });
     if (!resolved.ok) {
       res.status(resolved.status).json({ error: resolved.message, errorCode: resolved.code });
       return;
@@ -3569,19 +3989,54 @@ async function startServer() {
       streamWithFfmpeg(req, res, resolved.url, {
         isDrive: true,
         cookieHeader: resolved.cookieHeader,
+        authHeader: resolved.authHeader,
         audioIndex,
         startSec,
         videoCodec: cachedInfo?.videoCodec,
         videoPixFmt: cachedInfo?.videoPixFmt,
+        onFailBeforeHeaders: usingDriveAuth
+          ? undefined
+          : (stderrText) => {
+              const lower = stderrText.toLowerCase();
+              if (lower.includes('429') || lower.includes('quota')) return false;
+              driveSourceCache.delete(driveCacheKey);
+              void resolveGoogleDriveDownload(fileId, { forceRefresh: true, resourceKey })
+                .then((refreshed) => {
+                  if (res.writableEnded || res.headersSent) return;
+                  if (!refreshed.ok) {
+                    res.status(refreshed.status).json({ error: refreshed.message, errorCode: refreshed.code });
+                    return;
+                  }
+                  streamWithFfmpeg(req, res, refreshed.url, {
+                    isDrive: true,
+                    cookieHeader: refreshed.cookieHeader,
+                    audioIndex,
+                    startSec,
+                    videoCodec: cachedInfo?.videoCodec,
+                    videoPixFmt: cachedInfo?.videoPixFmt,
+                  });
+                })
+                .catch(() => {
+                  if (!res.headersSent && !res.writableEnded) {
+                    res.status(502).json({
+                      errorCode: 'unavailable',
+                      error: 'Could not refresh the Google Drive video stream. Tap Retry or upload the video directly.',
+                    });
+                  }
+                });
+              return true;
+            },
       });
       return;
     }
 
     const upstreamHeaders: Record<string, string> = {
       'User-Agent': DRIVE_UA,
-      Referer: 'https://drive.google.com/',
       Accept: '*/*',
     };
+    if (!usingDriveAuth) {
+      upstreamHeaders.Referer = 'https://drive.google.com/';
+    }
     if (resolved.cookieHeader) upstreamHeaders.Cookie = resolved.cookieHeader;
     if (typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range)) {
       upstreamHeaders.Range = req.headers.range;
@@ -3590,16 +4045,21 @@ async function startServer() {
     let upstream: Response | null = null;
     let lastUpstreamStatus = 0;
     let lastUpstreamWasHtml = false;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const maxAttempts = usingDriveAuth ? 1 : 2;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        const jar = new Map<string, string>();
-        if (resolved.cookieHeader) {
-          for (const part of resolved.cookieHeader.split(';')) {
-            const eq = part.indexOf('=');
-            if (eq > 0) jar.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
-          }
-        }
-        const followed = await followGoogleDriveRequest(resolved.url, jar, upstreamHeaders);
+        const followed = resolved.authHeader
+          ? await followAuthenticatedDriveRequest(resolved.url, resolved.authHeader, upstreamHeaders)
+          : await (() => {
+              const jar = new Map<string, string>();
+              if (resolved.cookieHeader) {
+                for (const part of resolved.cookieHeader.split(';')) {
+                  const eq = part.indexOf('=');
+                  if (eq > 0) jar.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+                }
+              }
+              return followGoogleDriveRequest(resolved.url, jar, upstreamHeaders);
+            })();
         if (followed) {
           lastUpstreamStatus = followed.response.status;
           const ct = (followed.response.headers.get('content-type') || '').toLowerCase();
@@ -3618,9 +4078,9 @@ async function startServer() {
           void followed.response.body?.cancel().catch(() => undefined);
         }
       } catch {
-        // retry fresh resolution below
+        // retry fresh resolution below for anonymous streams
       }
-      if (attempt === 0) {
+      if (!usingDriveAuth && attempt === 0) {
         driveSourceCache.delete(driveCacheKey);
         const refreshed = await resolveGoogleDriveDownload(fileId, { forceRefresh: true, resourceKey });
         if (!refreshed.ok) {
@@ -3634,6 +4094,13 @@ async function startServer() {
     }
 
     if (!upstream || !upstream.body) {
+      if (lastUpstreamStatus === 401 && usingDriveAuth) {
+        res.status(401).json({
+          errorCode: 'drive_auth_expired',
+          error: 'Your Google Drive connection expired. Tap Connect Google Drive to sign in again.',
+        });
+        return;
+      }
       res.status(lastUpstreamStatus === 429 ? 429 : 403).json({
         errorCode: lastUpstreamStatus === 429 ? 'quota' : 'unavailable',
         error:
@@ -4119,6 +4586,30 @@ async function startServer() {
   // Mount Vite middleware in dev or static dist in production
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    // If a browser previously registered a PWA Service Worker on this dev URL,
+    // SPA fallback would return HTML for /sw.js and trap the stale SW forever.
+    // Serve a kill-switch script in dev so stale SWs immediately wipe caches and unregister.
+    app.get(['/sw.js', '/dev-sw.js'], (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.type('application/javascript; charset=utf-8');
+      res.send(`
+self.addEventListener('install', () => { self.skipWaiting(); });
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+      .catch(() => undefined)
+      .then(() => self.registration.unregister())
+  );
+});
+`);
+    });
+    app.get('/registerSW.js', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.type('application/javascript; charset=utf-8');
+      res.send('/* Service worker disabled in dev preview */\n');
+    });
+
     // HMR is disabled in this environment; serve a lightweight /@vite/client
     // module with CSS style-injection helpers so Vite never opens a doomed HMR WebSocket.
     app.get('/@vite/client', (_req, res) => {
@@ -4177,7 +4668,7 @@ export class ErrorOverlay {}
 
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
