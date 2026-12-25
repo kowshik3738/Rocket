@@ -743,11 +743,11 @@ export function TogetherPlayer({
       const pumpLoop = (async () => {
         const activeReader = reader!;
         while (!cancelled && !streamFailed) {
-          // Pause reading only when we already hold a generous 60s buffer ahead + 4 MB queued
+          // Keep up to 120s buffered ahead so +10s/+20s/+30s skips are instant 0ms RAM seeks
           while (!cancelled && !streamFailed && ms && ms.readyState === 'open') {
             const bufAhead = sb.buffered.length > 0 ? sb.buffered.end(sb.buffered.length - 1) - videoEl.currentTime : 0;
-            if (bufAhead < 60 && pendingBytes < 4 * 1024 * 1024) break;
-            await sleep(300);
+            if (bufAhead < 120 && pendingBytes < 6 * 1024 * 1024) break;
+            await sleep(250);
           }
           if (cancelled || streamFailed) break;
           let next: ReadableStreamReadResult<Uint8Array>;
@@ -773,13 +773,13 @@ export function TogetherPlayer({
 
       while (!cancelled && ms.readyState === 'open') {
         const bufAhead = sb.buffered.length > 0 ? sb.buffered.end(sb.buffered.length - 1) - videoEl.currentTime : 0;
-        const minBatch = bufAhead < 8 || streamDone ? 1 : 256 * 1024;
+        const minBatch = bufAhead < 15 || streamDone ? 1 : 256 * 1024;
         if (pendingBytes < minBatch && !streamDone && !streamFailed) {
           await new Promise<void>((resolve) => {
             const t = window.setTimeout(() => {
               if (wakePump === onWake) wakePump = null;
               resolve();
-            }, bufAhead < 8 ? 60 : 180);
+            }, bufAhead < 15 ? 30 : 150);
             const onWake = () => {
               window.clearTimeout(t);
               resolve();
@@ -789,16 +789,16 @@ export function TogetherPlayer({
           if (cancelled || ms.readyState !== 'open') break;
         }
 
-        // Only evict old played data when we have comfortable buffer ahead
+        // Only evict old played data when we have comfortable buffer ahead (keep 90s behind for instant -10s/-20s rewinds)
         const now = Date.now();
         if (
           now - lastEvictAt > 10_000 &&
-          videoEl.currentTime > 90 &&
-          bufAhead > 15 &&
+          videoEl.currentTime > 120 &&
+          bufAhead > 20 &&
           sb.buffered.length > 0 &&
           !sb.updating
         ) {
-          const evictEnd = videoEl.currentTime - 60;
+          const evictEnd = videoEl.currentTime - 90;
           if (sb.buffered.start(0) < evictEnd) {
             lastEvictAt = now;
             try {
@@ -1111,10 +1111,37 @@ export function TogetherPlayer({
     };
   }, []);
 
+  const isTimeBufferedLocally = (v: HTMLVideoElement, targetSec: number): boolean => {
+    const localTarget = isRemuxedStream ? targetSec - seekBaseRef.current : targetSec;
+    if (localTarget < 0) return false;
+    const buffered = v.buffered;
+    for (let i = 0; i < buffered.length; i++) {
+      if (localTarget >= buffered.start(i) + 0.05 && localTarget <= buffered.end(i) - 0.15) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   // Seek helper for both direct MP4 and server remuxed streams
   const seekHtml5To = (targetSec: number, keepPlaying: boolean) => {
     const safeTarget = Math.max(0, targetSec);
+    const v = videoRef.current;
+
     if (isRemuxedStream) {
+      // Fast path: if the target time is ALREADY buffered in RAM, seek instantly without
+      // restarting ffmpeg or dropping the existing 60-second buffer!
+      if (v && isTimeBufferedLocally(v, safeTarget)) {
+        try {
+          v.currentTime = safeTarget - seekBaseRef.current;
+          setDisplayTime(safeTarget);
+          setIsBuffering(false);
+          if (keepPlaying && v.paused) safePlayVideo(v, true);
+          return;
+        } catch {
+          // fall through to stream reload
+        }
+      }
       resumeAfterReloadRef.current = keepPlaying;
       seekBaseRef.current = safeTarget;
       setSeekBaseSec(safeTarget);
@@ -1123,7 +1150,6 @@ export function TogetherPlayer({
       setStreamReloadKey((k) => k + 1);
       return;
     }
-    const v = videoRef.current;
     if (!v) return;
     try {
       v.currentTime = safeTarget;
@@ -1268,7 +1294,14 @@ export function TogetherPlayer({
   const handleScrub = (nextSec: number) => {
     if (!canControl) return;
     setDisplayTime(nextSec);
-    if (isHtml5Video && !isRemuxedStream) seekHtml5To(nextSec, room.playback.isPlaying);
+    const v = videoRef.current;
+    if (isHtml5Video && v && (!isRemuxedStream || isTimeBufferedLocally(v, nextSec))) {
+      try {
+        v.currentTime = isRemuxedStream ? nextSec - seekBaseRef.current : nextSec;
+      } catch {
+        // wait for commit
+      }
+    }
   };
 
   const handleScrubCommit = (nextSec: number) => {

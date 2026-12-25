@@ -1,4 +1,6 @@
 import React from 'react';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
   getAuth,
@@ -28,6 +30,20 @@ let cachedEmail: string | null = null;
 let cachedExpiresAt = 0;
 
 const listeners = new Set<(state: DriveAuthState) => void>();
+
+function decodeEmailFromJwt(idToken?: string | null): string | null {
+  if (!idToken) return null;
+  try {
+    const parts = idToken.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const json = JSON.parse(atob(padded)) as { email?: unknown };
+    return typeof json.email === 'string' && json.email.includes('@') ? json.email : null;
+  } catch {
+    return null;
+  }
+}
 
 function getDriveAuthInstance() {
   const existing = getApps().find((a) => a.name === DRIVE_APP_NAME);
@@ -96,6 +112,28 @@ export async function connectGoogleDrive(): Promise<
     }
 > {
   try {
+    if (Capacitor.isNativePlatform()) {
+      // Use the exact same native Android Google account picker as the login screen,
+      // requesting read-only Google Drive scope via Google Identity AuthorizationClient.
+      const result = await FirebaseAuthentication.signInWithGoogle({
+        scopes: DRIVE_SCOPES,
+      });
+      const accessToken = result.credential?.accessToken;
+      if (!accessToken) {
+        return {
+          ok: false,
+          error: 'Google did not return Drive access permission. Please try again and allow read-only access.',
+        };
+      }
+
+      cachedAccessToken = accessToken;
+      cachedEmail = result.user?.email || decodeEmailFromJwt(result.credential?.idToken) || null;
+      cachedExpiresAt = Date.now() + TOKEN_TTL_MS;
+      emitChange();
+
+      return { ok: true, email: cachedEmail };
+    }
+
     const driveAuth = getDriveAuthInstance();
     const provider = new GoogleAuthProvider();
     DRIVE_SCOPES.forEach((scope) => provider.addScope(scope));
@@ -123,7 +161,17 @@ export async function connectGoogleDrive(): Promise<
       typeof err === 'object' && err !== null && 'code' in err
         ? String((err as { code?: unknown }).code || '')
         : '';
-    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    const msg =
+      typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as { message?: unknown }).message || '')
+        : '';
+    const lower = `${code} ${msg}`.toLowerCase();
+
+    if (
+      code === 'auth/popup-closed-by-user' ||
+      code === 'auth/cancelled-popup-request' ||
+      lower.includes('cancel')
+    ) {
       return { ok: false, error: 'Google sign-in was cancelled.' };
     }
     if (code === 'auth/popup-blocked') {
@@ -140,7 +188,9 @@ export async function connectGoogleDrive(): Promise<
     }
     return {
       ok: false,
-      error: 'Could not connect Google Drive right now. Please try again.',
+      error: msg && msg.length < 140
+        ? `Could not connect Google Drive: ${msg}`
+        : 'Could not connect Google Drive right now. Please try again.',
     };
   }
 }

@@ -3379,6 +3379,9 @@ async function startServer() {
   }
 
   const mediaBridgeEntries = new Map<string, MediaBridgeEntry>();
+  // Short-lived cache of redirected Google Drive CDN URLs so seeks and audio
+  // language switches jump straight to the CDN byte range without re-redirecting.
+  const driveCdnUrlCache = new Map<string, { url: string; expiresAt: number }>();
   let mediaBridgeServer: http.Server | null = null;
   let mediaBridgePort: number | null = null;
   let mediaBridgeStartPromise: Promise<number> | null = null;
@@ -3451,28 +3454,34 @@ async function startServer() {
         let upstreamResp: Response | null = null;
         try {
           let followed: { response: Response; finalUrl: string } | null = null;
-          const hasCachedDirect =
-            entry.cachedDirectUrl &&
-            entry.cachedDirectExpiresAt &&
-            entry.cachedDirectExpiresAt > Date.now();
+          const cdnCacheKey = `${entry.url}:${crypto.createHash('sha256').update(entry.authHeader || entry.cookieHeader || '').digest('hex').slice(0, 12)}`;
+          const sharedCached = driveCdnUrlCache.get(cdnCacheKey);
+          const candidateDirectUrl =
+            entry.cachedDirectUrl && entry.cachedDirectExpiresAt && entry.cachedDirectExpiresAt > Date.now()
+              ? entry.cachedDirectUrl
+              : sharedCached && sharedCached.expiresAt > Date.now()
+                ? sharedCached.url
+                : undefined;
 
-          if (hasCachedDirect && entry.cachedDirectUrl) {
+          if (candidateDirectUrl) {
             try {
-              const directResp = await fetch(entry.cachedDirectUrl, {
+              const directResp = await fetch(candidateDirectUrl, {
                 method: 'GET',
                 headers: extraHeaders,
                 redirect: 'manual',
               });
               if (directResp.ok || directResp.status === 416) {
-                followed = { response: directResp, finalUrl: entry.cachedDirectUrl };
+                followed = { response: directResp, finalUrl: candidateDirectUrl };
               } else {
                 void directResp.body?.cancel().catch(() => undefined);
                 entry.cachedDirectUrl = undefined;
                 entry.cachedDirectExpiresAt = undefined;
+                driveCdnUrlCache.delete(cdnCacheKey);
               }
             } catch {
               entry.cachedDirectUrl = undefined;
               entry.cachedDirectExpiresAt = undefined;
+              driveCdnUrlCache.delete(cdnCacheKey);
             }
           }
 
@@ -3491,10 +3500,16 @@ async function startServer() {
             } else {
               followed = await followValidatedPublicRequest(entry.url, extraHeaders);
             }
-            // Cache redirected signed CDN URL briefly so Range seeks skip redirect hops
+            // Share redirected signed CDN URL across seeks and language switches (2 min TTL)
             if (followed && followed.finalUrl && followed.finalUrl !== entry.url && isAllowedGoogleHost(followed.finalUrl)) {
+              const exp = Date.now() + 2 * 60 * 1000;
               entry.cachedDirectUrl = followed.finalUrl;
-              entry.cachedDirectExpiresAt = Date.now() + 2 * 60 * 1000;
+              entry.cachedDirectExpiresAt = exp;
+              if (driveCdnUrlCache.size >= 200) {
+                const oldestKey = driveCdnUrlCache.keys().next().value;
+                if (oldestKey) driveCdnUrlCache.delete(oldestKey);
+              }
+              driveCdnUrlCache.set(cdnCacheKey, { url: followed.finalUrl, expiresAt: exp });
             }
           }
 
@@ -3858,8 +3873,8 @@ async function startServer() {
         }
         const ffArgs: string[] = [
           '-hide_banner',
-          '-probesize', '1000000',
-          '-analyzeduration', '1000000',
+          '-probesize', '600000',
+          '-analyzeduration', '600000',
         ];
         if (headerArg) ffArgs.push('-headers', headerArg);
         ffArgs.push('-i', effectiveInput);
@@ -4139,14 +4154,18 @@ async function startServer() {
         }
 
         const effectiveInput = bridge ? bridge.url : inputPathOrUrl;
+        const probeSize = opts.videoCodec ? '500000' : '1200000';
         const args: string[] = [
           '-hide_banner',
           '-loglevel', 'error',
-          '-probesize', '1500000',
-          '-analyzeduration', '1500000',
-          '-fflags', '+genpts',
+          '-probesize', probeSize,
+          '-analyzeduration', probeSize,
+          '-fflags', '+fastseek+genpts',
         ];
         if (opts.startSec > 0.5) {
+          if (canCopyVideo) {
+            args.push('-noaccurate_seek');
+          }
           args.push('-ss', opts.startSec.toFixed(2));
         }
         args.push('-i', effectiveInput);
@@ -4175,10 +4194,12 @@ async function startServer() {
           '-c:a', 'aac',
           '-b:a', '128k',
           '-ac', '2',
+          '-avoid_negative_ts', 'make_zero',
           '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+          '-flush_packets', '1',
         );
         if (!canCopyVideo) {
-          args.push('-frag_duration', '1000000');
+          args.push('-frag_duration', '500000');
         }
         args.push('-f', 'mp4', 'pipe:1');
 
