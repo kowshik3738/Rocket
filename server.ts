@@ -2617,18 +2617,83 @@ async function startServer() {
     return false;
   }
 
+  function isRealDriveQuotaHtml(html: string): boolean {
+    const visible = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    return (
+      visible.includes('quota exceeded') ||
+      visible.includes('too many users have viewed or downloaded') ||
+      visible.includes('download quota exceeded')
+    );
+  }
+
+  function pickBestDriveStreamUrl(found: Map<string, string>): string {
+    // Prefer highest compatible MP4 itag: 37 (1080p), 22 (720p), 59 (480p), 18 (360p)
+    const preferred = ['37', '22', '59', '18'];
+    for (const itag of preferred) {
+      const u = found.get(itag);
+      if (u) return u;
+    }
+    return found.size > 0 ? Array.from(found.values())[0] : '';
+  }
+
+  function parseDriveFmtStreamMap(rawMap: string, found: Map<string, string>) {
+    if (!rawMap) return;
+    for (const pair of rawMap.split(',')) {
+      const pipe = pair.indexOf('|');
+      if (pipe <= 0) continue;
+      const itag = pair.slice(0, pipe).trim();
+      const streamUrl = pair.slice(pipe + 1).trim();
+      if (streamUrl && isAllowedGoogleHost(streamUrl)) {
+        found.set(itag, streamUrl);
+      }
+    }
+  }
+
+  function parseDriveUrlEncodedFmtStreamMap(rawMap: string, found: Map<string, string>) {
+    if (!rawMap) return;
+    for (const entry of rawMap.split(',')) {
+      const item = new URLSearchParams(entry);
+      const itag = (item.get('itag') || '').trim();
+      const streamUrl = (item.get('url') || '').trim();
+      if (itag && streamUrl && isAllowedGoogleHost(streamUrl) && !found.has(itag)) {
+        found.set(itag, streamUrl);
+      }
+    }
+  }
+
+  function unescapeDriveJsonStr(raw: string): string {
+    return raw
+      .replace(/\\u0026/gi, '&')
+      .replace(/\\u003d/gi, '=')
+      .replace(/\\u0025/gi, '%')
+      .replace(/\\u002f/gi, '/')
+      .replace(/\\\//g, '/')
+      .replace(/\\x26/gi, '&')
+      .replace(/\\x3d/gi, '=');
+  }
+
   async function tryResolveDriveViaGetVideoInfo(
     fileId: string,
     resourceKey: string | null,
     cookieJar: Map<string, string>,
   ): Promise<({ ok: true } & CachedDriveSource) | null> {
+    const rkParam = resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : '';
+    const eurl = encodeURIComponent(`https://youtube.googleapis.com/v/${fileId}`);
     const infoUrls = [
-      `https://drive.google.com/get_video_info?docid=${encodeURIComponent(fileId)}${resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : ''}`,
-      `https://docs.google.com/get_video_info?docid=${encodeURIComponent(fileId)}${resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : ''}`,
+      `https://drive.google.com/get_video_info?docid=${encodeURIComponent(fileId)}${rkParam}`,
+      `https://docs.google.com/get_video_info?docid=${encodeURIComponent(fileId)}${rkParam}`,
+      `https://drive.google.com/get_video_info?docid=${encodeURIComponent(fileId)}&html5=1&eurl=${eurl}${rkParam}`,
     ];
     for (const infoUrl of infoUrls) {
       try {
-        const res = await followGoogleDriveRequest(infoUrl, cookieJar);
+        const res = await followGoogleDriveRequest(infoUrl, cookieJar, {
+          Referer: 'https://drive.google.com/',
+        });
         if (!res || !res.response.ok) {
           void res?.response.body?.cancel().catch(() => undefined);
           continue;
@@ -2636,32 +2701,11 @@ async function startServer() {
         const text = await readBoundedText(res.response, 256 * 1024);
         const params = new URLSearchParams(text);
         if (params.get('status') !== 'ok') continue;
-        const rawMap = params.get('fmt_stream_map') || '';
         const title = params.get('title') || `${fileId}.mp4`;
-        if (!rawMap) continue;
-        // Prefer highest compatible MP4 itag: 37 (1080p), 22 (720p), 59 (480p), 18 (360p)
-        const preferred = ['37', '22', '59', '18'];
         const found = new Map<string, string>();
-        for (const pair of rawMap.split(',')) {
-          const pipe = pair.indexOf('|');
-          if (pipe <= 0) continue;
-          const itag = pair.slice(0, pipe).trim();
-          const streamUrl = pair.slice(pipe + 1).trim();
-          if (streamUrl && isAllowedGoogleHost(streamUrl)) {
-            found.set(itag, streamUrl);
-          }
-        }
-        let bestUrl = '';
-        for (const itag of preferred) {
-          const u = found.get(itag);
-          if (u) {
-            bestUrl = u;
-            break;
-          }
-        }
-        if (!bestUrl && found.size > 0) {
-          bestUrl = Array.from(found.values())[0];
-        }
+        parseDriveFmtStreamMap(params.get('fmt_stream_map') || '', found);
+        parseDriveUrlEncodedFmtStreamMap(params.get('url_encoded_fmt_stream_map') || '', found);
+        const bestUrl = pickBestDriveStreamUrl(found);
         if (bestUrl) {
           return {
             ok: true,
@@ -2677,6 +2721,46 @@ async function startServer() {
         // try next endpoint
       }
     }
+
+    // Secondary player-page scrape: extract fmt_stream_map / url_encoded_fmt_stream_map from Drive /view
+    try {
+      const viewUrl = `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view${resourceKey ? `?resourcekey=${encodeURIComponent(resourceKey)}` : ''}`;
+      const viewRes = await followGoogleDriveRequest(viewUrl, cookieJar, {
+        Referer: 'https://drive.google.com/',
+      });
+      if (viewRes && viewRes.response.ok) {
+        const html = await readBoundedText(viewRes.response, 512 * 1024);
+        const found = new Map<string, string>();
+        const fmtMatch = html.match(/["']fmt_stream_map["']\s*[,:]\s*["']([^"']+)["']/i);
+        if (fmtMatch) {
+          parseDriveFmtStreamMap(unescapeDriveJsonStr(fmtMatch[1]), found);
+        }
+        const encMatch = html.match(/["']url_encoded_fmt_stream_map["']\s*[,:]\s*["']([^"']+)["']/i);
+        if (encMatch) {
+          parseDriveUrlEncodedFmtStreamMap(unescapeDriveJsonStr(encMatch[1]), found);
+        }
+        const bestUrl = pickBestDriveStreamUrl(found);
+        if (bestUrl) {
+          const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+          const rawTitle = decodeHtmlEntities((titleMatch ? titleMatch[1] : '').replace(/\s*-\s*Google Drive\s*$/i, '').trim());
+          const fileName = rawTitle ? (rawTitle.toLowerCase().endsWith('.mp4') ? rawTitle : `${rawTitle}.mp4`) : `${fileId}.mp4`;
+          return {
+            ok: true,
+            url: bestUrl,
+            cookieHeader: serializeCookies(cookieJar),
+            contentType: 'video/mp4',
+            fileName,
+            contentLength: null,
+            resolvedAt: Date.now(),
+          };
+        }
+      } else {
+        void viewRes?.response.body?.cancel().catch(() => undefined);
+      }
+    } catch {
+      // ignore fallback error
+    }
+
     return null;
   }
 
@@ -2867,8 +2951,8 @@ async function startServer() {
 
         if (firstCt.includes('text/html')) {
           const html = await readBoundedText(first.response);
-          const lower = html.toLowerCase();
-          if (lower.includes('quota exceeded') || lower.includes('too many users have viewed or downloaded')) {
+          for (const [k, v] of cookieJar.entries()) fallbackCookieJar.set(k, v);
+          if (isRealDriveQuotaHtml(html)) {
             sawQuota = true;
             break;
           }
@@ -2879,6 +2963,7 @@ async function startServer() {
               : confirmUrl;
             const second = await followGoogleDriveRequest(finalConfirmUrl, cookieJar);
             if (!second) continue;
+            for (const [k, v] of cookieJar.entries()) fallbackCookieJar.set(k, v);
             if (second.finalUrl.includes('accounts.google.com')) {
               sawPrivateRedirect = true;
               continue;
@@ -2899,11 +2984,21 @@ async function startServer() {
               driveSourceCache.set(cacheKey, entry);
               return { ok: true, ...entry };
             }
-            void second.response.body?.cancel().catch(() => undefined);
+            if (secondCt.includes('text/html')) {
+              const secondHtml = await readBoundedText(second.response);
+              if (isRealDriveQuotaHtml(secondHtml)) {
+                sawQuota = true;
+                break;
+              }
+              if (isRealDrivePrivateHtml(secondHtml)) {
+                sawPrivateHtml = true;
+              }
+            } else {
+              void second.response.body?.cancel().catch(() => undefined);
+            }
           } else if (isRealDrivePrivateHtml(html)) {
             sawPrivateHtml = true;
           }
-          for (const [k, v] of cookieJar.entries()) fallbackCookieJar.set(k, v);
         } else {
           void first.response.body?.cancel().catch(() => undefined);
         }
@@ -2912,14 +3007,12 @@ async function startServer() {
       }
     }
 
-    // Fallback: Google Drive's get_video_info endpoint returns direct playable googlevideo.com streams
-    // for many public Drive videos even when the download endpoint triggers bot/virus-scan pages.
-    if (!sawQuota) {
-      const viaInfo = await tryResolveDriveViaGetVideoInfo(fileId, rk, fallbackCookieJar);
-      if (viaInfo) {
-        driveSourceCache.set(cacheKey, viaInfo);
-        return viaInfo;
-      }
+    // Always try Google Drive's streaming player (get_video_info + /view) even when the
+    // download endpoint hits quota, since Drive maintains separate quotas for streaming vs download.
+    const viaInfo = await tryResolveDriveViaGetVideoInfo(fileId, rk, fallbackCookieJar);
+    if (viaInfo) {
+      driveSourceCache.set(cacheKey, viaInfo);
+      return viaInfo;
     }
 
     if (sawQuota) {
@@ -2928,7 +3021,7 @@ async function startServer() {
         code: 'quota',
         status: 429,
         message:
-          'Google Drive temporarily hit the download limit for this file. Make a copy in your Google Drive or upload the video file directly.',
+          'Google Drive temporarily hit the download limit for this file. Open it in Drive → ⋮ → Make a copy, share the copy as Anyone with the link, and paste that new link — or upload the video directly.',
       };
     }
     if (sawPrivateRedirect || sawPrivateHtml) {
@@ -2951,7 +3044,10 @@ async function startServer() {
 
   function buildFfmpegHeaderArg(cookieHeader: string, isDrive: boolean): string | null {
     if (!isDrive) return null;
-    const lines = [`User-Agent: ${DRIVE_UA}`];
+    const lines = [
+      `User-Agent: ${DRIVE_UA}`,
+      'Referer: https://drive.google.com/',
+    ];
     if (cookieHeader) {
       const safeCookie = cookieHeader.replace(/[\r\n]/g, '');
       if (safeCookie) lines.push(`Cookie: ${safeCookie}`);
@@ -3483,6 +3579,7 @@ async function startServer() {
 
     const upstreamHeaders: Record<string, string> = {
       'User-Agent': DRIVE_UA,
+      Referer: 'https://drive.google.com/',
       Accept: '*/*',
     };
     if (resolved.cookieHeader) upstreamHeaders.Cookie = resolved.cookieHeader;

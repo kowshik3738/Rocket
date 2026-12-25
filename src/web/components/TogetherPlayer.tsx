@@ -1138,6 +1138,10 @@ export function TogetherPlayer({
                   <p className="text-[11px] text-slate-400 max-w-xs">
                     Tip: In Google Drive tap ⋮ → Manage access → change Restricted to Anyone with the link.
                   </p>
+                ) : errorCode === 'quota' ? (
+                  <p className="text-[11px] text-slate-400 max-w-xs">
+                    Tip: Popular Drive links hit Google&apos;s 24h limit. Making a copy creates a fresh link that plays immediately.
+                  </p>
                 ) : null}
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
                   <button
