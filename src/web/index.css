@@ -64,6 +64,17 @@ body,
   width: 100%;
 }
 
+.rk-app-shell {
+  background-color: var(--rk-bg);
+}
+
+html.rk-inline-video,
+html.rk-inline-video body,
+html.rk-inline-video #root,
+html.rk-inline-video .rk-app-shell {
+  background-color: transparent !important;
+}
+
 /* Hide scrollbars on horizontal rails */
 .no-scrollbar::-webkit-scrollbar {
   display: none;

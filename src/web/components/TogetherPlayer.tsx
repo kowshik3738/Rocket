@@ -19,7 +19,6 @@ import {
   Volume2,
   VolumeX,
   X,
-  Zap,
 } from 'lucide-react';
 import Hls from 'hls.js';
 import { apiUrl } from '../config';
@@ -35,10 +34,17 @@ import {
 } from '../drive-oauth';
 import { getIdTokenOrNull } from '../firebase';
 import {
-  isNativePlayerSupported,
-  openNativePlayer,
-  subscribeNativePlayerEvents,
-  syncNativePlayer,
+  destroyInlinePlayer,
+  isInlineNativePlayerSupported,
+  mountInlinePlayer,
+  NativeInlineTrack,
+  selectInlineAudioTrack,
+  selectInlineSubtitleTrack,
+  setInlinePlayerFullscreen,
+  setInlinePlayerMuted,
+  subscribeNativeInlineEvents,
+  syncInlinePlayer,
+  updateInlinePlayerBounds,
 } from '../native-player';
 import { canCaptureScreen } from '../native-screen-share';
 import { FloatingReaction } from '../together-client';
@@ -298,6 +304,7 @@ export function TogetherPlayer({
   onClearMedia?: () => void;
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
+  const videoBoxRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const screenVideoRef = useRef<HTMLVideoElement>(null);
   const ytHostRef = useRef<HTMLDivElement>(null);
@@ -307,6 +314,7 @@ export function TogetherPlayer({
   const loadedYtVideoIdRef = useRef<string | null>(null);
   const resumeAfterReloadRef = useRef(false);
   const seekBaseRef = useRef(0);
+  const isScrubbingRef = useRef(false);
 
   const [displayTime, setDisplayTime] = useState(room.playback.currentTime);
   const [duration, setDuration] = useState(0);
@@ -339,8 +347,13 @@ export function TogetherPlayer({
   });
   const [hlsFallbackToMse, setHlsFallbackToMse] = useState(false);
   const hlsSessionIdRef = useRef<string | null>(null);
-  const nativePlayerOpenRef = useRef(false);
-  const nativePlayerAvailable = useMemo(() => isNativePlayerSupported(), []);
+  const inlineNativeCapable = useMemo(() => isInlineNativePlayerSupported(), []);
+  const [inlineAudioTracks, setInlineAudioTracks] = useState<NativeInlineTrack[]>([]);
+  const [inlineSubtitleTracks, setInlineSubtitleTracks] = useState<NativeInlineTrack[]>([]);
+  const [inlinePosSec, setInlinePosSec] = useState(0);
+  const inlinePosRef = useRef(0);
+  const [inlineIsPlaying, setInlineIsPlaying] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [mseDisabledForSrc, setMseDisabledForSrc] = useState<string | null>(null);
   const [seekBaseSec, setSeekBaseSec] = useState(0);
   const [streamReloadKey, setStreamReloadKey] = useState(0);
@@ -383,13 +396,19 @@ export function TogetherPlayer({
       room.sourceType === 'local_file' ||
       (room.sourceType === 'drive' && Boolean(driveFileId)));
 
+  const useInlineNative = Boolean(
+    inlineNativeCapable && isHtml5Video && !activeScreenStream && !videoError,
+  );
+
   const canProbeTracks =
-    isHtml5Video && (Boolean(driveFileId) || Boolean(localFilename) || isValidSafeUrl(room.mediaUrl));
+    isHtml5Video &&
+    !inlineNativeCapable &&
+    (Boolean(driveFileId) || Boolean(localFilename) || isValidSafeUrl(room.mediaUrl));
 
   const conf = WATCH_SOURCE_CONFIG[room.sourceType];
 
-  // Wait for Drive/local probe before forcing direct vs remuxed stream so MKV/EAC3 plays seamlessly
-  const isStreamUrlReady = !driveFileId || probeDone || Boolean(videoError);
+  // Wait for Drive/local probe before forcing direct vs remuxed stream (native ExoPlayer skips probe!)
+  const isStreamUrlReady = inlineNativeCapable || !driveFileId || probeDone || Boolean(videoError);
 
   const activeDriveTicket =
     driveFileId && driveTicketState?.fileId === driveFileId ? driveTicketState.ticket : null;
@@ -455,7 +474,8 @@ export function TogetherPlayer({
     }
   }, []);
   const shouldUseHls = Boolean(
-    isRemuxedStream &&
+    !useInlineNative &&
+      isRemuxedStream &&
       isStreamUrlReady &&
       !videoError &&
       !hlsFallbackToMse &&
@@ -465,7 +485,8 @@ export function TogetherPlayer({
   );
   const mseCtor = useMemo(() => getMseConstructor(), []);
   const shouldUseMse = Boolean(
-    isRemuxedStream &&
+    !useInlineNative &&
+      isRemuxedStream &&
       !shouldUseHls &&
       resolvedVideoSrc &&
       !videoError &&
@@ -481,6 +502,7 @@ export function TogetherPlayer({
   };
 
   const getEffectiveVideoTime = () => {
+    if (useInlineNative) return inlinePosRef.current;
     if (!videoRef.current) return displayTime;
     const raw = Number.isFinite(videoRef.current.currentTime) ? videoRef.current.currentTime : 0;
     return isRemuxedStream ? seekBaseRef.current + raw : raw;
@@ -500,6 +522,11 @@ export function TogetherPlayer({
     setAudioTracks([]);
     setSubtitleTracks([]);
     setNativeAudioTracks([]);
+    setInlineAudioTracks([]);
+    setInlineSubtitleTracks([]);
+    setInlinePosSec(0);
+    inlinePosRef.current = 0;
+    setInlineIsPlaying(false);
     setSelectedAudioIndex(0);
     setUseServerStream(false);
     setForceTranscode(false);
@@ -519,38 +546,190 @@ export function TogetherPlayer({
     streamAutoRetryRef.current = 0;
   }, [room.mediaUrl, room.sourceType]);
 
-  // Subscribe to native Android ExoPlayer sync events when open
+  // Toggle WebView transparency class only while inline native ExoPlayer is mounted
   useEffect(() => {
-    if (!nativePlayerAvailable) return;
-    return subscribeNativePlayerEvents((ev) => {
-      if (ev.type === 'closed') {
-        nativePlayerOpenRef.current = false;
-        if (ev.currentTimeSec > 0) {
-          setDisplayTime(ev.currentTimeSec);
+    if (!useInlineNative) return;
+    document.documentElement.classList.add('rk-inline-video');
+    return () => {
+      document.documentElement.classList.remove('rk-inline-video');
+    };
+  }, [useInlineNative]);
+
+  // Reset native fullscreen on unmount
+  useEffect(() => {
+    if (!inlineNativeCapable) return;
+    return () => {
+      setInlinePlayerFullscreen(false);
+      destroyInlinePlayer();
+      document.documentElement.classList.remove('rk-inline-video');
+    };
+  }, [inlineNativeCapable]);
+
+  // Subscribe to inline native ExoPlayer state, tracks, and error events
+  useEffect(() => {
+    if (!inlineNativeCapable) return;
+    return subscribeNativeInlineEvents((ev) => {
+      if (ev.type === 'state') {
+        inlinePosRef.current = ev.positionSec;
+        setInlineIsPlaying(ev.isPlaying);
+        setIsBuffering(ev.isBuffering);
+        if (!isScrubbingRef.current) {
+          setInlinePosSec(ev.positionSec);
+          setDisplayTime(ev.positionSec);
         }
-        return;
-      }
-      if (ev.type === 'error') {
-        nativePlayerOpenRef.current = false;
-        return;
-      }
-      if (!canControl) return;
-      if (ev.type === 'play') {
-        onSendPlayback('play', { currentTime: ev.currentTimeSec });
-      } else if (ev.type === 'pause') {
-        onSendPlayback('pause', { currentTime: ev.currentTimeSec });
-      } else if (ev.type === 'seek') {
-        onSendPlayback('seek', { currentTime: ev.currentTimeSec });
-      } else if (ev.type === 'rate') {
-        onSendPlayback('rate', { playbackRate: ev.playbackRate });
+        if (ev.durationSec > 0) {
+          setDuration(ev.durationSec);
+        }
+        // Gentle room clock drift correction while playing
+        if (isPlayingRef.current && ev.isPlaying && !isScrubbingRef.current && !isRemoteSyncRef.current) {
+          const expected = getExpectedTime();
+          if (Math.abs(ev.positionSec - expected) > 2.2) {
+            syncInlinePlayer({
+              isPlaying: true,
+              currentTimeSec: expected,
+              playbackRate: room.playback.playbackRate,
+              forceSeek: true,
+            });
+          }
+        }
+      } else if (ev.type === 'tracks') {
+        setInlineAudioTracks(ev.audioTracks);
+        setInlineSubtitleTracks(ev.subtitleTracks);
+        const selAudio = ev.audioTracks.find((t) => t.selected);
+        if (selAudio) {
+          setSelectedAudioIndex(selAudio.groupIndex * 100 + selAudio.trackIndex);
+        }
+      } else if (ev.type === 'ended') {
+        setIsBuffering(false);
+        setInlineIsPlaying(false);
+        if (canControl && isPlayingRef.current) {
+          onSendPlayback('pause', { currentTime: ev.durationSec || ev.positionSec });
+        }
+      } else if (ev.type === 'error') {
+        setIsBuffering(false);
+        if (ev.httpStatus === 401) {
+          invalidateDriveToken();
+          setErrorCode('drive_auth_expired');
+        } else if (ev.httpStatus === 403) {
+          setErrorCode('private');
+        } else if (ev.httpStatus === 429) {
+          setErrorCode('quota');
+        } else {
+          setErrorCode('unavailable');
+        }
+        setVideoError(ev.error);
+        destroyInlinePlayer();
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nativePlayerAvailable, canControl]);
+  }, [inlineNativeCapable, canControl, room.playback.playbackRate, room.playback.currentTime, room.playback.updatedAt, room.playback.isPlaying, serverOffsetMs]);
 
-  // Short-segment HLS live transcode stream (2s chunks via hls.js on Chrome/Android, native HLS on Safari)
+  // Mount & stream directly in inline native ExoPlayer on Android APK (no server hop, no "Fast Player" button)
+  const driveTokenForMount = driveFileId && driveAuth.connected ? getDriveAccessToken() : null;
   useEffect(() => {
-    if (!shouldUseHls || nativePlayerOpenRef.current) return;
+    if (!useInlineNative) {
+      if (inlineNativeCapable) {
+        destroyInlinePlayer();
+      }
+      return;
+    }
+
+    let targetUrl = '';
+    let authToken: string | null = null;
+    if (driveFileId) {
+      if (driveTokenForMount) {
+        targetUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true`;
+        authToken = driveTokenForMount;
+      } else {
+        const params = new URLSearchParams();
+        if (room.mediaUrl && /^https?:\/\//i.test(room.mediaUrl.trim())) {
+          params.set('url', room.mediaUrl.trim());
+        }
+        const qs = params.toString();
+        targetUrl = apiUrl(`/api/together/drive-stream/${driveFileId}${qs ? `?${qs}` : ''}`);
+      }
+    } else if (room.mediaUrl) {
+      targetUrl = room.mediaUrl.startsWith('/') ? apiUrl(room.mediaUrl) : room.mediaUrl;
+    }
+    if (!targetUrl) return;
+
+    setIsBuffering(true);
+    setProbeLoading(false);
+    setProbeDone(true);
+    const startSec = getExpectedTime();
+    inlinePosRef.current = startSec;
+    setDisplayTime(startSec);
+    mountInlinePlayer({
+      url: targetUrl,
+      authToken,
+      startSec,
+      isPlaying: isPlayingRef.current,
+      playbackRate: room.playback.playbackRate,
+    });
+    setInlinePlayerMuted(muted);
+
+    const syncRect = () => {
+      const box = videoBoxRef.current;
+      if (!box) return;
+      const r = box.getBoundingClientRect();
+      updateInlinePlayerBounds({
+        left: r.left,
+        top: r.top,
+        width: r.width,
+        height: r.height,
+        visible: openMenu === 'none' || r.height > 0,
+      });
+    };
+    syncRect();
+    const raf = window.requestAnimationFrame(syncRect);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncRect) : null;
+    if (ro && videoBoxRef.current) ro.observe(videoBoxRef.current);
+    window.addEventListener('resize', syncRect);
+    window.addEventListener('scroll', syncRect, true);
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener('resize', syncRect);
+      window.removeEventListener('scroll', syncRect, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    useInlineNative,
+    inlineNativeCapable,
+    driveFileId,
+    driveTokenForMount,
+    room.mediaUrl,
+    streamReloadKey,
+  ]);
+
+  // Keep inline native ExoPlayer bounds pinned accurately on fullscreen or layout shifts
+  useEffect(() => {
+    if (!useInlineNative) return;
+    const syncRect = () => {
+      const box = videoBoxRef.current;
+      if (!box) return;
+      const r = box.getBoundingClientRect();
+      updateInlinePlayerBounds({
+        left: r.left,
+        top: r.top,
+        width: r.width,
+        height: r.height,
+        visible: true,
+      });
+    };
+    syncRect();
+    const t1 = window.setTimeout(syncRect, 120);
+    const t2 = window.setTimeout(syncRect, 350);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [useInlineNative, isNativeFullscreen]);
+
+  // Short-segment HLS live transcode stream (2s chunks via hls.js on Chrome/web, native HLS on Safari)
+  useEffect(() => {
+    if (!shouldUseHls || useInlineNative) return;
     const videoEl = videoRef.current;
     if (!videoEl) return;
 
@@ -622,7 +801,7 @@ export function TogetherPlayer({
         }
         setIsBuffering(false);
         setErrorCode(data?.errorCode || 'unavailable');
-        setVideoError(data?.error || 'Could not start the video stream. Tap Retry or try Fast Player.');
+        setVideoError(data?.error || 'Could not start the video stream. Tap Retry.');
         return;
       }
 
@@ -1525,12 +1704,23 @@ export function TogetherPlayer({
       return;
     }
 
-    if (nativePlayerOpenRef.current) {
-      syncNativePlayer({
+    if (useInlineNative) {
+      isRemoteSyncRef.current = true;
+      const localTime = inlinePosRef.current;
+      const forceSeek = Math.abs(localTime - targetTime) > 1.8;
+      if (forceSeek) {
+        inlinePosRef.current = targetTime;
+        setInlinePosSec(targetTime);
+      }
+      syncInlinePlayer({
         isPlaying: room.playback.isPlaying,
         currentTimeSec: targetTime,
         playbackRate: room.playback.playbackRate,
+        forceSeek,
       });
+      window.setTimeout(() => {
+        isRemoteSyncRef.current = false;
+      }, 450);
       return;
     }
 
@@ -1560,6 +1750,7 @@ export function TogetherPlayer({
     room.playback.updatedAt,
     ytReady,
     isHtml5Video,
+    useInlineNative,
     resolvedVideoSrc,
     shouldUseHls,
   ]);
@@ -1581,6 +1772,8 @@ export function TogetherPlayer({
             isRemoteSyncRef.current = false;
           }, 400);
         }
+      } else if (useInlineNative) {
+        currentSec = isScrubbingRef.current ? displayTime : inlinePosRef.current;
       } else if (videoRef.current && isHtml5Video) {
         const v = videoRef.current;
         currentSec = getEffectiveVideoTime();
@@ -1618,6 +1811,7 @@ export function TogetherPlayer({
     ytReady,
     isHtml5Video,
     isRemuxedStream,
+    useInlineNative,
     serverOffsetMs,
     subtitleCues,
     activeSubtitleKey,
@@ -1630,10 +1824,19 @@ export function TogetherPlayer({
     const current =
       ytPlayerRef.current && ytReady
         ? ytPlayerRef.current.getCurrentTime()
-        : videoRef.current && isHtml5Video
-          ? getEffectiveVideoTime()
-          : displayTime;
-    if (willPlay && videoRef.current && isHtml5Video) {
+        : useInlineNative
+          ? inlinePosRef.current
+          : videoRef.current && isHtml5Video
+            ? getEffectiveVideoTime()
+            : displayTime;
+    if (useInlineNative) {
+      syncInlinePlayer({
+        isPlaying: willPlay,
+        currentTimeSec: current,
+        playbackRate: room.playback.playbackRate,
+        forceSeek: false,
+      });
+    } else if (willPlay && videoRef.current && isHtml5Video) {
       safePlayVideo(videoRef.current, true);
     }
     onSendPlayback(willPlay ? 'play' : 'pause', { currentTime: current });
@@ -1641,14 +1844,31 @@ export function TogetherPlayer({
 
   const handleSeekBy = (deltaSec: number) => {
     if (!canControl) return;
-    const next = Math.max(0, Math.min(duration > 0 ? duration : 86400, displayTime + deltaSec));
-    if (isHtml5Video) seekHtml5To(next, room.playback.isPlaying);
+    const base = useInlineNative ? inlinePosRef.current : displayTime;
+    const next = Math.max(0, Math.min(duration > 0 ? duration : 86400, base + deltaSec));
+    if (useInlineNative) {
+      inlinePosRef.current = next;
+      setInlinePosSec(next);
+      setDisplayTime(next);
+      syncInlinePlayer({
+        isPlaying: room.playback.isPlaying,
+        currentTimeSec: next,
+        playbackRate: room.playback.playbackRate,
+        forceSeek: true,
+      });
+    } else if (isHtml5Video) {
+      seekHtml5To(next, room.playback.isPlaying);
+    }
     onSendPlayback('seek', { currentTime: next });
   };
 
   const handleScrub = (nextSec: number) => {
     if (!canControl) return;
+    isScrubbingRef.current = true;
     setDisplayTime(nextSec);
+    if (useInlineNative) {
+      return;
+    }
     const v = videoRef.current;
     if (isHtml5Video && v && (!isRemuxedStream || isTimeBufferedLocally(v, nextSec))) {
       try {
@@ -1661,13 +1881,27 @@ export function TogetherPlayer({
 
   const handleScrubCommit = (nextSec: number) => {
     if (!canControl) return;
-    if (isHtml5Video) seekHtml5To(nextSec, room.playback.isPlaying);
+    isScrubbingRef.current = false;
+    if (useInlineNative) {
+      inlinePosRef.current = nextSec;
+      setInlinePosSec(nextSec);
+      setDisplayTime(nextSec);
+      syncInlinePlayer({
+        isPlaying: room.playback.isPlaying,
+        currentTimeSec: nextSec,
+        playbackRate: room.playback.playbackRate,
+        forceSeek: true,
+      });
+    } else if (isHtml5Video) {
+      seekHtml5To(nextSec, room.playback.isPlaying);
+    }
     onSendPlayback('seek', { currentTime: nextSec });
   };
 
   const handleToggleMute = () => {
     const next = !muted;
     setMuted(next);
+    if (useInlineNative) setInlinePlayerMuted(next);
     if (videoRef.current) videoRef.current.muted = next;
     if (screenVideoRef.current) screenVideoRef.current.muted = next;
     if (ytPlayerRef.current && ytReady) {
@@ -1677,6 +1911,12 @@ export function TogetherPlayer({
   };
 
   const handleFullscreen = () => {
+    if (useInlineNative) {
+      const next = !isNativeFullscreen;
+      setIsNativeFullscreen(next);
+      setInlinePlayerFullscreen(next);
+      return;
+    }
     const el = stageRef.current;
     if (!el) return;
     if (document.fullscreenElement) {
@@ -1690,6 +1930,14 @@ export function TogetherPlayer({
     if (!canControl) return;
     const idx = SPEED_OPTIONS.indexOf(room.playback.playbackRate);
     const nextRate = SPEED_OPTIONS[(idx + 1) % SPEED_OPTIONS.length];
+    if (useInlineNative) {
+      syncInlinePlayer({
+        isPlaying: room.playback.isPlaying,
+        currentTimeSec: inlinePosRef.current,
+        playbackRate: nextRate,
+        forceSeek: false,
+      });
+    }
     onSendPlayback('rate', { playbackRate: nextRate });
   };
 
@@ -1710,41 +1958,6 @@ export function TogetherPlayer({
     setStreamQuality(next);
     setIsBuffering(true);
     setStreamReloadKey((k) => k + 1);
-  };
-
-  const handleLaunchNativePlayer = () => {
-    if (!nativePlayerAvailable) return;
-    const startSec = getEffectiveVideoTime();
-    let targetUrl = '';
-    let authToken: string | null = null;
-    if (driveFileId) {
-      const token = getDriveAccessToken();
-      if (token) {
-        // Stream DIRECTLY from Google Drive with hardware decoding (zero Cloud Run hop!)
-        targetUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true`;
-        authToken = token;
-      } else {
-        targetUrl = apiUrl(`/api/together/drive-stream/${driveFileId}`);
-      }
-    } else if (room.mediaUrl) {
-      targetUrl = room.mediaUrl.startsWith('/') ? apiUrl(room.mediaUrl) : room.mediaUrl;
-    }
-    if (!targetUrl) return;
-    if (videoRef.current && !videoRef.current.paused) {
-      videoRef.current.pause();
-    }
-    const opened = openNativePlayer({
-      url: targetUrl,
-      title: fileNameHint || 'Rocket Player',
-      authToken,
-      startSec,
-      isPlaying: room.playback.isPlaying,
-      playbackRate: room.playback.playbackRate,
-      canControl,
-    });
-    if (opened) {
-      nativePlayerOpenRef.current = true;
-    }
   };
 
   const handleSelectAudioTrack = (trackIndex: number) => {
@@ -1774,12 +1987,28 @@ export function TogetherPlayer({
     setStreamReloadKey((k) => k + 1);
   };
 
+  const handleSelectInlineAudio = (track: NativeInlineTrack) => {
+    setOpenMenu('none');
+    selectInlineAudioTrack(track.groupIndex, track.trackIndex);
+    setSelectedAudioIndex(track.groupIndex * 100 + track.trackIndex);
+  };
+
+  const handleSelectInlineSubtitle = (track: NativeInlineTrack) => {
+    setSubtitleError(null);
+    setSubtitleCues([]);
+    setActiveCueText('');
+    setActiveSubtitleKey(`native:${track.groupIndex}:${track.trackIndex}`);
+    selectInlineSubtitleTrack(track.groupIndex, track.trackIndex);
+    setOpenMenu('none');
+  };
+
   const handleSelectSubtitle = async (key: string) => {
     setSubtitleError(null);
     if (key === 'off') {
       setActiveSubtitleKey('off');
       setSubtitleCues([]);
       setActiveCueText('');
+      if (useInlineNative) selectInlineSubtitleTrack(-1, -1);
       setOpenMenu('none');
       return;
     }
@@ -1844,6 +2073,7 @@ export function TogetherPlayer({
       const id = `local-${Date.now()}`;
       const label = file.name.replace(/\.(srt|vtt)$/i, '').slice(0, 48) || 'Custom Subtitles';
       setCustomSubtitles((prev) => [{ id, label, cues }, ...prev.slice(0, 5)]);
+      if (useInlineNative) selectInlineSubtitleTrack(-1, -1);
       setActiveSubtitleKey(`custom:${id}`);
       setSubtitleCues(cues);
       setOpenMenu('none');
@@ -1897,14 +2127,33 @@ export function TogetherPlayer({
     }
   };
 
-  const totalAudioChoices = audioTracks.length > 0 ? audioTracks.length : nativeAudioTracks.length;
-  const subtitlesActive = activeSubtitleKey !== 'off' && subtitleCues.length > 0;
+  const totalAudioChoices = useInlineNative
+    ? inlineAudioTracks.length
+    : audioTracks.length > 0
+      ? audioTracks.length
+      : nativeAudioTracks.length;
+  const subtitlesActive =
+    activeSubtitleKey !== 'off' &&
+    (activeSubtitleKey.startsWith('native:') || subtitleCues.length > 0);
   const showLangSubControls = !activeScreenStream && isHtml5Video && hasMedia && !videoError;
+  const shownTime = useInlineNative && !isScrubbingRef.current ? inlinePosSec : displayTime;
 
   return (
-    <div ref={stageRef} className="w-full shrink-0 bg-[#07080F] flex flex-col">
+    <div
+      ref={stageRef}
+      className={
+        isNativeFullscreen && useInlineNative
+          ? 'fixed inset-0 z-50 bg-transparent flex flex-col'
+          : `w-full shrink-0 flex flex-col ${useInlineNative ? 'bg-transparent' : 'bg-[#07080F]'}`
+      }
+    >
       {/* Video Stage */}
-      <div className="relative aspect-video w-full bg-[#07080F] flex items-center justify-center overflow-hidden">
+      <div
+        ref={videoBoxRef}
+        className={`relative flex items-center justify-center overflow-hidden ${
+          isNativeFullscreen && useInlineNative ? 'flex-1 w-full bg-transparent' : 'aspect-video w-full'
+        } ${useInlineNative ? 'bg-transparent' : 'bg-[#07080F]'}`}
+      >
         {/* Hidden custom subtitle file picker */}
         <input
           ref={subFileInputRef}
@@ -1956,7 +2205,18 @@ export function TogetherPlayer({
           </div>
         ) : isHtml5Video ? (
           <>
-            {(resolvedVideoSrc || shouldUseHls) && !videoError ? (
+            {useInlineNative ? (
+              <div
+                className="w-full h-full bg-transparent cursor-pointer"
+                onClick={() => {
+                  if (openMenu !== 'none') {
+                    setOpenMenu('none');
+                    return;
+                  }
+                  handleTogglePlay();
+                }}
+              />
+            ) : (resolvedVideoSrc || shouldUseHls) && !videoError ? (
               <video
                 key={isRemuxedStream && !shouldUseHls ? `${resolvedVideoSrc}` : room.mediaUrl}
                 ref={videoRef}
@@ -2137,16 +2397,6 @@ export function TogetherPlayer({
 
             {/* Crisp Top-Right Overlay Actions */}
             <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
-              {nativePlayerAvailable && isHtml5Video && !videoError ? (
-                <button
-                  type="button"
-                  onClick={handleLaunchNativePlayer}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#7052FF]/90 hover:bg-[#7052FF] border border-white/20 text-white text-[10px] font-bold shadow cursor-pointer backdrop-blur-sm whitespace-nowrap"
-                  title="Open hardware-accelerated direct player (zero server lag)"
-                >
-                  <Zap size={11} /> Fast Player
-                </button>
-              ) : null}
               {canScreenShare && !localScreenStream && !videoError ? (
                 <button
                   type="button"
@@ -2247,15 +2497,6 @@ export function TogetherPlayer({
                     >
                       {driveConnecting ? <Loader2 size={13} className="animate-spin text-slate-700" /> : <GoogleLogoMark size={14} />}
                       {driveAuth.connected ? 'Switch Google Account' : 'Connect Google Drive'}
-                    </button>
-                  ) : null}
-                  {nativePlayerAvailable && isHtml5Video ? (
-                    <button
-                      type="button"
-                      onClick={handleLaunchNativePlayer}
-                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-bold text-white bg-[#7052FF] cursor-pointer"
-                    >
-                      <Zap size={12} /> Open Fast Player
                     </button>
                   ) : null}
                   <button
@@ -2388,7 +2629,21 @@ export function TogetherPlayer({
 
               <div className="overflow-y-auto p-1.5 space-y-1 text-xs">
                 {openMenu === 'audio' ? (
-                  audioTracks.length > 0 ? (
+                  useInlineNative && inlineAudioTracks.length > 0 ? (
+                    inlineAudioTracks.map((track) => (
+                      <button
+                        key={`${track.groupIndex}:${track.trackIndex}`}
+                        type="button"
+                        onClick={() => handleSelectInlineAudio(track)}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer ${
+                          track.selected ? 'bg-[#7052FF]/30 text-white' : 'hover:bg-white/10 text-slate-200'
+                        }`}
+                      >
+                        <span className="truncate font-semibold">{track.label}</span>
+                        {track.selected ? <Check size={13} className="shrink-0 text-[#A78BFA]" /> : null}
+                      </button>
+                    ))
+                  ) : audioTracks.length > 0 ? (
                     audioTracks.map((track) => {
                       const active = selectedAudioIndex === track.audioIndex;
                       return (
@@ -2446,27 +2701,45 @@ export function TogetherPlayer({
                       ) : null}
                     </button>
 
-                    {subtitleTracks.map((track) => {
-                      const key = `embedded:${track.subIndex}`;
-                      const active = activeSubtitleKey === key;
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          disabled={!track.isTextBased}
-                          onClick={() => void handleSelectSubtitle(key)}
-                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                            active ? 'bg-[#7052FF]/30 text-white' : 'hover:bg-white/10 text-slate-200'
-                          }`}
-                        >
-                          <span className="truncate font-semibold">
-                            {track.label}
-                            {!track.isTextBased ? ' (Image-only)' : ''}
-                          </span>
-                          {active ? <Check size={13} className="shrink-0 text-[#A78BFA]" /> : null}
-                        </button>
-                      );
-                    })}
+                    {useInlineNative
+                      ? inlineSubtitleTracks.map((track) => (
+                          <button
+                            key={`native:${track.groupIndex}:${track.trackIndex}`}
+                            type="button"
+                            onClick={() => handleSelectInlineSubtitle(track)}
+                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer ${
+                              track.selected && activeSubtitleKey !== 'off'
+                                ? 'bg-[#7052FF]/30 text-white'
+                                : 'hover:bg-white/10 text-slate-200'
+                            }`}
+                          >
+                            <span className="truncate font-semibold">{track.label}</span>
+                            {track.selected && activeSubtitleKey !== 'off' ? (
+                              <Check size={13} className="shrink-0 text-[#A78BFA]" />
+                            ) : null}
+                          </button>
+                        ))
+                      : subtitleTracks.map((track) => {
+                          const key = `embedded:${track.subIndex}`;
+                          const active = activeSubtitleKey === key;
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              disabled={!track.isTextBased}
+                              onClick={() => void handleSelectSubtitle(key)}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                                active ? 'bg-[#7052FF]/30 text-white' : 'hover:bg-white/10 text-slate-200'
+                              }`}
+                            >
+                              <span className="truncate font-semibold">
+                                {track.label}
+                                {!track.isTextBased ? ' (Image-only)' : ''}
+                              </span>
+                              {active ? <Check size={13} className="shrink-0 text-[#A78BFA]" /> : null}
+                            </button>
+                          );
+                        })}
 
                     {customSubtitles.map((entry) => {
                       const key = `custom:${entry.id}`;
@@ -2544,23 +2817,29 @@ export function TogetherPlayer({
 
       {/* Unified Synchronized Control Bar — crisp single-row mobile layout */}
       <div
-        className="px-2.5 py-2 border-b space-y-1.5"
-        style={{
-          backgroundColor: 'var(--rk-surface)',
-          borderColor: 'var(--rk-border-subtle)',
-        }}
+        className={`px-2.5 py-2 border-b space-y-1.5 ${
+          isNativeFullscreen && useInlineNative ? 'bg-[#080A11]/88 backdrop-blur-md border-white/10' : ''
+        }`}
+        style={
+          isNativeFullscreen && useInlineNative
+            ? undefined
+            : {
+                backgroundColor: 'var(--rk-surface)',
+                borderColor: 'var(--rk-border-subtle)',
+              }
+        }
       >
         {/* Seek Scrubber for YouTube & HTML5 Video */}
         {!activeScreenStream && (isHtml5Video || ytId) && duration > 0 ? (
           <div className="flex items-center gap-2">
             <span className="text-[10px] font-mono tabular-nums shrink-0" style={{ color: 'var(--rk-text-secondary)' }}>
-              {formatPlaybackTime(displayTime)}
+              {formatPlaybackTime(shownTime)}
             </span>
             <input
               type="range"
               min={0}
               max={Math.floor(duration)}
-              value={Math.min(Math.floor(displayTime), Math.floor(duration))}
+              value={Math.min(Math.floor(shownTime), Math.floor(duration))}
               disabled={!canControl}
               onChange={(e) => handleScrub(Number(e.target.value))}
               onMouseUp={(e) => handleScrubCommit(Number((e.target as HTMLInputElement).value))}

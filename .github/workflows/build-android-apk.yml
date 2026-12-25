@@ -201,12 +201,6 @@ jobs:
               '        <service\n            android:name="kowshik.rocket.RocketScreenShareService"\n            android:exported="false"\n            android:foregroundServiceType="mediaProjection" />\n    </application>'
             );
           }
-          if (!xml.includes('kowshik.rocket.RocketPlayerActivity')) {
-            xml = xml.replace(
-              '</application>',
-              '        <activity\n            android:name="kowshik.rocket.RocketPlayerActivity"\n            android:exported="false"\n            android:theme="@style/Theme.AppCompat.NoActionBar"\n            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard"\n            android:launchMode="singleTop"\n            android:supportsPictureInPicture="true" />\n    </application>'
-            );
-          }
           if (xml.includes('android:windowSoftInputMode=')) {
             xml = xml.replace(/android:windowSoftInputMode="[^"]*"/, 'android:windowSoftInputMode="adjustResize"');
           } else {
@@ -1603,6 +1597,7 @@ jobs:
               private volatile boolean launchingScreenPrompt = false;
               private volatile boolean callPipActive = false;
               private volatile boolean callPipIsVideo = false;
+              private RocketInlinePlayer inlinePlayer;
 
               public static MainActivity getActiveInstance() {
                   return activeInstance;
@@ -1667,6 +1662,12 @@ jobs:
 
               @Override
               public void onDestroy() {
+                  if (inlinePlayer != null) {
+                      try {
+                          inlinePlayer.destroy();
+                      } catch (Throwable ignored) {}
+                      inlinePlayer = null;
+                  }
                   if (isFinishing()) {
                       RocketAudioRouter.exitCallMode(this);
                   }
@@ -1753,18 +1754,16 @@ jobs:
                   evalJs("window.__rocketOnNativeScreenError && window.__rocketOnNativeScreenError(" + safe + ");");
               }
 
-              public void notifyNativePlayerEvent(String type, long positionMs, boolean isPlaying, float playbackRate, String errorMsg) {
-                  try {
-                      JSONObject obj = new JSONObject();
-                      obj.put("type", type != null ? type : "closed");
-                      obj.put("positionMs", Math.max(0L, positionMs));
-                      obj.put("isPlaying", isPlaying);
-                      obj.put("playbackRate", playbackRate > 0f ? playbackRate : 1.0f);
-                      if (errorMsg != null && !errorMsg.isEmpty()) {
-                          obj.put("error", errorMsg);
-                      }
-                      evalJs("window.dispatchEvent(new CustomEvent('rocket-native-player-event',{detail:" + obj.toString() + "}));");
-                  } catch (Throwable ignored) {}
+              public void notifyInlinePlayerEvent(JSONObject payload) {
+                  if (payload == null) return;
+                  evalJs("window.dispatchEvent(new CustomEvent('rocket-inline-player-event',{detail:" + payload.toString() + "}));");
+              }
+
+              private RocketInlinePlayer ensureInlinePlayer() {
+                  if (inlinePlayer == null) {
+                      inlinePlayer = new RocketInlinePlayer(this);
+                  }
+                  return inlinePlayer;
               }
 
               private void evalJs(String js) {
@@ -1937,82 +1936,147 @@ jobs:
 
               public class RocketNativePlayerBridge {
                   @JavascriptInterface
-                  public boolean isSupported() {
+                  public boolean isInlineSupported() {
                       return true;
                   }
 
                   @JavascriptInterface
-                  public void openPlayer(
+                  public void mountInline(
                       String url,
-                      String title,
                       String authToken,
                       long startMs,
                       boolean isPlaying,
-                      double playbackRate,
-                      boolean canControl
+                      double playbackRate
                   ) {
                       if (url == null || url.trim().isEmpty()) return;
+                      final String safeUrl = url.trim();
+                      final String safeToken = authToken != null ? authToken : "";
+                      final long safeStart = Math.max(0L, startMs);
+                      final float safeRate = (float) (playbackRate > 0 ? playbackRate : 1.0);
                       runOnUiThread(() -> {
                           try {
-                              RocketPlayerActivity.launch(
-                                  MainActivity.this,
-                                  url.trim(),
-                                  title != null ? title : "Rocket Player",
-                                  authToken != null ? authToken : "",
-                                  Math.max(0L, startMs),
+                              if (isFinishing() || isDestroyed() || getBridge() == null || getBridge().getWebView() == null) return;
+                              ensureInlinePlayer().mount(
+                                  getBridge().getWebView(),
+                                  safeUrl,
+                                  safeToken,
+                                  safeStart,
                                   isPlaying,
-                                  (float) (playbackRate > 0 ? playbackRate : 1.0),
-                                  canControl
+                                  safeRate
                               );
                           } catch (Throwable err) {
-                              notifyNativePlayerEvent("error", 0L, false, 1.0f, "Could not launch native player.");
+                              try {
+                                  JSONObject obj = new JSONObject();
+                                  obj.put("type", "error");
+                                  obj.put("error", "Could not start native video player.");
+                                  notifyInlinePlayerEvent(obj);
+                              } catch (Throwable ignored) {}
                           }
                       });
                   }
 
                   @JavascriptInterface
-                  public void syncState(boolean isPlaying, long currentMs, double playbackRate) {
-                      RocketPlayerActivity.syncFromRoom(
-                          isPlaying,
-                          Math.max(0L, currentMs),
-                          (float) (playbackRate > 0 ? playbackRate : 1.0)
-                      );
+                  public void updateBounds(int x, int y, int width, int height, boolean visible) {
+                      runOnUiThread(() -> {
+                          if (inlinePlayer == null || getBridge() == null || getBridge().getWebView() == null) return;
+                          inlinePlayer.updateBounds(getBridge().getWebView(), x, y, width, height, visible);
+                      });
                   }
 
                   @JavascriptInterface
-                  public void closePlayer() {
-                      RocketPlayerActivity.closeActive();
+                  public void syncInline(boolean isPlaying, long currentMs, double playbackRate, boolean forceSeek) {
+                      final long safePos = Math.max(0L, currentMs);
+                      final float safeRate = (float) (playbackRate > 0 ? playbackRate : 1.0);
+                      runOnUiThread(() -> {
+                          if (inlinePlayer == null) return;
+                          inlinePlayer.sync(isPlaying, safePos, safeRate, forceSeek);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void selectAudioTrack(int groupIndex, int trackIndex) {
+                      runOnUiThread(() -> {
+                          if (inlinePlayer == null) return;
+                          inlinePlayer.selectAudioTrack(groupIndex, trackIndex);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void selectSubtitleTrack(int groupIndex, int trackIndex) {
+                      runOnUiThread(() -> {
+                          if (inlinePlayer == null) return;
+                          inlinePlayer.selectSubtitleTrack(groupIndex, trackIndex);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void setMuted(boolean muted) {
+                      runOnUiThread(() -> {
+                          if (inlinePlayer == null) return;
+                          inlinePlayer.setMuted(muted);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void setFullscreen(boolean fullscreen) {
+                      runOnUiThread(() -> {
+                          if (inlinePlayer == null) return;
+                          inlinePlayer.setFullscreen(fullscreen);
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void destroyInline() {
+                      runOnUiThread(() -> {
+                          if (inlinePlayer != null) {
+                              inlinePlayer.destroy();
+                          }
+                      });
                   }
               }
           }
           `
           );
 
+          const layoutDir = 'android/app/src/main/res/layout';
+          fs.mkdirSync(layoutDir, { recursive: true });
           fs.writeFileSync(
-            path.join(dir, 'RocketPlayerActivity.java'),
+            path.join(layoutDir, 'rocket_inline_player.xml'),
+          `<?xml version="1.0" encoding="utf-8"?>
+          <androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:id="@+id/rocket_inline_player_view"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#07080F"
+              app:surface_type="texture_view"
+              app:use_controller="false"
+              app:resize_mode="fit"
+              app:keep_content_on_player_reset="false"
+              app:shutter_background_color="#07080F" />
+          `
+          );
+
+          fs.writeFileSync(
+            path.join(dir, 'RocketInlinePlayer.java'),
           `package kowshik.rocket;
 
-          import android.app.AlertDialog;
-          import android.content.Context;
-          import android.content.Intent;
           import android.content.pm.ActivityInfo;
-          import android.content.res.Configuration;
           import android.graphics.Color;
           import android.net.Uri;
-          import android.os.Bundle;
-          import android.util.TypedValue;
-          import android.view.Gravity;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.LayoutInflater;
           import android.view.View;
           import android.view.ViewGroup;
+          import android.view.ViewParent;
           import android.view.WindowManager;
+          import android.webkit.WebView;
           import android.widget.FrameLayout;
-          import android.widget.LinearLayout;
-          import android.widget.TextView;
-          import android.widget.Toast;
-          import androidx.appcompat.app.AppCompatActivity;
           import androidx.core.view.WindowCompat;
           import androidx.core.view.WindowInsetsCompat;
           import androidx.core.view.WindowInsetsControllerCompat;
+          import androidx.media3.common.AudioAttributes;
           import androidx.media3.common.C;
           import androidx.media3.common.Format;
           import androidx.media3.common.MediaItem;
@@ -2023,378 +2087,470 @@ jobs:
           import androidx.media3.common.Tracks;
           import androidx.media3.datasource.DefaultDataSource;
           import androidx.media3.datasource.DefaultHttpDataSource;
+          import androidx.media3.datasource.HttpDataSource;
           import androidx.media3.exoplayer.DefaultLoadControl;
           import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.exoplayer.SeekParameters;
           import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
           import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
           import androidx.media3.ui.PlayerView;
-          import java.util.ArrayList;
           import java.util.HashMap;
-          import java.util.List;
           import java.util.Map;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
 
-          public class RocketPlayerActivity extends AppCompatActivity {
-              private static volatile RocketPlayerActivity activeInstance;
-              // Strictly in-memory handoff so Google Drive OAuth tokens are never stored in Intent extras or disk.
-              private static volatile String pendingAuthToken = "";
-              private static volatile String pendingUrl = "";
-              private static volatile String pendingTitle = "Rocket Player";
-              private static volatile long pendingStartMs = 0L;
-              private static volatile boolean pendingIsPlaying = true;
-              private static volatile float pendingPlaybackRate = 1.0f;
-              private static volatile boolean pendingCanControl = true;
-
+          public class RocketInlinePlayer {
+              private final MainActivity activity;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private FrameLayout hostContainer;
+              private PlayerView playerView;
+              private WebView attachedWebView;
               private ExoPlayer player;
               private DefaultTrackSelector trackSelector;
-              private PlayerView playerView;
-              private boolean canControl = true;
-              private boolean suppressingSync = false;
-              private long lastEmittedPosMs = 0L;
+              private boolean isFullscreen = false;
+              private boolean tickerRunning = false;
+              private int lastHttpStatus = 0;
 
-              public static void launch(
-                  Context ctx,
+              private final Runnable positionTicker = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (player == null || !tickerRunning) return;
+                      emitState();
+                      handler.postDelayed(this, 250L);
+                  }
+              };
+
+              public RocketInlinePlayer(MainActivity activity) {
+                  this.activity = activity;
+              }
+
+              private void ensureViews(WebView webView) {
+                  if (webView == null) return;
+                  if (hostContainer != null && playerView != null && attachedWebView == webView) {
+                      return;
+                  }
+                  ViewParent parentObj = webView.getParent();
+                  if (!(parentObj instanceof ViewGroup)) return;
+                  ViewGroup parent = (ViewGroup) parentObj;
+
+                  if (hostContainer == null) {
+                      hostContainer = new FrameLayout(activity);
+                      hostContainer.setBackgroundColor(Color.parseColor("#080A11"));
+                      hostContainer.setClickable(false);
+                      hostContainer.setFocusable(false);
+                      parent.addView(hostContainer, 0, new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      ));
+                  }
+
+                  if (playerView == null) {
+                      playerView = (PlayerView) LayoutInflater.from(activity).inflate(
+                          R.layout.rocket_inline_player,
+                          hostContainer,
+                          false
+                      );
+                      playerView.setVisibility(View.INVISIBLE);
+                      hostContainer.addView(playerView, new FrameLayout.LayoutParams(1, 1));
+                  }
+
+                  attachedWebView = webView;
+                  // Keep WebView transparent ONLY while native ExoPlayer is mounted so overlays/chat stay on top.
+                  webView.setBackgroundColor(Color.TRANSPARENT);
+                  parent.setBackgroundColor(Color.parseColor("#080A11"));
+              }
+
+              public void mount(
+                  WebView webView,
                   String url,
-                  String title,
                   String authToken,
                   long startMs,
                   boolean isPlaying,
-                  float playbackRate,
-                  boolean canControl
+                  float playbackRate
               ) {
-                  pendingUrl = url != null ? url : "";
-                  pendingTitle = title != null && !title.isEmpty() ? title : "Rocket Player";
-                  pendingAuthToken = authToken != null ? authToken : "";
-                  pendingStartMs = Math.max(0L, startMs);
-                  pendingIsPlaying = isPlaying;
-                  pendingPlaybackRate = playbackRate > 0f ? playbackRate : 1.0f;
-                  pendingCanControl = canControl;
-                  Intent intent = new Intent(ctx, RocketPlayerActivity.class);
-                  intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                  ctx.startActivity(intent);
-              }
-
-              public static void syncFromRoom(boolean isPlaying, long currentMs, float playbackRate) {
-                  RocketPlayerActivity inst = activeInstance;
-                  if (inst == null || inst.isFinishing() || inst.isDestroyed()) return;
-                  inst.runOnUiThread(() -> {
-                      if (inst.player == null) return;
-                      inst.suppressingSync = true;
-                      try {
-                          long localMs = inst.player.getCurrentPosition();
-                          if (Math.abs(localMs - currentMs) > 1800L) {
-                              inst.player.seekTo(Math.max(0L, currentMs));
-                          }
-                          if (Math.abs(inst.player.getPlaybackParameters().speed - playbackRate) > 0.01f) {
-                              inst.player.setPlaybackParameters(new PlaybackParameters(playbackRate > 0f ? playbackRate : 1.0f));
-                          }
-                          if (inst.player.getPlayWhenReady() != isPlaying) {
-                              inst.player.setPlayWhenReady(isPlaying);
-                          }
-                      } catch (Throwable ignored) {}
-                      inst.playerView.postDelayed(() -> inst.suppressingSync = false, 450L);
-                  });
-              }
-
-              public static void closeActive() {
-                  RocketPlayerActivity inst = activeInstance;
-                  if (inst != null && !inst.isFinishing()) {
-                      inst.runOnUiThread(inst::finish);
-                  }
-              }
-
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {
-                  super.onCreate(savedInstanceState);
-                  activeInstance = this;
-                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                  hideSystemBars();
-
-                  final String url = pendingUrl;
-                  final String title = pendingTitle;
-                  final String token = pendingAuthToken;
-                  final long startMs = pendingStartMs;
-                  final boolean startPlaying = pendingIsPlaying;
-                  final float startRate = pendingPlaybackRate;
-                  canControl = pendingCanControl;
-                  // Clear token immediately from static handoff memory
-                  pendingAuthToken = "";
-
-                  if (url == null || url.isEmpty()) {
-                      finish();
+                  releasePlayerOnly();
+                  ensureViews(webView);
+                  if (hostContainer == null || playerView == null) {
+                      emitError("Native player view could not attach.", 0);
                       return;
                   }
 
-                  FrameLayout root = new FrameLayout(this);
-                  root.setBackgroundColor(Color.parseColor("#080A11"));
+                  hostContainer.setVisibility(View.VISIBLE);
+                  webView.setBackgroundColor(Color.TRANSPARENT);
+                  lastHttpStatus = 0;
 
-                  playerView = new PlayerView(this);
-                  playerView.setLayoutParams(new FrameLayout.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT,
-                      ViewGroup.LayoutParams.MATCH_PARENT
-                  ));
-                  playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS);
-                  playerView.setControllerShowTimeoutMs(3500);
-                  playerView.setKeepScreenOn(true);
-                  root.addView(playerView);
-
-                  // Clean top overlay bar synced to ExoPlayer controller visibility
-                  LinearLayout topBar = new LinearLayout(this);
-                  topBar.setOrientation(LinearLayout.HORIZONTAL);
-                  topBar.setGravity(Gravity.CENTER_VERTICAL);
-                  int pad = dp(12);
-                  topBar.setPadding(pad, dp(10), pad, dp(10));
-                  topBar.setBackgroundColor(Color.argb(145, 8, 10, 17));
-                  FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT,
-                      ViewGroup.LayoutParams.WRAP_CONTENT,
-                      Gravity.TOP
-                  );
-                  topBar.setLayoutParams(topLp);
-
-                  TextView backBtn = makePillButton("← Back", () -> finish());
-                  topBar.addView(backBtn);
-
-                  TextView titleView = new TextView(this);
-                  titleView.setText(title);
-                  titleView.setTextColor(Color.WHITE);
-                  titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-                  titleView.setSingleLine(true);
-                  titleView.setPadding(dp(10), 0, dp(10), 0);
-                  LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                  titleView.setLayoutParams(tvLp);
-                  topBar.addView(titleView);
-
-                  topBar.addView(makePillButton("Audio", () -> showTrackDialog(C.TRACK_TYPE_AUDIO, "Audio Language")));
-                  topBar.addView(spacer(dp(6)));
-                  topBar.addView(makePillButton("CC", () -> showTrackDialog(C.TRACK_TYPE_TEXT, "Subtitles")));
-                  topBar.addView(spacer(dp(6)));
-                  topBar.addView(makePillButton("Rotate", this::toggleOrientation));
-                  root.addView(topBar);
-
-                  playerView.setControllerVisibilityListener((PlayerView.ControllerVisibilityListener) visibility ->
-                      topBar.setVisibility(visibility)
-                  );
-
-                  setContentView(root);
-
-                  // Build fast-start, generous read-ahead HTTP ExoPlayer straight to Google Drive
                   DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                       .setAllowCrossProtocolRedirects(true)
                       .setConnectTimeoutMs(15_000)
                       .setReadTimeoutMs(25_000)
                       .setUserAgent("RocketPlayer/1.0 (Android)");
-                  if (token != null && !token.isEmpty()) {
+                  if (authToken != null && !authToken.isEmpty()) {
+                      // Strictly in-memory Authorization header — never logged, persisted, or placed in URLs.
                       Map<String, String> headers = new HashMap<>();
-                      headers.put("Authorization", "Bearer " + token);
+                      headers.put("Authorization", "Bearer " + authToken);
                       httpFactory.setDefaultRequestProperties(headers);
                   }
-                  DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(this, httpFactory);
+
+                  DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(activity, httpFactory);
                   DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                      .setBufferDurationsMs(15_000, 120_000, 1_000, 2_500)
+                      .setBufferDurationsMs(15_000, 120_000, 1_000, 2_000)
                       .setPrioritizeTimeOverSizeThresholds(true)
                       .build();
 
-                  trackSelector = new DefaultTrackSelector(this);
-                  player = new ExoPlayer.Builder(this)
+                  AudioAttributes audioAttrs = new AudioAttributes.Builder()
+                      .setUsage(C.USAGE_MEDIA)
+                      .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                      .build();
+
+                  trackSelector = new DefaultTrackSelector(activity);
+                  player = new ExoPlayer.Builder(activity)
                       .setMediaSourceFactory(new DefaultMediaSourceFactory(dataSourceFactory))
                       .setTrackSelector(trackSelector)
                       .setLoadControl(loadControl)
-                      .setSeekBackIncrementMs(10_000)
-                      .setSeekForwardIncrementMs(10_000)
+                      .setAudioAttributes(audioAttrs, false)
                       .build();
 
+                  player.setSeekParameters(SeekParameters.CLOSEST_SYNC);
                   playerView.setPlayer(player);
 
                   player.addListener(new Player.Listener() {
                       @Override
-                      public void onIsPlayingChanged(boolean isPlaying) {
-                          if (suppressingSync || !canControl) return;
-                          lastEmittedPosMs = Math.max(0L, player.getCurrentPosition());
-                          emit(isPlaying ? "play" : "pause", lastEmittedPosMs, isPlaying, player.getPlaybackParameters().speed, null);
-                      }
-
-                      @Override
-                      public void onPositionDiscontinuity(
-                          Player.PositionInfo oldPosition,
-                          Player.PositionInfo newPosition,
-                          int reason
-                      ) {
-                          if (suppressingSync || !canControl) return;
-                          if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-                              lastEmittedPosMs = Math.max(0L, newPosition.positionMs);
-                              emit("seek", lastEmittedPosMs, player.isPlaying(), player.getPlaybackParameters().speed, null);
+                      public void onPlaybackStateChanged(int playbackState) {
+                          if (playbackState == Player.STATE_ENDED) {
+                              emitEnded();
                           }
+                          emitState();
                       }
 
                       @Override
-                      public void onPlaybackParametersChanged(PlaybackParameters params) {
-                          if (suppressingSync || !canControl) return;
-                          lastEmittedPosMs = Math.max(0L, player.getCurrentPosition());
-                          emit("rate", lastEmittedPosMs, player.isPlaying(), params.speed, null);
+                      public void onIsPlayingChanged(boolean playing) {
+                          updateKeepScreenOn(playing);
+                          emitState();
+                      }
+
+                      @Override
+                      public void onTracksChanged(Tracks tracks) {
+                          emitTracks(tracks);
                       }
 
                       @Override
                       public void onPlayerError(PlaybackException error) {
+                          int status = extractHttpStatus(error);
+                          lastHttpStatus = status;
                           String msg = error != null && error.getMessage() != null
                               ? error.getMessage()
-                              : "Could not play this video natively.";
-                          Toast.makeText(RocketPlayerActivity.this, msg, Toast.LENGTH_LONG).show();
-                          emit("error", lastEmittedPosMs, false, 1.0f, msg);
+                              : "Could not play this video stream.";
+                          if (status == 401) {
+                              msg = "Your Google Drive session expired. Reconnect your account to keep streaming.";
+                          } else if (status == 403) {
+                              msg = "Google Drive denied access to this video. Connect your Google account or share it with Anyone with the link.";
+                          } else if (status == 404) {
+                              msg = "This video file could not be found on Google Drive.";
+                          } else if (status == 429) {
+                              msg = "Google Drive temporarily limited anonymous playback for this file. Connect your Google Drive to keep streaming.";
+                          }
+                          emitError(msg, status);
                       }
                   });
 
-                  suppressingSync = true;
                   MediaItem item = MediaItem.fromUri(Uri.parse(url));
-                  player.setMediaItem(item, startMs);
-                  player.setPlaybackParameters(new PlaybackParameters(startRate));
-                  player.setPlayWhenReady(startPlaying);
+                  player.setMediaItem(item, Math.max(0L, startMs));
+                  player.setPlaybackParameters(new PlaybackParameters(playbackRate > 0f ? playbackRate : 1.0f));
+                  player.setPlayWhenReady(isPlaying);
                   player.prepare();
-                  playerView.postDelayed(() -> suppressingSync = false, 800L);
+                  updateKeepScreenOn(isPlaying);
+                  startTicker();
+                  emitState();
               }
 
-              private void showTrackDialog(int trackType, String dialogTitle) {
-                  if (player == null || trackSelector == null) return;
-                  Tracks tracks = player.getCurrentTracks();
-                  List<String> labels = new ArrayList<>();
-                  List<Tracks.Group> groups = new ArrayList<>();
-                  List<Integer> trackIndices = new ArrayList<>();
-                  int checkedIdx = -1;
-
-                  if (trackType == C.TRACK_TYPE_TEXT) {
-                      labels.add("Off");
-                      groups.add(null);
-                      trackIndices.add(-1);
-                      checkedIdx = 0;
-                  }
-
-                  for (Tracks.Group g : tracks.getGroups()) {
-                      if (g.getType() != trackType) continue;
-                      for (int i = 0; i < g.length; i++) {
-                          if (!g.isTrackSupported(i)) continue;
-                          Format f = g.getTrackFormat(i);
-                          String label = f.label != null && !f.label.isEmpty() ? f.label : "";
-                          String lang = f.language != null && !f.language.isEmpty() ? f.language.toUpperCase() : "";
-                          String codec = f.sampleMimeType != null ? f.sampleMimeType.replace("audio/", "").replace("text/", "").toUpperCase() : "";
-                          String name = (!label.isEmpty() && !lang.isEmpty()) ? lang + " · " + label : (!label.isEmpty() ? label : (!lang.isEmpty() ? lang : "Track " + (labels.size() + 1)));
-                          if (!codec.isEmpty()) name += " (" + codec + ")";
-                          if (g.isTrackSelected(i)) {
-                              checkedIdx = labels.size();
-                          }
-                          labels.add(name);
-                          groups.add(g);
-                          trackIndices.add(i);
-                      }
-                  }
-
-                  if (labels.isEmpty()) {
-                      Toast.makeText(this, "No alternate tracks found", Toast.LENGTH_SHORT).show();
+              public void updateBounds(WebView webView, int x, int y, int width, int height, boolean visible) {
+                  if (playerView == null || hostContainer == null) return;
+                  if (isFullscreen) {
+                      FrameLayout.LayoutParams fullLp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      );
+                      fullLp.leftMargin = 0;
+                      fullLp.topMargin = 0;
+                      playerView.setLayoutParams(fullLp);
+                      playerView.setVisibility(View.VISIBLE);
                       return;
                   }
+                  if (!visible || width <= 0 || height <= 0) {
+                      playerView.setVisibility(View.INVISIBLE);
+                      return;
+                  }
+                  int[] webLoc = new int[2];
+                  int[] hostLoc = new int[2];
+                  webView.getLocationInWindow(webLoc);
+                  hostContainer.getLocationInWindow(hostLoc);
+                  int offsetX = webLoc[0] - hostLoc[0];
+                  int offsetY = webLoc[1] - hostLoc[1];
 
-                  new AlertDialog.Builder(this)
-                      .setTitle(dialogTitle)
-                      .setSingleChoiceItems(labels.toArray(new String[0]), checkedIdx, (dialog, which) -> {
-                          Tracks.Group g = groups.get(which);
-                          int tIdx = trackIndices.get(which);
-                          if (trackType == C.TRACK_TYPE_TEXT && g == null) {
-                              player.setTrackSelectionParameters(
-                                  player.getTrackSelectionParameters()
-                                      .buildUpon()
-                                      .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                                      .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                                      .build()
-                              );
-                          } else if (g != null && tIdx >= 0) {
-                              player.setTrackSelectionParameters(
-                                  player.getTrackSelectionParameters()
-                                      .buildUpon()
-                                      .setTrackTypeDisabled(trackType, false)
-                                      .setOverrideForType(new TrackSelectionOverride(g.getMediaTrackGroup(), tIdx))
-                                      .build()
-                              );
-                          }
-                          dialog.dismiss();
-                      })
-                      .show();
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(width, height);
+                  lp.leftMargin = x + offsetX;
+                  lp.topMargin = y + offsetY;
+                  playerView.setLayoutParams(lp);
+                  playerView.setVisibility(View.VISIBLE);
               }
 
-              private void toggleOrientation() {
-                  int orient = getResources().getConfiguration().orientation;
-                  setRequestedOrientation(
-                      orient == Configuration.ORIENTATION_LANDSCAPE
-                          ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                          : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                  );
-              }
-
-              private void hideSystemBars() {
+              public void sync(boolean isPlaying, long currentMs, float playbackRate, boolean forceSeek) {
+                  if (player == null) return;
                   try {
-                      WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
-                      WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
-                      if (ctrl != null) {
-                          ctrl.hide(WindowInsetsCompat.Type.systemBars());
-                          ctrl.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                      long localMs = Math.max(0L, player.getCurrentPosition());
+                      if (forceSeek || Math.abs(localMs - currentMs) > 1800L) {
+                          player.seekTo(Math.max(0L, currentMs));
+                      }
+                      float targetRate = playbackRate > 0f ? playbackRate : 1.0f;
+                      if (Math.abs(player.getPlaybackParameters().speed - targetRate) > 0.01f) {
+                          player.setPlaybackParameters(new PlaybackParameters(targetRate));
+                      }
+                      if (player.getPlayWhenReady() != isPlaying) {
+                          player.setPlayWhenReady(isPlaying);
+                      }
+                      updateKeepScreenOn(isPlaying);
+                      emitState();
+                  } catch (Throwable ignored) {}
+              }
+
+              public void selectAudioTrack(int groupIndex, int trackIndex) {
+                  if (player == null) return;
+                  Tracks tracks = player.getCurrentTracks();
+                  if (groupIndex < 0 || groupIndex >= tracks.getGroups().size()) return;
+                  Tracks.Group g = tracks.getGroups().get(groupIndex);
+                  if (g.getType() != C.TRACK_TYPE_AUDIO || trackIndex < 0 || trackIndex >= g.length) return;
+                  player.setTrackSelectionParameters(
+                      player.getTrackSelectionParameters()
+                          .buildUpon()
+                          .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                          .setOverrideForType(new TrackSelectionOverride(g.getMediaTrackGroup(), trackIndex))
+                          .build()
+                  );
+                  emitTracks(player.getCurrentTracks());
+              }
+
+              public void selectSubtitleTrack(int groupIndex, int trackIndex) {
+                  if (player == null) return;
+                  if (groupIndex < 0 || trackIndex < 0) {
+                      player.setTrackSelectionParameters(
+                          player.getTrackSelectionParameters()
+                              .buildUpon()
+                              .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                              .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                              .build()
+                      );
+                      emitTracks(player.getCurrentTracks());
+                      return;
+                  }
+                  Tracks tracks = player.getCurrentTracks();
+                  if (groupIndex >= tracks.getGroups().size()) return;
+                  Tracks.Group g = tracks.getGroups().get(groupIndex);
+                  if (g.getType() != C.TRACK_TYPE_TEXT || trackIndex >= g.length) return;
+                  player.setTrackSelectionParameters(
+                      player.getTrackSelectionParameters()
+                          .buildUpon()
+                          .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                          .setOverrideForType(new TrackSelectionOverride(g.getMediaTrackGroup(), trackIndex))
+                          .build()
+                  );
+                  emitTracks(player.getCurrentTracks());
+              }
+
+              public void setMuted(boolean muted) {
+                  if (player == null) return;
+                  player.setVolume(muted ? 0f : 1f);
+              }
+
+              public void setFullscreen(boolean fullscreen) {
+                  isFullscreen = fullscreen;
+                  try {
+                      if (fullscreen) {
+                          activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                          WindowCompat.setDecorFitsSystemWindows(activity.getWindow(), false);
+                          WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(
+                              activity.getWindow(),
+                              activity.getWindow().getDecorView()
+                          );
+                          if (ctrl != null) {
+                              ctrl.hide(WindowInsetsCompat.Type.systemBars());
+                              ctrl.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                          }
+                          if (playerView != null) {
+                              FrameLayout.LayoutParams fullLp = new FrameLayout.LayoutParams(
+                                  ViewGroup.LayoutParams.MATCH_PARENT,
+                                  ViewGroup.LayoutParams.MATCH_PARENT
+                              );
+                              playerView.setLayoutParams(fullLp);
+                              playerView.setVisibility(View.VISIBLE);
+                          }
+                      } else {
+                          activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                          WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(
+                              activity.getWindow(),
+                              activity.getWindow().getDecorView()
+                          );
+                          if (ctrl != null) {
+                              ctrl.show(WindowInsetsCompat.Type.systemBars());
+                          }
                       }
                   } catch (Throwable ignored) {}
               }
 
-              private TextView makePillButton(String text, Runnable onClick) {
-                  TextView tv = new TextView(this);
-                  tv.setText(text);
-                  tv.setTextColor(Color.WHITE);
-                  tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-                  tv.setBackgroundColor(Color.argb(170, 40, 44, 66));
-                  tv.setPadding(dp(10), dp(6), dp(10), dp(6));
-                  tv.setOnClickListener(v -> onClick.run());
-                  return tv;
+              private void startTicker() {
+                  if (tickerRunning) return;
+                  tickerRunning = true;
+                  handler.postDelayed(positionTicker, 250L);
               }
 
-              private View spacer(int widthPx) {
-                  View v = new View(this);
-                  v.setLayoutParams(new LinearLayout.LayoutParams(widthPx, 1));
-                  return v;
+              private void stopTicker() {
+                  tickerRunning = false;
+                  handler.removeCallbacks(positionTicker);
               }
 
-              private int dp(int v) {
-                  return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+              private void updateKeepScreenOn(boolean keepOn) {
+                  try {
+                      if (keepOn) {
+                          activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                      } else {
+                          activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                      }
+                  } catch (Throwable ignored) {}
               }
 
-              private void emit(String type, long posMs, boolean playing, float rate, String err) {
-                  MainActivity act = MainActivity.getActiveInstance();
-                  if (act != null && !act.isFinishing() && !act.isDestroyed()) {
-                      act.notifyNativePlayerEvent(type, posMs, playing, rate, err);
+              private int extractHttpStatus(Throwable err) {
+                  Throwable cur = err;
+                  int guard = 0;
+                  while (cur != null && guard++ < 8) {
+                      if (cur instanceof HttpDataSource.InvalidResponseCodeException) {
+                          return ((HttpDataSource.InvalidResponseCodeException) cur).responseCode;
+                      }
+                      cur = cur.getCause();
                   }
+                  return 0;
               }
 
-              @Override
-              protected void onPause() {
-                  super.onPause();
-                  if (player != null) {
-                      lastEmittedPosMs = Math.max(0L, player.getCurrentPosition());
+              private void emitState() {
+                  if (player == null) return;
+                  try {
+                      long dur = player.getDuration();
+                      JSONObject obj = new JSONObject();
+                      obj.put("type", "state");
+                      obj.put("positionMs", Math.max(0L, player.getCurrentPosition()));
+                      obj.put("durationMs", dur != C.TIME_UNSET && dur > 0 ? dur : 0L);
+                      obj.put("isPlaying", player.isPlaying());
+                      obj.put("isBuffering", player.getPlaybackState() == Player.STATE_BUFFERING);
+                      obj.put("playbackRate", player.getPlaybackParameters().speed);
+                      activity.notifyInlinePlayerEvent(obj);
+                  } catch (Throwable ignored) {}
+              }
+
+              private void emitEnded() {
+                  if (player == null) return;
+                  try {
+                      long dur = player.getDuration();
+                      JSONObject obj = new JSONObject();
+                      obj.put("type", "ended");
+                      obj.put("positionMs", Math.max(0L, player.getCurrentPosition()));
+                      obj.put("durationMs", dur != C.TIME_UNSET && dur > 0 ? dur : 0L);
+                      activity.notifyInlinePlayerEvent(obj);
+                  } catch (Throwable ignored) {}
+              }
+
+              private void emitError(String message, int httpStatus) {
+                  try {
+                      JSONObject obj = new JSONObject();
+                      obj.put("type", "error");
+                      obj.put("error", message != null ? message : "Could not play this video.");
+                      if (httpStatus > 0) {
+                          obj.put("httpStatus", httpStatus);
+                      }
+                      activity.notifyInlinePlayerEvent(obj);
+                  } catch (Throwable ignored) {}
+              }
+
+              private void emitTracks(Tracks tracks) {
+                  try {
+                      JSONArray audioArr = new JSONArray();
+                      JSONArray subArr = new JSONArray();
+                      for (int gi = 0; gi < tracks.getGroups().size(); gi++) {
+                          Tracks.Group g = tracks.getGroups().get(gi);
+                          int type = g.getType();
+                          if (type != C.TRACK_TYPE_AUDIO && type != C.TRACK_TYPE_TEXT) continue;
+                          for (int ti = 0; ti < g.length; ti++) {
+                              if (!g.isTrackSupported(ti)) continue;
+                              Format f = g.getTrackFormat(ti);
+                              String lang = f.language != null ? f.language.trim() : "";
+                              String title = f.label != null ? f.label.trim() : "";
+                              String codec = f.sampleMimeType != null
+                                  ? f.sampleMimeType.replace("audio/", "").replace("text/", "").replace("application/", "").toUpperCase()
+                                  : "";
+                              String langUp = lang.isEmpty() ? "" : lang.toUpperCase();
+                              String base = (!langUp.isEmpty() && !title.isEmpty())
+                                  ? langUp + " · " + title
+                                  : (!title.isEmpty() ? title : (!langUp.isEmpty() ? langUp : "Track " + ((type == C.TRACK_TYPE_AUDIO ? audioArr.length() : subArr.length()) + 1)));
+                              String label = codec.isEmpty() ? base : base + " (" + codec + ")";
+
+                              JSONObject item = new JSONObject();
+                              item.put("groupIndex", gi);
+                              item.put("trackIndex", ti);
+                              item.put("language", lang);
+                              item.put("title", title);
+                              item.put("codec", codec);
+                              if (f.channelCount > 0 && type == C.TRACK_TYPE_AUDIO) {
+                                  item.put("channels", f.channelCount);
+                              }
+                              item.put("label", label);
+                              item.put("selected", g.isTrackSelected(ti));
+                              if (type == C.TRACK_TYPE_AUDIO) {
+                                  audioArr.put(item);
+                              } else {
+                                  subArr.put(item);
+                              }
+                          }
+                      }
+                      JSONObject obj = new JSONObject();
+                      obj.put("type", "tracks");
+                      obj.put("audioTracks", audioArr);
+                      obj.put("subtitleTracks", subArr);
+                      activity.notifyInlinePlayerEvent(obj);
+                  } catch (Throwable ignored) {}
+              }
+
+              private void releasePlayerOnly() {
+                  stopTicker();
+                  if (playerView != null) {
+                      playerView.setPlayer(null);
                   }
-              }
-
-              @Override
-              protected void onDestroy() {
-                  long endPos = player != null ? Math.max(0L, player.getCurrentPosition()) : lastEmittedPosMs;
-                  boolean wasPlaying = player != null && player.isPlaying();
-                  float rate = player != null ? player.getPlaybackParameters().speed : 1.0f;
-                  emit("closed", endPos, wasPlaying, rate, null);
                   if (player != null) {
-                      player.release();
+                      try {
+                          player.release();
+                      } catch (Throwable ignored) {}
                       player = null;
                   }
-                  pendingAuthToken = "";
-                  if (activeInstance == this) {
-                      activeInstance = null;
+                  trackSelector = null;
+                  updateKeepScreenOn(false);
+              }
+
+              public void destroy() {
+                  if (isFullscreen) {
+                      setFullscreen(false);
                   }
-                  super.onDestroy();
+                  releasePlayerOnly();
+                  if (playerView != null) {
+                      playerView.setVisibility(View.INVISIBLE);
+                  }
+                  if (hostContainer != null) {
+                      hostContainer.setVisibility(View.GONE);
+                  }
+                  if (attachedWebView != null) {
+                      attachedWebView.setBackgroundColor(Color.parseColor("#080A11"));
+                  }
               }
           }
           `
           );
 
-          console.log('Wrote native Android call, audio-routing, screen-share & ExoPlayer handlers to ' + dir);
+          console.log('Wrote native Android call, audio-routing, screen-share & inline ExoPlayer handlers to ' + dir);
           EOF
 
       - name: Style Android native system bars and theme

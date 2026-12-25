@@ -228,10 +228,7 @@ function RocketShell() {
   };
 
   return (
-    <div
-      className="min-h-screen w-full max-w-full overflow-x-hidden flex justify-center"
-      style={{ backgroundColor: 'var(--rk-bg)' }}
-    >
+    <div className="rk-app-shell min-h-screen w-full max-w-full overflow-x-hidden flex justify-center">
       {/* Centered Responsive Orbit Column */}
       <main
         className="w-full max-w-[540px] min-w-0 min-h-screen relative overflow-x-hidden sm:border-x"

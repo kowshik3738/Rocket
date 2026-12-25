@@ -609,7 +609,10 @@ export function TogetherScreen() {
         {/* Panel Body */}
         {roomPanel === 'chat' ? (
           <>
-            <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5">
+            <div
+              className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5"
+              style={{ backgroundColor: 'var(--rk-bg)' }}
+            >
               {activeRoom.messages.map((m) => (
                 <div key={m.id} className="text-sm">
                   {m.type === 'system' ? (
@@ -696,7 +699,10 @@ export function TogetherScreen() {
             </div>
           </>
         ) : roomPanel === 'queue' ? (
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          <div
+            className="flex-1 overflow-y-auto p-4 space-y-4"
+            style={{ backgroundColor: 'var(--rk-bg)' }}
+          >
             <form onSubmit={handleAddQueue} className="space-y-2">
               <div className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rk-text-muted)' }}>
                 Add to Shared Queue
@@ -790,7 +796,10 @@ export function TogetherScreen() {
             )}
           </div>
         ) : (
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          <div
+            className="flex-1 overflow-y-auto p-4 space-y-4"
+            style={{ backgroundColor: 'var(--rk-bg)' }}
+          >
             {!canControl ? (
               <div className="text-center py-8 text-xs" style={{ color: 'var(--rk-text-secondary)' }}>
                 Only the host can switch the active video right now. You can still add videos in the Up Next queue!
