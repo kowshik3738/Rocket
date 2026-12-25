@@ -19,18 +19,27 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
+import Hls from 'hls.js';
 import { apiUrl } from '../config';
 import {
   connectGoogleDrive,
   createDriveStreamTicket,
   DriveAuthState,
+  getDriveAccessToken,
   getDriveAuthState,
   GoogleLogoMark,
   invalidateDriveToken,
   subscribeDriveAuth,
 } from '../drive-oauth';
 import { getIdTokenOrNull } from '../firebase';
+import {
+  isNativePlayerSupported,
+  openNativePlayer,
+  subscribeNativePlayerEvents,
+  syncNativePlayer,
+} from '../native-player';
 import { canCaptureScreen } from '../native-screen-share';
 import { FloatingReaction } from '../together-client';
 import {
@@ -321,6 +330,17 @@ export function TogetherPlayer({
   const [selectedAudioIndex, setSelectedAudioIndex] = useState<number>(0);
   const [useServerStream, setUseServerStream] = useState(false);
   const [forceTranscode, setForceTranscode] = useState(false);
+  const [streamQuality, setStreamQuality] = useState<'480p' | '720p'>(() => {
+    try {
+      return window.localStorage.getItem('rocket_stream_quality') === '720p' ? '720p' : '480p';
+    } catch {
+      return '480p';
+    }
+  });
+  const [hlsFallbackToMse, setHlsFallbackToMse] = useState(false);
+  const hlsSessionIdRef = useRef<string | null>(null);
+  const nativePlayerOpenRef = useRef(false);
+  const nativePlayerAvailable = useMemo(() => isNativePlayerSupported(), []);
   const [mseDisabledForSrc, setMseDisabledForSrc] = useState<string | null>(null);
   const [seekBaseSec, setSeekBaseSec] = useState(0);
   const [streamReloadKey, setStreamReloadKey] = useState(0);
@@ -328,6 +348,11 @@ export function TogetherPlayer({
   useEffect(() => {
     durationRef.current = duration;
   }, [duration]);
+  const isPlayingRef = useRef(room.playback.isPlaying);
+  useEffect(() => {
+    isPlayingRef.current = room.playback.isPlaying;
+  }, [room.playback.isPlaying]);
+  const streamAutoRetryRef = useRef(0);
 
   const [activeSubtitleKey, setActiveSubtitleKey] = useState<string>('off'); // 'off' | 'embedded:<idx>' | 'custom:<id>'
   const [subtitleCues, setSubtitleCues] = useState<SubtitleCue[]>([]);
@@ -383,6 +408,7 @@ export function TogetherPlayer({
         params.set('remux', '1');
         params.set('audio', String(selectedAudioIndex));
         params.set('start', seekBaseSec.toFixed(1));
+        params.set('quality', streamQuality);
         if (forceTranscode) params.set('transcode', '1');
         if (streamReloadKey > 0) params.set('r', String(streamReloadKey));
       } else if (streamReloadKey > 0) {
@@ -395,6 +421,7 @@ export function TogetherPlayer({
       const params = new URLSearchParams({
         audio: String(selectedAudioIndex),
         start: seekBaseSec.toFixed(1),
+        quality: streamQuality,
       });
       if (forceTranscode) params.set('transcode', '1');
       if (streamReloadKey > 0) params.set('r', String(streamReloadKey));
@@ -410,6 +437,7 @@ export function TogetherPlayer({
     useServerStream,
     needsRemux,
     forceTranscode,
+    streamQuality,
     selectedAudioIndex,
     seekBaseSec,
     streamReloadKey,
@@ -419,9 +447,26 @@ export function TogetherPlayer({
   const isRemuxedStream = Boolean(
     (driveFileId || localFilename) && (useServerStream || needsRemux),
   );
+  const canUseHlsLib = useMemo(() => {
+    try {
+      return Hls.isSupported();
+    } catch {
+      return false;
+    }
+  }, []);
+  const shouldUseHls = Boolean(
+    isRemuxedStream &&
+      isStreamUrlReady &&
+      !videoError &&
+      !hlsFallbackToMse &&
+      (canUseHlsLib ||
+        (typeof document !== 'undefined' &&
+          Boolean(document.createElement('video').canPlayType('application/vnd.apple.mpegurl')))),
+  );
   const mseCtor = useMemo(() => getMseConstructor(), []);
   const shouldUseMse = Boolean(
     isRemuxedStream &&
+      !shouldUseHls &&
       resolvedVideoSrc &&
       !videoError &&
       mseCtor &&
@@ -458,6 +503,7 @@ export function TogetherPlayer({
     setSelectedAudioIndex(0);
     setUseServerStream(false);
     setForceTranscode(false);
+    setHlsFallbackToMse(false);
     setMseDisabledForSrc(null);
     setSeekBaseSec(0);
     seekBaseRef.current = 0;
@@ -470,7 +516,234 @@ export function TogetherPlayer({
     setOpenMenu('none');
     setDriveTicketState(null);
     setDriveConnectMsg(null);
+    streamAutoRetryRef.current = 0;
   }, [room.mediaUrl, room.sourceType]);
+
+  // Subscribe to native Android ExoPlayer sync events when open
+  useEffect(() => {
+    if (!nativePlayerAvailable) return;
+    return subscribeNativePlayerEvents((ev) => {
+      if (ev.type === 'closed') {
+        nativePlayerOpenRef.current = false;
+        if (ev.currentTimeSec > 0) {
+          setDisplayTime(ev.currentTimeSec);
+        }
+        return;
+      }
+      if (ev.type === 'error') {
+        nativePlayerOpenRef.current = false;
+        return;
+      }
+      if (!canControl) return;
+      if (ev.type === 'play') {
+        onSendPlayback('play', { currentTime: ev.currentTimeSec });
+      } else if (ev.type === 'pause') {
+        onSendPlayback('pause', { currentTime: ev.currentTimeSec });
+      } else if (ev.type === 'seek') {
+        onSendPlayback('seek', { currentTime: ev.currentTimeSec });
+      } else if (ev.type === 'rate') {
+        onSendPlayback('rate', { playbackRate: ev.playbackRate });
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nativePlayerAvailable, canControl]);
+
+  // Short-segment HLS live transcode stream (2s chunks via hls.js on Chrome/Android, native HLS on Safari)
+  useEffect(() => {
+    if (!shouldUseHls || nativePlayerOpenRef.current) return;
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+
+    let cancelled = false;
+    let hlsInstance: Hls | null = null;
+    const controller = new AbortController();
+    let activeSessionId: string | null = null;
+
+    const stopServerSession = (id: string | null) => {
+      if (!id) return;
+      if (hlsSessionIdRef.current === id) hlsSessionIdRef.current = null;
+      void fetch(apiUrl(`/api/together/hls/${id}/stop`), {
+        method: 'POST',
+        keepalive: true,
+      }).catch(() => undefined);
+    };
+
+    const runHls = async () => {
+      setIsBuffering(true);
+      const prevSession = hlsSessionIdRef.current;
+      hlsSessionIdRef.current = null;
+
+      let resp: Response;
+      try {
+        resp = await fetch(apiUrl('/api/together/hls/start'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            sourceType: room.sourceType,
+            mediaUrl: room.mediaUrl,
+            ticket: activeDriveTicket || undefined,
+            audioIndex: selectedAudioIndex,
+            startSec: seekBaseSec,
+            quality: streamQuality,
+            forceTranscode,
+            replaceSessionId: prevSession || undefined,
+          }),
+        });
+      } catch (err) {
+        if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+        setHlsFallbackToMse(true);
+        return;
+      }
+
+      if (cancelled) {
+        const d = (await resp.json().catch(() => null)) as { sessionId?: string } | null;
+        if (d?.sessionId) stopServerSession(d.sessionId);
+        return;
+      }
+
+      if (resp.status === 404 || resp.status === 501) {
+        setHlsFallbackToMse(true);
+        return;
+      }
+
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        sessionId?: string;
+        playlistUrl?: string;
+        error?: string;
+        errorCode?: string;
+      } | null;
+
+      if (!resp.ok || !data?.ok || !data.sessionId || !data.playlistUrl) {
+        if (resp.status === 401 || data?.errorCode === 'drive_auth_expired') {
+          invalidateDriveToken();
+          setDriveTicketState(null);
+        }
+        setIsBuffering(false);
+        setErrorCode(data?.errorCode || 'unavailable');
+        setVideoError(data?.error || 'Could not start the video stream. Tap Retry or try Fast Player.');
+        return;
+      }
+
+      activeSessionId = data.sessionId;
+      hlsSessionIdRef.current = data.sessionId;
+      const fullPlaylistUrl = apiUrl(data.playlistUrl);
+
+      // Prefer hls.js when supported for reliable buffering, retries, and instant startup on Chrome/Android
+      if (canUseHlsLib) {
+        const hls = new Hls({
+          startPosition: 0,
+          maxBufferLength: 60,
+          maxMaxBufferLength: 120,
+          backBufferLength: 90,
+          fragLoadingMaxRetry: 6,
+          levelLoadingMaxRetry: 6,
+          manifestLoadingMaxRetry: 3,
+          manifestLoadingTimeOut: 25_000,
+          fragLoadingTimeOut: 20_000,
+          lowLatencyMode: false,
+        });
+        hlsInstance = hls;
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (cancelled) return;
+          setVideoError(null);
+          setErrorCode(null);
+          setIsBuffering(false);
+          if (isPlayingRef.current || resumeAfterReloadRef.current) {
+            resumeAfterReloadRef.current = false;
+            safePlayVideo(videoEl, false);
+          }
+        });
+
+        let mediaRecoveries = 0;
+        let networkRecoveries = 0;
+        hls.on(Hls.Events.ERROR, (_event, errData) => {
+          if (cancelled || !errData.fatal) return;
+          if (errData.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveries < 4) {
+            networkRecoveries += 1;
+            hls.startLoad();
+            return;
+          }
+          if (errData.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 2) {
+            mediaRecoveries += 1;
+            hls.recoverMediaError();
+            return;
+          }
+          // Check if playlist returned a structured JSON error from the server
+          if (errData.response?.code && errData.response.code >= 400) {
+            stopServerSession(activeSessionId);
+            setIsBuffering(false);
+            setErrorCode('unavailable');
+            setVideoError('Could not load this Google Drive stream. Tap Retry or try lowering quality to 480p.');
+            return;
+          }
+          setHlsFallbackToMse(true);
+        });
+
+        hls.loadSource(fullPlaylistUrl);
+        hls.attachMedia(videoEl);
+        return;
+      }
+
+      // Safari macOS / iOS native HLS: pre-fetch once so server errors surface cleanly before attaching <video>
+      try {
+        const probeResp = await fetch(fullPlaylistUrl, { signal: controller.signal });
+        if (cancelled) return;
+        if (!probeResp.ok) {
+          const errJson = (await probeResp.json().catch(() => null)) as { error?: string; errorCode?: string } | null;
+          if (probeResp.status === 401 || errJson?.errorCode === 'drive_auth_expired') {
+            invalidateDriveToken();
+            setDriveTicketState(null);
+          }
+          setIsBuffering(false);
+          setErrorCode(errJson?.errorCode || 'unavailable');
+          setVideoError(errJson?.error || 'Could not start the video stream. Tap Retry.');
+          return;
+        }
+      } catch (err) {
+        if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+        setHlsFallbackToMse(true);
+        return;
+      }
+
+      videoEl.src = fullPlaylistUrl;
+      videoEl.load();
+      if (isPlayingRef.current || resumeAfterReloadRef.current) {
+        resumeAfterReloadRef.current = false;
+        safePlayVideo(videoEl, false);
+      }
+    };
+
+    void runHls();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (hlsInstance) {
+        try {
+          hlsInstance.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      if (activeSessionId) {
+        stopServerSession(activeSessionId);
+      }
+    };
+  }, [
+    shouldUseHls,
+    canUseHlsLib,
+    room.sourceType,
+    room.mediaUrl,
+    activeDriveTicket,
+    selectedAudioIndex,
+    seekBaseSec,
+    streamQuality,
+    forceTranscode,
+    streamReloadKey,
+  ]);
 
   // Stream remuxed fMP4 through MediaSource/ManagedMediaSource so Safari plays chunked live transcodes natively
   useEffect(() => {
@@ -563,7 +836,7 @@ export function TogetherPlayer({
 
       reader = resp.body.getReader();
 
-      // Accumulate init segment (ftyp + moov) to detect the exact H.264/AAC codec string
+      // Accumulate init segment (ftyp + moov) and break immediately once the full moov box arrives
       let initBuf = new Uint8Array(0);
       while (!cancelled && initBuf.byteLength < 1024 * 1024) {
         const next = await reader.read();
@@ -571,8 +844,20 @@ export function TogetherPlayer({
         if (next.done) break;
         if (next.value && next.value.byteLength > 0) {
           initBuf = concatUint8(initBuf, next.value);
-          if (findAsciiBox(initBuf, 'moof') >= 0 || (findAsciiBox(initBuf, 'moov') >= 0 && initBuf.byteLength >= 32 * 1024)) {
+          if (findAsciiBox(initBuf, 'moof') >= 0) {
             break;
+          }
+          const moovIdx = findAsciiBox(initBuf, 'moov');
+          if (moovIdx >= 4) {
+            const moovSize =
+              ((initBuf[moovIdx - 4] << 24) >>> 0) +
+              (initBuf[moovIdx - 3] << 16) +
+              (initBuf[moovIdx - 2] << 8) +
+              initBuf[moovIdx - 1];
+            const moovEnd = moovIdx - 4 + moovSize;
+            if (moovSize >= 8 && initBuf.byteLength >= moovEnd) {
+              break;
+            }
           }
         }
       }
@@ -700,9 +985,38 @@ export function TogetherPlayer({
         return;
       }
 
+      const getBufferedAhead = (ranges: TimeRanges, nowTime: number): number => {
+        for (let i = 0; i < ranges.length; i++) {
+          const s = ranges.start(i);
+          const e = ranges.end(i);
+          if (nowTime >= s - 0.15 && nowTime <= e + 0.05) {
+            return Math.max(0, e - nowTime);
+          }
+        }
+        return 0;
+      };
+
+      const ensurePlayheadInBuffer = () => {
+        if (cancelled || sb.buffered.length === 0) return;
+        const firstStart = sb.buffered.start(0);
+        const firstEnd = sb.buffered.end(0);
+        if (videoEl.currentTime < firstStart - 0.05 && firstEnd > firstStart) {
+          try {
+            videoEl.currentTime = firstStart;
+          } catch {
+            // ignore
+          }
+        }
+        if ((isPlayingRef.current || resumeAfterReloadRef.current) && videoEl.paused && firstEnd - videoEl.currentTime > 0.2) {
+          resumeAfterReloadRef.current = false;
+          safePlayVideo(videoEl, false);
+        }
+      };
+
       // Concurrent network reader + coalesced MSE append loop:
       // keeps the download pipe saturated while cutting SourceBuffer overhead ~15x
       let lastEvictAt = 0;
+      let snappedInitialStart = false;
       const pendingChunks: Uint8Array[] = [];
       let pendingBytes = 0;
       let streamDone = false;
@@ -745,7 +1059,7 @@ export function TogetherPlayer({
         while (!cancelled && !streamFailed) {
           // Keep up to 120s buffered ahead so +10s/+20s/+30s skips are instant 0ms RAM seeks
           while (!cancelled && !streamFailed && ms && ms.readyState === 'open') {
-            const bufAhead = sb.buffered.length > 0 ? sb.buffered.end(sb.buffered.length - 1) - videoEl.currentTime : 0;
+            const bufAhead = getBufferedAhead(sb.buffered, videoEl.currentTime);
             if (bufAhead < 120 && pendingBytes < 6 * 1024 * 1024) break;
             await sleep(250);
           }
@@ -771,15 +1085,18 @@ export function TogetherPlayer({
         }
       })();
 
+      ensurePlayheadInBuffer();
+      if (sb.buffered.length > 0) snappedInitialStart = true;
+
       while (!cancelled && ms.readyState === 'open') {
-        const bufAhead = sb.buffered.length > 0 ? sb.buffered.end(sb.buffered.length - 1) - videoEl.currentTime : 0;
-        const minBatch = bufAhead < 15 || streamDone ? 1 : 256 * 1024;
+        const bufAhead = getBufferedAhead(sb.buffered, videoEl.currentTime);
+        const minBatch = bufAhead < 8 || streamDone ? 1 : bufAhead < 20 ? 64 * 1024 : 256 * 1024;
         if (pendingBytes < minBatch && !streamDone && !streamFailed) {
           await new Promise<void>((resolve) => {
             const t = window.setTimeout(() => {
               if (wakePump === onWake) wakePump = null;
               resolve();
-            }, bufAhead < 15 ? 30 : 150);
+            }, bufAhead < 8 ? 10 : 120);
             const onWake = () => {
               window.clearTimeout(t);
               resolve();
@@ -814,6 +1131,12 @@ export function TogetherPlayer({
         if (batch && batch.byteLength > 0) {
           try {
             await appendChunk(batch);
+            if (!snappedInitialStart && sb.buffered.length > 0) {
+              snappedInitialStart = true;
+              ensurePlayheadInBuffer();
+            } else if (bufAhead < 1 && isPlayingRef.current && videoEl.paused) {
+              safePlayVideo(videoEl, false);
+            }
           } catch {
             if (!cancelled) {
               if (!forceTranscode) {
@@ -828,6 +1151,27 @@ export function TogetherPlayer({
             break;
           }
         } else if (streamDone || streamFailed) {
+          const bufferedEndLocal = sb.buffered.length > 0 ? sb.buffered.end(sb.buffered.length - 1) : 0;
+          const bufferedEndAbs = seekBaseRef.current + bufferedEndLocal;
+          const endedPrematurely =
+            streamFailed || (durationRef.current > 15 && bufferedEndAbs < durationRef.current - 5);
+          if (endedPrematurely && !cancelled && streamAutoRetryRef.current < 3) {
+            // Let the user finish watching what is already buffered before seamlessly resuming
+            while (!cancelled && ms.readyState === 'open') {
+              const remain = bufferedEndLocal - videoEl.currentTime;
+              if (remain <= 2.5) break;
+              await sleep(400);
+            }
+            if (!cancelled) {
+              streamAutoRetryRef.current += 1;
+              const resumeAt = Math.max(0, bufferedEndAbs);
+              resumeAfterReloadRef.current = isPlayingRef.current || !videoEl.paused;
+              seekBaseRef.current = resumeAt;
+              setSeekBaseSec(resumeAt);
+              setStreamReloadKey((k) => k + 1);
+              break;
+            }
+          }
           try {
             await waitForUpdateEnd(sb);
             if (!cancelled && ms.readyState === 'open') {
@@ -1142,6 +1486,7 @@ export function TogetherPlayer({
           // fall through to stream reload
         }
       }
+      streamAutoRetryRef.current = 0;
       resumeAfterReloadRef.current = keepPlaying;
       seekBaseRef.current = safeTarget;
       setSeekBaseSec(safeTarget);
@@ -1180,7 +1525,16 @@ export function TogetherPlayer({
       return;
     }
 
-    if (videoRef.current && isHtml5Video && resolvedVideoSrc) {
+    if (nativePlayerOpenRef.current) {
+      syncNativePlayer({
+        isPlaying: room.playback.isPlaying,
+        currentTimeSec: targetTime,
+        playbackRate: room.playback.playbackRate,
+      });
+      return;
+    }
+
+    if (videoRef.current && isHtml5Video && (resolvedVideoSrc || shouldUseHls)) {
       const v = videoRef.current;
       isRemoteSyncRef.current = true;
       const localTime = getEffectiveVideoTime();
@@ -1207,6 +1561,7 @@ export function TogetherPlayer({
     ytReady,
     isHtml5Video,
     resolvedVideoSrc,
+    shouldUseHls,
   ]);
 
   // Smooth clock ticker + gentle drift correction + subtitle cue sync
@@ -1338,6 +1693,60 @@ export function TogetherPlayer({
     onSendPlayback('rate', { playbackRate: nextRate });
   };
 
+  const toggleStreamQuality = () => {
+    const next: '480p' | '720p' = streamQuality === '480p' ? '720p' : '480p';
+    try {
+      window.localStorage.setItem('rocket_stream_quality', next);
+    } catch {
+      // ignore
+    }
+    const resumeTime = getEffectiveVideoTime();
+    const wasPlaying = room.playback.isPlaying || Boolean(videoRef.current && !videoRef.current.paused);
+    streamAutoRetryRef.current = 0;
+    resumeAfterReloadRef.current = wasPlaying;
+    seekBaseRef.current = resumeTime;
+    setSeekBaseSec(resumeTime);
+    setHlsFallbackToMse(false);
+    setStreamQuality(next);
+    setIsBuffering(true);
+    setStreamReloadKey((k) => k + 1);
+  };
+
+  const handleLaunchNativePlayer = () => {
+    if (!nativePlayerAvailable) return;
+    const startSec = getEffectiveVideoTime();
+    let targetUrl = '';
+    let authToken: string | null = null;
+    if (driveFileId) {
+      const token = getDriveAccessToken();
+      if (token) {
+        // Stream DIRECTLY from Google Drive with hardware decoding (zero Cloud Run hop!)
+        targetUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true`;
+        authToken = token;
+      } else {
+        targetUrl = apiUrl(`/api/together/drive-stream/${driveFileId}`);
+      }
+    } else if (room.mediaUrl) {
+      targetUrl = room.mediaUrl.startsWith('/') ? apiUrl(room.mediaUrl) : room.mediaUrl;
+    }
+    if (!targetUrl) return;
+    if (videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+    }
+    const opened = openNativePlayer({
+      url: targetUrl,
+      title: fileNameHint || 'Rocket Player',
+      authToken,
+      startSec,
+      isPlaying: room.playback.isPlaying,
+      playbackRate: room.playback.playbackRate,
+      canControl,
+    });
+    if (opened) {
+      nativePlayerOpenRef.current = true;
+    }
+  };
+
   const handleSelectAudioTrack = (trackIndex: number) => {
     setOpenMenu('none');
     if (nativeAudioTracks.length > 0 && audioTracks.length === 0 && videoRef.current) {
@@ -1354,6 +1763,7 @@ export function TogetherPlayer({
     if (!driveFileId && !localFilename) return;
     const resumeTime = getEffectiveVideoTime();
     const wasPlaying = room.playback.isPlaying || Boolean(videoRef.current && !videoRef.current.paused);
+    streamAutoRetryRef.current = 0;
     resumeAfterReloadRef.current = wasPlaying;
     seekBaseRef.current = resumeTime;
     setSeekBaseSec(resumeTime);
@@ -1460,6 +1870,7 @@ export function TogetherPlayer({
     setVideoError(null);
     setErrorCode(null);
     setDriveConnectMsg(null);
+    setHlsFallbackToMse(false);
     setIsBuffering(true);
     setProbeDone(false);
     setProbeRetryTick((t) => t + 1);
@@ -1545,11 +1956,11 @@ export function TogetherPlayer({
           </div>
         ) : isHtml5Video ? (
           <>
-            {resolvedVideoSrc && !videoError ? (
+            {(resolvedVideoSrc || shouldUseHls) && !videoError ? (
               <video
-                key={isRemuxedStream ? `${resolvedVideoSrc}` : room.mediaUrl}
+                key={isRemuxedStream && !shouldUseHls ? `${resolvedVideoSrc}` : room.mediaUrl}
                 ref={videoRef}
-                src={shouldUseMse ? undefined : resolvedVideoSrc}
+                src={shouldUseHls || shouldUseMse ? undefined : resolvedVideoSrc}
                 playsInline
                 preload="auto"
                 muted={muted}
@@ -1603,6 +2014,16 @@ export function TogetherPlayer({
                   const mediaErrCode = e.currentTarget.error?.code;
                   setAutoplayBlocked(false);
                   setIsBuffering(false);
+                  // If HLS stream failed natively (e.g. Safari HLS quirk), fall back seamlessly to MSE fMP4
+                  if (shouldUseHls) {
+                    if (!forceTranscode) {
+                      setForceTranscode(true);
+                      setStreamReloadKey((k) => k + 1);
+                      return;
+                    }
+                    setHlsFallbackToMse(true);
+                    return;
+                  }
                   // If MSE stream hit a decode error with copied H.264, retry once with safe libx264 transcode
                   if (shouldUseMse) {
                     if (!forceTranscode) {
@@ -1716,6 +2137,16 @@ export function TogetherPlayer({
 
             {/* Crisp Top-Right Overlay Actions */}
             <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
+              {nativePlayerAvailable && isHtml5Video && !videoError ? (
+                <button
+                  type="button"
+                  onClick={handleLaunchNativePlayer}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#7052FF]/90 hover:bg-[#7052FF] border border-white/20 text-white text-[10px] font-bold shadow cursor-pointer backdrop-blur-sm whitespace-nowrap"
+                  title="Open hardware-accelerated direct player (zero server lag)"
+                >
+                  <Zap size={11} /> Fast Player
+                </button>
+              ) : null}
               {canScreenShare && !localScreenStream && !videoError ? (
                 <button
                   type="button"
@@ -1816,6 +2247,15 @@ export function TogetherPlayer({
                     >
                       {driveConnecting ? <Loader2 size={13} className="animate-spin text-slate-700" /> : <GoogleLogoMark size={14} />}
                       {driveAuth.connected ? 'Switch Google Account' : 'Connect Google Drive'}
+                    </button>
+                  ) : null}
+                  {nativePlayerAvailable && isHtml5Video ? (
+                    <button
+                      type="button"
+                      onClick={handleLaunchNativePlayer}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-bold text-white bg-[#7052FF] cursor-pointer"
+                    >
+                      <Zap size={12} /> Open Fast Player
                     </button>
                   ) : null}
                   <button
@@ -2189,6 +2629,21 @@ export function TogetherPlayer({
                 >
                   {room.playback.playbackRate}x
                 </button>
+                {isRemuxedStream ? (
+                  <button
+                    type="button"
+                    onClick={toggleStreamQuality}
+                    className="px-2 py-1 rounded-full text-[10px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                    style={{
+                      backgroundColor:
+                        streamQuality === '480p' ? 'var(--rk-accent-subtle)' : 'var(--rk-surface-secondary)',
+                      color: streamQuality === '480p' ? 'var(--rk-accent)' : 'var(--rk-text-secondary)',
+                    }}
+                    title="Switch stream quality (480p Fast vs 720p HD)"
+                  >
+                    {streamQuality}
+                  </button>
+                ) : null}
               </>
             ) : localScreenStream ? (
               <button

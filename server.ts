@@ -2388,11 +2388,17 @@ async function startServer() {
   function getDriveTokenFromRequest(
     req: express.Request,
     expectedFileId: string,
+    ticketOverride?: string,
   ): { token: string | null; ticketInvalid: boolean } {
     const headerToken = sanitizeDriveAccessToken(req.headers['x-drive-token']);
     if (headerToken) return { token: headerToken, ticketInvalid: false };
 
-    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+    const ticket =
+      typeof ticketOverride === 'string' && ticketOverride.trim()
+        ? ticketOverride.trim()
+        : typeof req.query.ticket === 'string'
+          ? req.query.ticket.trim()
+          : '';
     if (!ticket) return { token: null, ticketInvalid: false };
     const entry = driveStreamTickets.get(ticket);
     if (!entry || Date.now() >= entry.expiresAt || entry.fileId !== expectedFileId) {
@@ -3382,6 +3388,14 @@ async function startServer() {
   // Short-lived cache of redirected Google Drive CDN URLs so seeks and audio
   // language switches jump straight to the CDN byte range without re-redirecting.
   const driveCdnUrlCache = new Map<string, { url: string; expiresAt: number }>();
+  // Short-lived RAM cache of the first 512KB (container header) of Drive files
+  // so ffmpeg seeks & language switches skip the repeated bytes=0- Google round-trip.
+  const DRIVE_HEADER_CACHE_BYTES = 512 * 1024;
+  const DRIVE_HEADER_CACHE_MAX_FILES = 16;
+  const driveHeaderCache = new Map<
+    string,
+    { data: Buffer; totalSize: number; contentType: string; expiresAt: number }
+  >();
   let mediaBridgeServer: http.Server | null = null;
   let mediaBridgePort: number | null = null;
   let mediaBridgeStartPromise: Promise<number> | null = null;
@@ -3447,14 +3461,41 @@ async function startServer() {
         if (entry.cookieHeader) {
           extraHeaders.Cookie = entry.cookieHeader;
         }
-        if (typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range)) {
-          extraHeaders.Range = req.headers.range;
+        const reqRange = typeof req.headers.range === 'string' && /^bytes=\d*-\d*$/.test(req.headers.range)
+          ? req.headers.range
+          : '';
+        if (reqRange) {
+          extraHeaders.Range = reqRange;
+        }
+
+        const cdnCacheKey = `${entry.url}:${crypto.createHash('sha256').update(entry.authHeader || entry.cookieHeader || '').digest('hex').slice(0, 12)}`;
+        const rangeMatch = reqRange ? reqRange.match(/^bytes=(\d*)-(\d*)$/) : null;
+        const rangeStart = rangeMatch && rangeMatch[1] ? Number(rangeMatch[1]) : 0;
+        const rangeEnd = rangeMatch && rangeMatch[2] ? Number(rangeMatch[2]) : null;
+        const isZeroStartReq = req.method === 'GET' && rangeStart === 0;
+
+        if (entry.isDrive && isZeroStartReq) {
+          const cachedHeader = driveHeaderCache.get(cdnCacheKey);
+          if (cachedHeader && cachedHeader.expiresAt > Date.now() && cachedHeader.data.length > 0) {
+            const sliceEnd =
+              rangeEnd !== null
+                ? Math.min(rangeEnd, cachedHeader.data.length - 1)
+                : cachedHeader.data.length - 1;
+            const body = cachedHeader.data.subarray(0, sliceEnd + 1);
+            req.socket.setNoDelay(true);
+            res.statusCode = 206;
+            if (cachedHeader.contentType) res.setHeader('Content-Type', cachedHeader.contentType);
+            res.setHeader('Content-Range', `bytes 0-${sliceEnd}/${cachedHeader.totalSize}`);
+            res.setHeader('Content-Length', String(body.length));
+            res.setHeader('Accept-Ranges', 'bytes');
+            res.end(body);
+            return;
+          }
         }
 
         let upstreamResp: Response | null = null;
         try {
           let followed: { response: Response; finalUrl: string } | null = null;
-          const cdnCacheKey = `${entry.url}:${crypto.createHash('sha256').update(entry.authHeader || entry.cookieHeader || '').digest('hex').slice(0, 12)}`;
           const sharedCached = driveCdnUrlCache.get(cdnCacheKey);
           const candidateDirectUrl =
             entry.cachedDirectUrl && entry.cachedDirectExpiresAt && entry.cachedDirectExpiresAt > Date.now()
@@ -3571,12 +3612,64 @@ async function startServer() {
           const nodeStream = Readable.fromWeb(upstreamResp.body as unknown as NodeWebReadableStream<Uint8Array>, {
             highWaterMark: 1024 * 1024,
           });
+          // Quietly cache the first 512KB of Drive files on the initial byte-0 read
+          // so subsequent seeks & language switches read the container header from RAM.
+          let cacheChunks: Buffer[] | null = null;
+          let cacheBytes = 0;
+          let cacheTotalSize = 0;
+          if (entry.isDrive && isZeroStartReq && !driveHeaderCache.has(cdnCacheKey)) {
+            if (contentRange) {
+              const totalMatch = contentRange.match(/\/(\d+)\s*$/);
+              if (totalMatch) cacheTotalSize = Number(totalMatch[1]) || 0;
+            } else if (contentLength) {
+              cacheTotalSize = Number(contentLength) || 0;
+            }
+            if (cacheTotalSize >= 64 * 1024) {
+              cacheChunks = [];
+            }
+          }
+          const finalizeHeaderCache = () => {
+            if (!cacheChunks || cacheBytes < 64 * 1024) return;
+            const combined = Buffer.concat(cacheChunks);
+            const slice = combined.length > DRIVE_HEADER_CACHE_BYTES
+              ? combined.subarray(0, DRIVE_HEADER_CACHE_BYTES)
+              : combined;
+            if (driveHeaderCache.size >= DRIVE_HEADER_CACHE_MAX_FILES) {
+              const oldest = driveHeaderCache.keys().next().value;
+              if (oldest) driveHeaderCache.delete(oldest);
+            }
+            driveHeaderCache.set(cdnCacheKey, {
+              data: slice,
+              totalSize: cacheTotalSize,
+              contentType: ct,
+              expiresAt: Date.now() + 5 * 60 * 1000,
+            });
+            cacheChunks = null;
+          };
+          if (cacheChunks) {
+            nodeStream.on('data', (chunk: Buffer | Uint8Array) => {
+              if (!cacheChunks) return;
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              const remaining = DRIVE_HEADER_CACHE_BYTES - cacheBytes;
+              if (remaining > 0) {
+                const take = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+                cacheChunks.push(Buffer.from(take));
+                cacheBytes += take.length;
+              }
+              if (cacheBytes >= DRIVE_HEADER_CACHE_BYTES) {
+                finalizeHeaderCache();
+              }
+            });
+            nodeStream.once('end', finalizeHeaderCache);
+            nodeStream.once('close', finalizeHeaderCache);
+          }
           const abortUpstream = () => {
             if (!nodeStream.destroyed) nodeStream.destroy();
           };
           req.once('close', abortUpstream);
           res.once('close', abortUpstream);
           nodeStream.on('error', () => {
+            cacheChunks = null;
             if (!res.writableEnded) res.destroy();
           });
           nodeStream.pipe(res);
@@ -4116,6 +4209,7 @@ async function startServer() {
       videoCodec?: string;
       videoPixFmt?: string;
       forceTranscode?: boolean;
+      quality?: '480p' | '720p';
       onFailBeforeHeaders?: (stderrText: string, timedOut: boolean) => boolean;
     },
   ) {
@@ -4158,6 +4252,7 @@ async function startServer() {
         const args: string[] = [
           '-hide_banner',
           '-loglevel', 'error',
+          '-threads', '0',
           '-probesize', probeSize,
           '-analyzeduration', probeSize,
           '-fflags', '+fastseek+genpts',
@@ -4171,18 +4266,19 @@ async function startServer() {
         args.push('-i', effectiveInput);
         args.push('-map', '0:v:0');
         args.push('-map', `0:a:${opts.audioIndex}?`);
+        const is720 = opts.quality === '720p';
         if (canCopyVideo) {
           args.push('-c:v', 'copy');
         } else {
           args.push(
-            '-vf', "scale='min(1280,iw)':-2",
+            '-vf', is720 ? "scale='min(1280,iw)':-2:flags=fast_bilinear" : "scale='min(854,iw)':-2:flags=fast_bilinear",
             '-c:v', 'libx264',
             '-preset', 'ultrafast',
             '-tune', 'zerolatency',
             '-threads', '0',
-            '-crf', '25',
-            '-maxrate', '2500k',
-            '-bufsize', '5000k',
+            '-crf', is720 ? '26' : '28',
+            '-maxrate', is720 ? '1800k' : '1000k',
+            '-bufsize', is720 ? '3600k' : '2000k',
             '-profile:v', 'main',
             '-pix_fmt', 'yuv420p',
             '-g', '48',
@@ -4192,16 +4288,15 @@ async function startServer() {
         }
         args.push(
           '-c:a', 'aac',
-          '-b:a', '128k',
+          '-b:a', is720 ? '128k' : '96k',
           '-ac', '2',
+          '-max_muxing_queue_size', '1024',
           '-avoid_negative_ts', 'make_zero',
-          '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+          '-movflags', 'empty_moov+default_base_moof',
+          '-frag_duration', canCopyVideo ? '1000000' : '500000',
           '-flush_packets', '1',
+          '-f', 'mp4', 'pipe:1',
         );
-        if (!canCopyVideo) {
-          args.push('-frag_duration', '500000');
-        }
-        args.push('-f', 'mp4', 'pipe:1');
 
         const proc = spawn(ffmpegPath, args, { shell: false });
         let killed = false;
@@ -4253,6 +4348,7 @@ async function startServer() {
             res.setHeader('Content-Type', 'video/mp4');
             res.setHeader('Accept-Ranges', 'none');
             res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('X-Accel-Buffering', 'no');
             res.setHeader('X-Content-Type-Options', 'nosniff');
             res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
             res.flushHeaders();
@@ -4353,6 +4449,7 @@ async function startServer() {
     sourceType: string,
     mediaUrl: string,
     req?: express.Request,
+    ticketOverride?: string,
   ): Promise<
     | {
         ok: true;
@@ -4370,7 +4467,9 @@ async function startServer() {
       if (!fileId || !/^[a-zA-Z0-9_-]{15,80}$/.test(fileId)) {
         return { ok: false, status: 400, code: 'invalid', message: 'Invalid Google Drive file ID.' };
       }
-      const tokenCheck = req ? getDriveTokenFromRequest(req, fileId) : { token: null, ticketInvalid: false };
+      const tokenCheck = req
+        ? getDriveTokenFromRequest(req, fileId, ticketOverride)
+        : { token: null, ticketInvalid: false };
       if (tokenCheck.ticketInvalid) {
         return {
           ok: false,
@@ -4693,6 +4792,7 @@ async function startServer() {
         // Fall through to safe libx264 transcode
       }
     }
+    const quality: '480p' | '720p' = req.query.quality === '720p' ? '720p' : '480p';
     streamWithFfmpeg(req, res, filePath, {
       isDrive: false,
       audioIndex,
@@ -4700,7 +4800,369 @@ async function startServer() {
       videoCodec: cachedInfo?.videoCodec,
       videoPixFmt: cachedInfo?.videoPixFmt,
       forceTranscode,
+      quality,
     });
+  });
+
+  // ── Short-Segment HLS Live Transcoding (2s chunks, 480p Fast / 720p HD) ──
+  const HLS_ROOT_DIR = path.join(os.tmpdir(), 'rocket-hls');
+  const HLS_MAX_SESSIONS = 4;
+  const HLS_IDLE_TTL_MS = 65_000;
+  try {
+    fs.rmSync(HLS_ROOT_DIR, { recursive: true, force: true });
+    fs.mkdirSync(HLS_ROOT_DIR, { recursive: true });
+  } catch {
+    // ignore startup cleanup error
+  }
+
+  interface HlsSession {
+    id: string;
+    dir: string;
+    playlistPath: string;
+    proc: ReturnType<typeof spawn> | null;
+    bridge: MediaBridgeHandle | null;
+    quality: '480p' | '720p';
+    mode: 'copy' | 'transcode';
+    createdAt: number;
+    lastAccessAt: number;
+    exited: boolean;
+    exitCode: number | null;
+    exitSignal: NodeJS.Signals | null;
+    stderrBuf: string;
+    ready: boolean;
+  }
+
+  const hlsSessions = new Map<string, HlsSession>();
+
+  const destroyHlsSession = (id: string) => {
+    const s = hlsSessions.get(id);
+    if (!s) return;
+    hlsSessions.delete(id);
+    if (s.proc && !s.exited) {
+      try {
+        s.proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    s.bridge?.dispose();
+    s.bridge = null;
+    try {
+      fs.rmSync(s.dir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  };
+
+  setInterval(() => {
+    const now = Date.now();
+    for (const [id, s] of hlsSessions) {
+      if (now - s.lastAccessAt > HLS_IDLE_TTL_MS || (s.exited && now - s.lastAccessAt > 25_000)) {
+        destroyHlsSession(id);
+      }
+    }
+  }, 15_000).unref();
+
+  app.post('/api/together/hls/start', async (req, res) => {
+    const ffmpegPath = resolveBinaryPath('ffmpeg');
+    if (!ffmpegPath) {
+      res.status(501).json({
+        ok: false,
+        errorCode: 'remux_unavailable',
+        error: 'Live video transcoding (ffmpeg) is not installed on this server.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      sourceType?: string;
+      mediaUrl?: string;
+      ticket?: string;
+      audioIndex?: number;
+      startSec?: number;
+      quality?: string;
+      forceTranscode?: boolean;
+      replaceSessionId?: string;
+    };
+
+    const sourceType = String(body.sourceType || '').trim();
+    const mediaUrl = String(body.mediaUrl || '').trim();
+    if (!sourceType || !mediaUrl) {
+      res.status(400).json({ ok: false, errorCode: 'invalid', error: 'sourceType and mediaUrl are required.' });
+      return;
+    }
+
+    if (typeof body.replaceSessionId === 'string' && /^[a-f0-9-]{36}$/.test(body.replaceSessionId)) {
+      destroyHlsSession(body.replaceSessionId);
+    }
+
+    const ticketOverride = typeof body.ticket === 'string' && body.ticket.trim() ? body.ticket.trim() : undefined;
+    const target = await resolveInputForTrackEndpoint(sourceType, mediaUrl, req, ticketOverride);
+    if (!target.ok) {
+      res.status(target.status).json({ ok: false, errorCode: target.code, error: target.message });
+      return;
+    }
+
+    const audioRaw = Number(body.audioIndex ?? 0);
+    const audioIndex = Number.isInteger(audioRaw) && audioRaw >= 0 && audioRaw <= 31 ? audioRaw : 0;
+    const startRaw = Number(body.startSec ?? 0);
+    const startSec = Number.isFinite(startRaw) && startRaw > 0 ? Math.min(86_400, startRaw) : 0;
+    const quality: '480p' | '720p' = body.quality === '720p' ? '720p' : '480p';
+    const forceTranscode = Boolean(body.forceTranscode);
+
+    let cachedInfo = mediaTracksCache.get(target.cacheKey);
+    if (!cachedInfo && !forceTranscode) {
+      try {
+        cachedInfo = await probeMediaTracks(target.cacheKey, target.input, {
+          sourceKind: target.sourceKind,
+          fileName: target.fileName,
+          cookieHeader: target.cookieHeader,
+          authHeader: target.authHeader,
+        });
+      } catch {
+        // Fall through to safe libx264 transcode
+      }
+    }
+
+    // For HLS we always copy only when the source is 8-bit H.264 AND user didn't pick 480p Fast on a heavy transcode
+    const canCopyVideo =
+      !forceTranscode &&
+      cachedInfo?.videoCodec === 'h264' &&
+      (!cachedInfo?.videoPixFmt || cachedInfo.videoPixFmt === 'yuv420p') &&
+      quality === '720p';
+
+    while (hlsSessions.size >= HLS_MAX_SESSIONS) {
+      let oldestId: string | null = null;
+      let oldestTs = Infinity;
+      for (const [id, s] of hlsSessions) {
+        if (s.lastAccessAt < oldestTs) {
+          oldestTs = s.lastAccessAt;
+          oldestId = id;
+        }
+      }
+      if (oldestId) destroyHlsSession(oldestId);
+      else break;
+    }
+
+    let bridge: MediaBridgeHandle | null = null;
+    try {
+      bridge = await createInternalMediaBridgeIfRemote(target.input, {
+        isDrive: target.sourceKind === 'drive',
+        cookieHeader: target.cookieHeader,
+        authHeader: target.authHeader,
+      });
+    } catch {
+      res.status(502).json({ ok: false, errorCode: 'unavailable', error: 'Could not initialize video stream.' });
+      return;
+    }
+
+    const sessionId = crypto.randomUUID();
+    const dir = path.join(HLS_ROOT_DIR, sessionId);
+    fs.mkdirSync(dir, { recursive: true });
+    const playlistPath = path.join(dir, 'index.m3u8');
+    const segmentPattern = path.join(dir, 'seg_%05d.ts');
+
+    const effectiveInput = bridge ? bridge.url : target.input;
+    const probeSize = cachedInfo?.videoCodec ? '500000' : '1200000';
+    const is720 = quality === '720p';
+    const args: string[] = [
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-threads', '0',
+      '-probesize', probeSize,
+      '-analyzeduration', probeSize,
+      '-fflags', '+fastseek+genpts',
+    ];
+    if (startSec > 0.5) {
+      if (canCopyVideo) args.push('-noaccurate_seek');
+      args.push('-ss', startSec.toFixed(2));
+    }
+    args.push('-i', effectiveInput);
+    args.push('-map', '0:v:0');
+    args.push('-map', `0:a:${audioIndex}?`);
+    if (canCopyVideo) {
+      args.push('-c:v', 'copy');
+    } else {
+      args.push(
+        '-vf', is720 ? "scale='min(1280,iw)':-2:flags=fast_bilinear" : "scale='min(854,iw)':-2:flags=fast_bilinear",
+        '-c:v', 'libx264',
+        '-preset', 'ultrafast',
+        '-tune', 'zerolatency',
+        '-threads', '0',
+        '-crf', is720 ? '26' : '28',
+        '-maxrate', is720 ? '1800k' : '1000k',
+        '-bufsize', is720 ? '3600k' : '2000k',
+        '-profile:v', 'main',
+        '-pix_fmt', 'yuv420p',
+        '-g', '48',
+        '-keyint_min', '48',
+        '-sc_threshold', '0',
+      );
+    }
+    args.push(
+      '-c:a', 'aac',
+      '-b:a', is720 ? '128k' : '96k',
+      '-ac', '2',
+      '-max_muxing_queue_size', '1024',
+      '-avoid_negative_ts', 'make_zero',
+      '-f', 'hls',
+      '-hls_time', '2',
+      '-hls_init_time', '1',
+      '-hls_list_size', '45',
+      '-hls_flags', 'delete_segments+independent_segments+temp_file',
+      '-hls_segment_filename', segmentPattern,
+      playlistPath,
+    );
+
+    const session: HlsSession = {
+      id: sessionId,
+      dir,
+      playlistPath,
+      proc: null,
+      bridge,
+      quality,
+      mode: canCopyVideo ? 'copy' : 'transcode',
+      createdAt: Date.now(),
+      lastAccessAt: Date.now(),
+      exited: false,
+      exitCode: null,
+      exitSignal: null,
+      stderrBuf: '',
+      ready: false,
+    };
+
+    const proc = spawn(ffmpegPath, args, { shell: false });
+    session.proc = proc;
+    hlsSessions.set(sessionId, session);
+
+    proc.stderr.on('data', (chunk: Buffer) => {
+      if (session.stderrBuf.length < 4096) {
+        session.stderrBuf += chunk.toString('utf8');
+      }
+    });
+    proc.on('error', (err) => {
+      session.exited = true;
+      session.stderrBuf += `\n${err.message}`;
+      session.bridge?.dispose();
+      session.bridge = null;
+    });
+    proc.on('close', (code, signal) => {
+      session.exited = true;
+      session.exitCode = code;
+      session.exitSignal = signal;
+      session.bridge?.dispose();
+      session.bridge = null;
+    });
+
+    res.json({
+      ok: true,
+      sessionId,
+      playlistUrl: `/api/together/hls/${sessionId}/playlist.m3u8`,
+      quality,
+      mode: session.mode,
+    });
+  });
+
+  app.get('/api/together/hls/:sessionId/playlist.m3u8', async (req, res) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!/^[a-f0-9-]{36}$/.test(sessionId)) {
+      res.status(400).send('Invalid session ID');
+      return;
+    }
+    const session = hlsSessions.get(sessionId);
+    if (!session) {
+      res.status(404).json({ errorCode: 'session_expired', error: 'Stream session expired. Tap Retry.' });
+      return;
+    }
+    session.lastAccessAt = Date.now();
+
+    // Wait up to 22s for the very first playlist + segment to be written atomically
+    if (!session.ready) {
+      const deadline = Date.now() + 22_000;
+      let aborted = false;
+      const onClose = () => {
+        if (!res.writableEnded) aborted = true;
+      };
+      req.once('close', onClose);
+      while (!aborted && Date.now() < deadline) {
+        if (fs.existsSync(session.playlistPath)) {
+          try {
+            const text = fs.readFileSync(session.playlistPath, 'utf8');
+            if (text.includes('seg_')) {
+              session.ready = true;
+              break;
+            }
+          } catch {
+            // retry shortly
+          }
+        }
+        if (session.exited) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      req.off('close', onClose);
+      if (aborted || res.writableEnded) return;
+    }
+
+    if (!session.ready || !fs.existsSync(session.playlistPath)) {
+      const info = classifyFfmpegError(
+        session.stderrBuf,
+        !session.exited,
+        session.bridge?.getLastStatus(),
+        session.bridge?.getLastError(),
+        session.exitSignal,
+      );
+      destroyHlsSession(sessionId);
+      res.status(info.status).json({ errorCode: info.code, error: info.message });
+      return;
+    }
+
+    try {
+      const text = fs.readFileSync(session.playlistPath, 'utf8');
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.send(text);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  app.get('/api/together/hls/:sessionId/:segment', (req, res) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const segment = String(req.params.segment || '').trim();
+    if (!/^[a-f0-9-]{36}$/.test(sessionId) || !/^seg_\d{5}\.ts$/.test(segment)) {
+      res.status(400).end();
+      return;
+    }
+    const session = hlsSessions.get(sessionId);
+    if (!session) {
+      res.status(404).end();
+      return;
+    }
+    session.lastAccessAt = Date.now();
+    const segPath = path.resolve(session.dir, segment);
+    if (!segPath.startsWith(session.dir + path.sep) || !fs.existsSync(segPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'video/mp2t');
+    res.setHeader('Cache-Control', 'private, max-age=120');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    const stream = fs.createReadStream(segPath);
+    stream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+    stream.pipe(res);
+  });
+
+  app.post('/api/together/hls/:sessionId/stop', (req, res) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (/^[a-f0-9-]{36}$/.test(sessionId)) {
+      destroyHlsSession(sessionId);
+    }
+    res.json({ ok: true });
   });
 
   // Smart Google Drive streaming proxy: bypasses virus-scan HTML pages, handles cookies,
@@ -4755,6 +5217,7 @@ async function startServer() {
           // Fall through to safe libx264 transcode
         }
       }
+      const quality: '480p' | '720p' = req.query.quality === '720p' ? '720p' : '480p';
       streamWithFfmpeg(req, res, resolved.url, {
         isDrive: true,
         cookieHeader: resolved.cookieHeader,
@@ -4764,6 +5227,7 @@ async function startServer() {
         videoCodec: cachedInfo?.videoCodec,
         videoPixFmt: cachedInfo?.videoPixFmt,
         forceTranscode,
+        quality,
         onFailBeforeHeaders: usingDriveAuth
           ? undefined
           : (stderrText) => {
@@ -4784,6 +5248,7 @@ async function startServer() {
                     startSec,
                     videoCodec: cachedInfo?.videoCodec,
                     videoPixFmt: cachedInfo?.videoPixFmt,
+                    quality,
                   });
                 })
                 .catch(() => {
@@ -4891,6 +5356,7 @@ async function startServer() {
     res.setHeader('Content-Type', inferVideoMime(rawCt, fileName));
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     const contentRange = upstream.headers.get('content-range');

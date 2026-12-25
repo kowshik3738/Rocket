@@ -201,6 +201,12 @@ jobs:
               '        <service\n            android:name="kowshik.rocket.RocketScreenShareService"\n            android:exported="false"\n            android:foregroundServiceType="mediaProjection" />\n    </application>'
             );
           }
+          if (!xml.includes('kowshik.rocket.RocketPlayerActivity')) {
+            xml = xml.replace(
+              '</application>',
+              '        <activity\n            android:name="kowshik.rocket.RocketPlayerActivity"\n            android:exported="false"\n            android:theme="@style/Theme.AppCompat.NoActionBar"\n            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard"\n            android:launchMode="singleTop"\n            android:supportsPictureInPicture="true" />\n    </application>'
+            );
+          }
           if (xml.includes('android:windowSoftInputMode=')) {
             xml = xml.replace(/android:windowSoftInputMode="[^"]*"/, 'android:windowSoftInputMode="adjustResize"');
           } else {
@@ -258,6 +264,11 @@ jobs:
             appGradleText += `\ndependencies {\n    implementation "com.google.firebase:firebase-messaging:\${rootProject.hasProperty('firebaseMessagingVersion') ? rootProject.ext.firebaseMessagingVersion : '25.0.1'}"\n}\n`;
             fs.writeFileSync(appBuildGradle, appGradleText, 'utf8');
             console.log('Added firebase-messaging dependency to android/app/build.gradle');
+          }
+          if (!appGradleText.includes('androidx.media3:media3-exoplayer')) {
+            appGradleText += `\ndependencies {\n    implementation "androidx.media3:media3-exoplayer:1.5.1"\n    implementation "androidx.media3:media3-exoplayer-hls:1.5.1"\n    implementation "androidx.media3:media3-ui:1.5.1"\n    implementation "androidx.media3:media3-common:1.5.1"\n}\n`;
+            fs.writeFileSync(appBuildGradle, appGradleText, 'utf8');
+            console.log('Added Media3 ExoPlayer dependencies to android/app/build.gradle');
           }
 
           fs.writeFileSync(
@@ -1619,6 +1630,7 @@ jobs:
                   if (getBridge() != null && getBridge().getWebView() != null) {
                       getBridge().getWebView().addJavascriptInterface(new RocketNativeCallBridge(), "RocketNativeCall");
                       getBridge().getWebView().addJavascriptInterface(new RocketNativeScreenBridge(), "RocketNativeScreen");
+                      getBridge().getWebView().addJavascriptInterface(new RocketNativePlayerBridge(), "RocketNativePlayer");
                   }
                   getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
                       @Override
@@ -1739,6 +1751,20 @@ jobs:
               public void notifyNativeScreenError(String message) {
                   String safe = JSONObject.quote(message != null ? message : "Screen share cancelled");
                   evalJs("window.__rocketOnNativeScreenError && window.__rocketOnNativeScreenError(" + safe + ");");
+              }
+
+              public void notifyNativePlayerEvent(String type, long positionMs, boolean isPlaying, float playbackRate, String errorMsg) {
+                  try {
+                      JSONObject obj = new JSONObject();
+                      obj.put("type", type != null ? type : "closed");
+                      obj.put("positionMs", Math.max(0L, positionMs));
+                      obj.put("isPlaying", isPlaying);
+                      obj.put("playbackRate", playbackRate > 0f ? playbackRate : 1.0f);
+                      if (errorMsg != null && !errorMsg.isEmpty()) {
+                          obj.put("error", errorMsg);
+                      }
+                      evalJs("window.dispatchEvent(new CustomEvent('rocket-native-player-event',{detail:" + obj.toString() + "}));");
+                  } catch (Throwable ignored) {}
               }
 
               private void evalJs(String js) {
@@ -1908,11 +1934,467 @@ jobs:
                       RocketScreenShareManager.ackFrame();
                   }
               }
+
+              public class RocketNativePlayerBridge {
+                  @JavascriptInterface
+                  public boolean isSupported() {
+                      return true;
+                  }
+
+                  @JavascriptInterface
+                  public void openPlayer(
+                      String url,
+                      String title,
+                      String authToken,
+                      long startMs,
+                      boolean isPlaying,
+                      double playbackRate,
+                      boolean canControl
+                  ) {
+                      if (url == null || url.trim().isEmpty()) return;
+                      runOnUiThread(() -> {
+                          try {
+                              RocketPlayerActivity.launch(
+                                  MainActivity.this,
+                                  url.trim(),
+                                  title != null ? title : "Rocket Player",
+                                  authToken != null ? authToken : "",
+                                  Math.max(0L, startMs),
+                                  isPlaying,
+                                  (float) (playbackRate > 0 ? playbackRate : 1.0),
+                                  canControl
+                              );
+                          } catch (Throwable err) {
+                              notifyNativePlayerEvent("error", 0L, false, 1.0f, "Could not launch native player.");
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void syncState(boolean isPlaying, long currentMs, double playbackRate) {
+                      RocketPlayerActivity.syncFromRoom(
+                          isPlaying,
+                          Math.max(0L, currentMs),
+                          (float) (playbackRate > 0 ? playbackRate : 1.0)
+                      );
+                  }
+
+                  @JavascriptInterface
+                  public void closePlayer() {
+                      RocketPlayerActivity.closeActive();
+                  }
+              }
           }
           `
           );
 
-          console.log('Wrote native Android call, audio-routing & screen-share handlers to ' + dir);
+          fs.writeFileSync(
+            path.join(dir, 'RocketPlayerActivity.java'),
+          `package kowshik.rocket;
+
+          import android.app.AlertDialog;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ActivityInfo;
+          import android.content.res.Configuration;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import androidx.media3.common.C;
+          import androidx.media3.common.Format;
+          import androidx.media3.common.MediaItem;
+          import androidx.media3.common.PlaybackException;
+          import androidx.media3.common.PlaybackParameters;
+          import androidx.media3.common.Player;
+          import androidx.media3.common.TrackSelectionOverride;
+          import androidx.media3.common.Tracks;
+          import androidx.media3.datasource.DefaultDataSource;
+          import androidx.media3.datasource.DefaultHttpDataSource;
+          import androidx.media3.exoplayer.DefaultLoadControl;
+          import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+          import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+          import androidx.media3.ui.PlayerView;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          public class RocketPlayerActivity extends AppCompatActivity {
+              private static volatile RocketPlayerActivity activeInstance;
+              // Strictly in-memory handoff so Google Drive OAuth tokens are never stored in Intent extras or disk.
+              private static volatile String pendingAuthToken = "";
+              private static volatile String pendingUrl = "";
+              private static volatile String pendingTitle = "Rocket Player";
+              private static volatile long pendingStartMs = 0L;
+              private static volatile boolean pendingIsPlaying = true;
+              private static volatile float pendingPlaybackRate = 1.0f;
+              private static volatile boolean pendingCanControl = true;
+
+              private ExoPlayer player;
+              private DefaultTrackSelector trackSelector;
+              private PlayerView playerView;
+              private boolean canControl = true;
+              private boolean suppressingSync = false;
+              private long lastEmittedPosMs = 0L;
+
+              public static void launch(
+                  Context ctx,
+                  String url,
+                  String title,
+                  String authToken,
+                  long startMs,
+                  boolean isPlaying,
+                  float playbackRate,
+                  boolean canControl
+              ) {
+                  pendingUrl = url != null ? url : "";
+                  pendingTitle = title != null && !title.isEmpty() ? title : "Rocket Player";
+                  pendingAuthToken = authToken != null ? authToken : "";
+                  pendingStartMs = Math.max(0L, startMs);
+                  pendingIsPlaying = isPlaying;
+                  pendingPlaybackRate = playbackRate > 0f ? playbackRate : 1.0f;
+                  pendingCanControl = canControl;
+                  Intent intent = new Intent(ctx, RocketPlayerActivity.class);
+                  intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  ctx.startActivity(intent);
+              }
+
+              public static void syncFromRoom(boolean isPlaying, long currentMs, float playbackRate) {
+                  RocketPlayerActivity inst = activeInstance;
+                  if (inst == null || inst.isFinishing() || inst.isDestroyed()) return;
+                  inst.runOnUiThread(() -> {
+                      if (inst.player == null) return;
+                      inst.suppressingSync = true;
+                      try {
+                          long localMs = inst.player.getCurrentPosition();
+                          if (Math.abs(localMs - currentMs) > 1800L) {
+                              inst.player.seekTo(Math.max(0L, currentMs));
+                          }
+                          if (Math.abs(inst.player.getPlaybackParameters().speed - playbackRate) > 0.01f) {
+                              inst.player.setPlaybackParameters(new PlaybackParameters(playbackRate > 0f ? playbackRate : 1.0f));
+                          }
+                          if (inst.player.getPlayWhenReady() != isPlaying) {
+                              inst.player.setPlayWhenReady(isPlaying);
+                          }
+                      } catch (Throwable ignored) {}
+                      inst.playerView.postDelayed(() -> inst.suppressingSync = false, 450L);
+                  });
+              }
+
+              public static void closeActive() {
+                  RocketPlayerActivity inst = activeInstance;
+                  if (inst != null && !inst.isFinishing()) {
+                      inst.runOnUiThread(inst::finish);
+                  }
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  activeInstance = this;
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  hideSystemBars();
+
+                  final String url = pendingUrl;
+                  final String title = pendingTitle;
+                  final String token = pendingAuthToken;
+                  final long startMs = pendingStartMs;
+                  final boolean startPlaying = pendingIsPlaying;
+                  final float startRate = pendingPlaybackRate;
+                  canControl = pendingCanControl;
+                  // Clear token immediately from static handoff memory
+                  pendingAuthToken = "";
+
+                  if (url == null || url.isEmpty()) {
+                      finish();
+                      return;
+                  }
+
+                  FrameLayout root = new FrameLayout(this);
+                  root.setBackgroundColor(Color.parseColor("#080A11"));
+
+                  playerView = new PlayerView(this);
+                  playerView.setLayoutParams(new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT
+                  ));
+                  playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS);
+                  playerView.setControllerShowTimeoutMs(3500);
+                  playerView.setKeepScreenOn(true);
+                  root.addView(playerView);
+
+                  // Clean top overlay bar synced to ExoPlayer controller visibility
+                  LinearLayout topBar = new LinearLayout(this);
+                  topBar.setOrientation(LinearLayout.HORIZONTAL);
+                  topBar.setGravity(Gravity.CENTER_VERTICAL);
+                  int pad = dp(12);
+                  topBar.setPadding(pad, dp(10), pad, dp(10));
+                  topBar.setBackgroundColor(Color.argb(145, 8, 10, 17));
+                  FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT,
+                      Gravity.TOP
+                  );
+                  topBar.setLayoutParams(topLp);
+
+                  TextView backBtn = makePillButton("← Back", () -> finish());
+                  topBar.addView(backBtn);
+
+                  TextView titleView = new TextView(this);
+                  titleView.setText(title);
+                  titleView.setTextColor(Color.WHITE);
+                  titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                  titleView.setSingleLine(true);
+                  titleView.setPadding(dp(10), 0, dp(10), 0);
+                  LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                  titleView.setLayoutParams(tvLp);
+                  topBar.addView(titleView);
+
+                  topBar.addView(makePillButton("Audio", () -> showTrackDialog(C.TRACK_TYPE_AUDIO, "Audio Language")));
+                  topBar.addView(spacer(dp(6)));
+                  topBar.addView(makePillButton("CC", () -> showTrackDialog(C.TRACK_TYPE_TEXT, "Subtitles")));
+                  topBar.addView(spacer(dp(6)));
+                  topBar.addView(makePillButton("Rotate", this::toggleOrientation));
+                  root.addView(topBar);
+
+                  playerView.setControllerVisibilityListener((PlayerView.ControllerVisibilityListener) visibility ->
+                      topBar.setVisibility(visibility)
+                  );
+
+                  setContentView(root);
+
+                  // Build fast-start, generous read-ahead HTTP ExoPlayer straight to Google Drive
+                  DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+                      .setAllowCrossProtocolRedirects(true)
+                      .setConnectTimeoutMs(15_000)
+                      .setReadTimeoutMs(25_000)
+                      .setUserAgent("RocketPlayer/1.0 (Android)");
+                  if (token != null && !token.isEmpty()) {
+                      Map<String, String> headers = new HashMap<>();
+                      headers.put("Authorization", "Bearer " + token);
+                      httpFactory.setDefaultRequestProperties(headers);
+                  }
+                  DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(this, httpFactory);
+                  DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+                      .setBufferDurationsMs(15_000, 120_000, 1_000, 2_500)
+                      .setPrioritizeTimeOverSizeThresholds(true)
+                      .build();
+
+                  trackSelector = new DefaultTrackSelector(this);
+                  player = new ExoPlayer.Builder(this)
+                      .setMediaSourceFactory(new DefaultMediaSourceFactory(dataSourceFactory))
+                      .setTrackSelector(trackSelector)
+                      .setLoadControl(loadControl)
+                      .setSeekBackIncrementMs(10_000)
+                      .setSeekForwardIncrementMs(10_000)
+                      .build();
+
+                  playerView.setPlayer(player);
+
+                  player.addListener(new Player.Listener() {
+                      @Override
+                      public void onIsPlayingChanged(boolean isPlaying) {
+                          if (suppressingSync || !canControl) return;
+                          lastEmittedPosMs = Math.max(0L, player.getCurrentPosition());
+                          emit(isPlaying ? "play" : "pause", lastEmittedPosMs, isPlaying, player.getPlaybackParameters().speed, null);
+                      }
+
+                      @Override
+                      public void onPositionDiscontinuity(
+                          Player.PositionInfo oldPosition,
+                          Player.PositionInfo newPosition,
+                          int reason
+                      ) {
+                          if (suppressingSync || !canControl) return;
+                          if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                              lastEmittedPosMs = Math.max(0L, newPosition.positionMs);
+                              emit("seek", lastEmittedPosMs, player.isPlaying(), player.getPlaybackParameters().speed, null);
+                          }
+                      }
+
+                      @Override
+                      public void onPlaybackParametersChanged(PlaybackParameters params) {
+                          if (suppressingSync || !canControl) return;
+                          lastEmittedPosMs = Math.max(0L, player.getCurrentPosition());
+                          emit("rate", lastEmittedPosMs, player.isPlaying(), params.speed, null);
+                      }
+
+                      @Override
+                      public void onPlayerError(PlaybackException error) {
+                          String msg = error != null && error.getMessage() != null
+                              ? error.getMessage()
+                              : "Could not play this video natively.";
+                          Toast.makeText(RocketPlayerActivity.this, msg, Toast.LENGTH_LONG).show();
+                          emit("error", lastEmittedPosMs, false, 1.0f, msg);
+                      }
+                  });
+
+                  suppressingSync = true;
+                  MediaItem item = MediaItem.fromUri(Uri.parse(url));
+                  player.setMediaItem(item, startMs);
+                  player.setPlaybackParameters(new PlaybackParameters(startRate));
+                  player.setPlayWhenReady(startPlaying);
+                  player.prepare();
+                  playerView.postDelayed(() -> suppressingSync = false, 800L);
+              }
+
+              private void showTrackDialog(int trackType, String dialogTitle) {
+                  if (player == null || trackSelector == null) return;
+                  Tracks tracks = player.getCurrentTracks();
+                  List<String> labels = new ArrayList<>();
+                  List<Tracks.Group> groups = new ArrayList<>();
+                  List<Integer> trackIndices = new ArrayList<>();
+                  int checkedIdx = -1;
+
+                  if (trackType == C.TRACK_TYPE_TEXT) {
+                      labels.add("Off");
+                      groups.add(null);
+                      trackIndices.add(-1);
+                      checkedIdx = 0;
+                  }
+
+                  for (Tracks.Group g : tracks.getGroups()) {
+                      if (g.getType() != trackType) continue;
+                      for (int i = 0; i < g.length; i++) {
+                          if (!g.isTrackSupported(i)) continue;
+                          Format f = g.getTrackFormat(i);
+                          String label = f.label != null && !f.label.isEmpty() ? f.label : "";
+                          String lang = f.language != null && !f.language.isEmpty() ? f.language.toUpperCase() : "";
+                          String codec = f.sampleMimeType != null ? f.sampleMimeType.replace("audio/", "").replace("text/", "").toUpperCase() : "";
+                          String name = (!label.isEmpty() && !lang.isEmpty()) ? lang + " · " + label : (!label.isEmpty() ? label : (!lang.isEmpty() ? lang : "Track " + (labels.size() + 1)));
+                          if (!codec.isEmpty()) name += " (" + codec + ")";
+                          if (g.isTrackSelected(i)) {
+                              checkedIdx = labels.size();
+                          }
+                          labels.add(name);
+                          groups.add(g);
+                          trackIndices.add(i);
+                      }
+                  }
+
+                  if (labels.isEmpty()) {
+                      Toast.makeText(this, "No alternate tracks found", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+
+                  new AlertDialog.Builder(this)
+                      .setTitle(dialogTitle)
+                      .setSingleChoiceItems(labels.toArray(new String[0]), checkedIdx, (dialog, which) -> {
+                          Tracks.Group g = groups.get(which);
+                          int tIdx = trackIndices.get(which);
+                          if (trackType == C.TRACK_TYPE_TEXT && g == null) {
+                              player.setTrackSelectionParameters(
+                                  player.getTrackSelectionParameters()
+                                      .buildUpon()
+                                      .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                      .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                      .build()
+                              );
+                          } else if (g != null && tIdx >= 0) {
+                              player.setTrackSelectionParameters(
+                                  player.getTrackSelectionParameters()
+                                      .buildUpon()
+                                      .setTrackTypeDisabled(trackType, false)
+                                      .setOverrideForType(new TrackSelectionOverride(g.getMediaTrackGroup(), tIdx))
+                                      .build()
+                              );
+                          }
+                          dialog.dismiss();
+                      })
+                      .show();
+              }
+
+              private void toggleOrientation() {
+                  int orient = getResources().getConfiguration().orientation;
+                  setRequestedOrientation(
+                      orient == Configuration.ORIENTATION_LANDSCAPE
+                          ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                          : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  );
+              }
+
+              private void hideSystemBars() {
+                  try {
+                      WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+                      WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                      if (ctrl != null) {
+                          ctrl.hide(WindowInsetsCompat.Type.systemBars());
+                          ctrl.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private TextView makePillButton(String text, Runnable onClick) {
+                  TextView tv = new TextView(this);
+                  tv.setText(text);
+                  tv.setTextColor(Color.WHITE);
+                  tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                  tv.setBackgroundColor(Color.argb(170, 40, 44, 66));
+                  tv.setPadding(dp(10), dp(6), dp(10), dp(6));
+                  tv.setOnClickListener(v -> onClick.run());
+                  return tv;
+              }
+
+              private View spacer(int widthPx) {
+                  View v = new View(this);
+                  v.setLayoutParams(new LinearLayout.LayoutParams(widthPx, 1));
+                  return v;
+              }
+
+              private int dp(int v) {
+                  return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+              }
+
+              private void emit(String type, long posMs, boolean playing, float rate, String err) {
+                  MainActivity act = MainActivity.getActiveInstance();
+                  if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                      act.notifyNativePlayerEvent(type, posMs, playing, rate, err);
+                  }
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  if (player != null) {
+                      lastEmittedPosMs = Math.max(0L, player.getCurrentPosition());
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  long endPos = player != null ? Math.max(0L, player.getCurrentPosition()) : lastEmittedPosMs;
+                  boolean wasPlaying = player != null && player.isPlaying();
+                  float rate = player != null ? player.getPlaybackParameters().speed : 1.0f;
+                  emit("closed", endPos, wasPlaying, rate, null);
+                  if (player != null) {
+                      player.release();
+                      player = null;
+                  }
+                  pendingAuthToken = "";
+                  if (activeInstance == this) {
+                      activeInstance = null;
+                  }
+                  super.onDestroy();
+              }
+          }
+          `
+          );
+
+          console.log('Wrote native Android call, audio-routing, screen-share & ExoPlayer handlers to ' + dir);
           EOF
 
       - name: Style Android native system bars and theme
