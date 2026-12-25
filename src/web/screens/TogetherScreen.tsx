@@ -182,8 +182,14 @@ export function TogetherScreen() {
   const [driveFilesLoading, setDriveFilesLoading] = useState(false);
   const [driveFilesError, setDriveFilesError] = useState<string | null>(null);
   const [driveSearch, setDriveSearch] = useState('');
+  const [isPlayerFullscreen, setIsPlayerFullscreen] = useState(false);
 
   useEffect(() => subscribeDriveAuth(setDriveAuth), []);
+  useEffect(() => {
+    if (!activeRoom && isPlayerFullscreen) {
+      setIsPlayerFullscreen(false);
+    }
+  }, [activeRoom, isPlayerFullscreen]);
 
   const fetchUserDriveVideos = async (searchText?: string) => {
     setDriveFilesLoading(true);
@@ -394,8 +400,13 @@ export function TogetherScreen() {
     };
 
     return (
-      <div className="flex flex-col h-[100dvh] overflow-hidden">
+      <div
+        className={`flex flex-col h-[100dvh] overflow-hidden ${
+          isPlayerFullscreen ? 'bg-transparent' : ''
+        }`}
+      >
         {/* Room Header */}
+        {!isPlayerFullscreen ? (
         <header
           className="flex items-center justify-between gap-2 px-3 py-2.5 border-b shrink-0"
           style={{
@@ -492,8 +503,9 @@ export function TogetherScreen() {
             )}
           </div>
         </header>
+        ) : null}
 
-        {connectionError ? (
+        {!isPlayerFullscreen && connectionError ? (
           <div className="px-3 py-2 border-b border-amber-500/30 bg-amber-500/15 flex items-center justify-between gap-2 shrink-0">
             <span className="text-[11px] text-amber-200 leading-snug">{connectionError}</span>
             <button
@@ -518,9 +530,12 @@ export function TogetherScreen() {
           onStartScreenShare={startScreenShare}
           onStopScreenShare={stopScreenShare}
           onClearMedia={clearRoomMedia}
+          onFullscreenChange={setIsPlayerFullscreen}
         />
 
         {/* Active Watchers & Controller Mode Strip */}
+        {!isPlayerFullscreen ? (
+        <>
         <div
           className="flex items-center justify-between gap-2 px-3 py-2 border-b shrink-0 overflow-x-auto no-scrollbar"
           style={{
@@ -911,6 +926,8 @@ export function TogetherScreen() {
             )}
           </div>
         )}
+        </>
+        ) : null}
 
         {/* Invite Friends Modal inside Room */}
         <ModalShell

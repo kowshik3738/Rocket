@@ -129,6 +129,11 @@ function RocketShell() {
       return true;
     }
     if (activeTab === 'together' && activeRoom) {
+      const exitFs = (window as unknown as { __rocketExitPlayerFullscreen?: () => boolean })
+        .__rocketExitPlayerFullscreen;
+      if (typeof exitFs === 'function' && exitFs()) {
+        return true;
+      }
       leaveRoom();
       return true;
     }

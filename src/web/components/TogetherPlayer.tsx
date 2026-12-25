@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   Check,
   ExternalLink,
   Languages,
   Loader2,
   Maximize,
+  Minimize,
   MonitorPlay,
   MonitorStop,
   Pause,
@@ -288,6 +290,7 @@ export function TogetherPlayer({
   onStartScreenShare,
   onStopScreenShare,
   onClearMedia,
+  onFullscreenChange,
 }: {
   room: ServerWatchRoom;
   canControl: boolean;
@@ -302,6 +305,7 @@ export function TogetherPlayer({
   onStartScreenShare: () => Promise<boolean>;
   onStopScreenShare: () => void;
   onClearMedia?: () => void;
+  onFullscreenChange?: (isFullscreen: boolean) => void;
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const videoBoxRef = useRef<HTMLDivElement>(null);
@@ -315,6 +319,20 @@ export function TogetherPlayer({
   const resumeAfterReloadRef = useRef(false);
   const seekBaseRef = useRef(0);
   const isScrubbingRef = useRef(false);
+  const lastDriftSeekAtRef = useRef(0);
+  const fsHideTimerRef = useRef<number | null>(null);
+  const seenMsgIdsRef = useRef<Set<string>>(new Set());
+  const tickerLaneRef = useRef<0 | 1>(0);
+  const playbackRef = useRef(room.playback);
+  playbackRef.current = room.playback;
+  const serverOffsetRef = useRef(serverOffsetMs);
+  serverOffsetRef.current = serverOffsetMs;
+  const canControlRef = useRef(canControl);
+  canControlRef.current = canControl;
+  const onSendPlaybackRef = useRef(onSendPlayback);
+  onSendPlaybackRef.current = onSendPlayback;
+  const onFullscreenChangeRef = useRef(onFullscreenChange);
+  onFullscreenChangeRef.current = onFullscreenChange;
 
   const [displayTime, setDisplayTime] = useState(room.playback.currentTime);
   const [duration, setDuration] = useState(0);
@@ -354,6 +372,11 @@ export function TogetherPlayer({
   const inlinePosRef = useRef(0);
   const [inlineIsPlaying, setInlineIsPlaying] = useState(false);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isWebFullscreen, setIsWebFullscreen] = useState(false);
+  const [fsControlsVisible, setFsControlsVisible] = useState(true);
+  const [tickerItems, setTickerItems] = useState<
+    Array<{ id: string; senderName: string; text: string; durationSec: number; lane: 0 | 1 }>
+  >([]);
   const [mseDisabledForSrc, setMseDisabledForSrc] = useState<string | null>(null);
   const [seekBaseSec, setSeekBaseSec] = useState(0);
   const [streamReloadKey, setStreamReloadKey] = useState(0);
@@ -565,7 +588,142 @@ export function TogetherPlayer({
     };
   }, [inlineNativeCapable]);
 
-  // Subscribe to inline native ExoPlayer state, tracks, and error events
+  const inFullscreen = (useInlineNative && isNativeFullscreen) || isWebFullscreen;
+
+  const clearFsHideTimer = () => {
+    if (fsHideTimerRef.current !== null) {
+      window.clearTimeout(fsHideTimerRef.current);
+      fsHideTimerRef.current = null;
+    }
+  };
+
+  const scheduleFsAutoHide = () => {
+    clearFsHideTimer();
+    if (!inFullscreen || !playbackRef.current.isPlaying || openMenu !== 'none' || isScrubbingRef.current) {
+      return;
+    }
+    fsHideTimerRef.current = window.setTimeout(() => {
+      if (playbackRef.current.isPlaying && !isScrubbingRef.current) {
+        setFsControlsVisible(false);
+      }
+    }, 4000);
+  };
+
+  const touchFsControls = () => {
+    if (!inFullscreen) return;
+    setFsControlsVisible(true);
+    scheduleFsAutoHide();
+  };
+
+  const exitFullscreenAll = () => {
+    clearFsHideTimer();
+    if (isNativeFullscreen) {
+      setIsNativeFullscreen(false);
+      setInlinePlayerFullscreen(false);
+    }
+    if (isWebFullscreen) {
+      setIsWebFullscreen(false);
+    }
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined);
+    }
+  };
+
+  // Sync fullscreen class, parent visibility, Android Back button, and DOM fullscreenchange
+  useEffect(() => {
+    onFullscreenChangeRef.current?.(inFullscreen);
+    document.documentElement.classList.toggle('rk-video-fullscreen', inFullscreen);
+    const win = window as unknown as { __rocketExitPlayerFullscreen?: () => boolean };
+    if (inFullscreen) {
+      // Snapshot existing messages so only NEW messages scroll across the bottom ticker
+      seenMsgIdsRef.current = new Set(room.messages.map((m) => m.id));
+      setTickerItems([]);
+      setFsControlsVisible(true);
+      scheduleFsAutoHide();
+      win.__rocketExitPlayerFullscreen = () => {
+        if (openMenu !== 'none') {
+          setOpenMenu('none');
+          return true;
+        }
+        exitFullscreenAll();
+        return true;
+      };
+    } else {
+      clearFsHideTimer();
+      setTickerItems([]);
+      if (win.__rocketExitPlayerFullscreen) {
+        delete win.__rocketExitPlayerFullscreen;
+      }
+    }
+    return () => {
+      if (win.__rocketExitPlayerFullscreen) {
+        delete win.__rocketExitPlayerFullscreen;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inFullscreen]);
+
+  // Ensure fullscreen class and parent state reset cleanly on unmount
+  useEffect(() => {
+    return () => {
+      clearFsHideTimer();
+      document.documentElement.classList.remove('rk-video-fullscreen');
+      onFullscreenChangeRef.current?.(false);
+    };
+  }, []);
+
+  // Keep fullscreen controls auto-hide synced when play/pause or menus change
+  useEffect(() => {
+    if (!inFullscreen) return;
+    if (!room.playback.isPlaying || openMenu !== 'none') {
+      clearFsHideTimer();
+      setFsControlsVisible(true);
+    } else if (fsControlsVisible) {
+      scheduleFsAutoHide();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inFullscreen, room.playback.isPlaying, openMenu]);
+
+  // Track OS / Esc exiting native DOM fullscreen
+  useEffect(() => {
+    const onFsChange = () => {
+      if (!document.fullscreenElement && isWebFullscreen) {
+        setIsWebFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, [isWebFullscreen]);
+
+  // Push NEW room chat messages to bottom left-to-right news ticker while watching fullscreen
+  useEffect(() => {
+    if (!inFullscreen) {
+      seenMsgIdsRef.current = new Set(room.messages.map((m) => m.id));
+      return;
+    }
+    const fresh: Array<{ id: string; senderName: string; text: string; durationSec: number; lane: 0 | 1 }> = [];
+    for (const msg of room.messages) {
+      if (seenMsgIdsRef.current.has(msg.id)) continue;
+      seenMsgIdsRef.current.add(msg.id);
+      if (msg.type !== 'text' || !msg.text?.trim()) continue;
+      const cleanText = msg.text.trim().slice(0, 220);
+      const lane = tickerLaneRef.current;
+      tickerLaneRef.current = lane === 0 ? 1 : 0;
+      const durationSec = Math.min(18, Math.max(9, 7 + cleanText.length * 0.14));
+      fresh.push({
+        id: msg.id,
+        senderName: (msg.senderName || 'Friend').split(' ')[0],
+        text: cleanText,
+        durationSec,
+        lane,
+      });
+    }
+    if (fresh.length > 0) {
+      setTickerItems((prev) => [...prev.slice(-3), ...fresh].slice(-4));
+    }
+  }, [inFullscreen, room.messages]);
+
+  // Subscribe to inline native ExoPlayer state, tracks, and error events (refs prevent stale closures!)
   useEffect(() => {
     if (!inlineNativeCapable) return;
     return subscribeNativeInlineEvents((ev) => {
@@ -580,14 +738,25 @@ export function TogetherPlayer({
         if (ev.durationSec > 0) {
           setDuration(ev.durationSec);
         }
-        // Gentle room clock drift correction while playing
-        if (isPlayingRef.current && ev.isPlaying && !isScrubbingRef.current && !isRemoteSyncRef.current) {
-          const expected = getExpectedTime();
+        // Smooth room clock drift correction while playing (cooldown prevents seek-stutter loops)
+        const pb = playbackRef.current;
+        if (
+          pb.isPlaying &&
+          ev.isPlaying &&
+          !ev.isBuffering &&
+          !isScrubbingRef.current &&
+          !isRemoteSyncRef.current &&
+          Date.now() - lastDriftSeekAtRef.current > 3000
+        ) {
+          const nowServer = Date.now() + serverOffsetRef.current;
+          const elapsed = Math.max(0, (nowServer - pb.updatedAt) / 1000);
+          const expected = Math.max(0, pb.currentTime + elapsed * pb.playbackRate);
           if (Math.abs(ev.positionSec - expected) > 2.2) {
+            lastDriftSeekAtRef.current = Date.now();
             syncInlinePlayer({
               isPlaying: true,
               currentTimeSec: expected,
-              playbackRate: room.playback.playbackRate,
+              playbackRate: pb.playbackRate,
               forceSeek: true,
             });
           }
@@ -602,8 +771,8 @@ export function TogetherPlayer({
       } else if (ev.type === 'ended') {
         setIsBuffering(false);
         setInlineIsPlaying(false);
-        if (canControl && isPlayingRef.current) {
-          onSendPlayback('pause', { currentTime: ev.durationSec || ev.positionSec });
+        if (canControlRef.current && playbackRef.current.isPlaying) {
+          onSendPlaybackRef.current('pause', { currentTime: ev.durationSec || ev.positionSec });
         }
       } else if (ev.type === 'error') {
         setIsBuffering(false);
@@ -621,8 +790,7 @@ export function TogetherPlayer({
         destroyInlinePlayer();
       }
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inlineNativeCapable, canControl, room.playback.playbackRate, room.playback.currentTime, room.playback.updatedAt, room.playback.isPlaying, serverOffsetMs]);
+  }, [inlineNativeCapable]);
 
   // Mount & stream directly in inline native ExoPlayer on Android APK (no server hop, no "Fast Player" button)
   const driveTokenForMount = driveFileId && driveAuth.connected ? getDriveAccessToken() : null;
@@ -1707,10 +1875,12 @@ export function TogetherPlayer({
     if (useInlineNative) {
       isRemoteSyncRef.current = true;
       const localTime = inlinePosRef.current;
-      const forceSeek = Math.abs(localTime - targetTime) > 1.8;
+      const forceSeek = Math.abs(localTime - targetTime) > (room.playback.isPlaying ? 1.5 : 0.5);
       if (forceSeek) {
         inlinePosRef.current = targetTime;
         setInlinePosSec(targetTime);
+        setDisplayTime(targetTime);
+        lastDriftSeekAtRef.current = Date.now();
       }
       syncInlinePlayer({
         isPlaying: room.playback.isPlaying,
@@ -1728,7 +1898,8 @@ export function TogetherPlayer({
       const v = videoRef.current;
       isRemoteSyncRef.current = true;
       const localTime = getEffectiveVideoTime();
-      if (Math.abs(localTime - targetTime) > 1.8) {
+      const threshold = room.playback.isPlaying ? 1.8 : 0.5;
+      if (Math.abs(localTime - targetTime) > threshold && (!isRemuxedStream || Math.abs(localTime - targetTime) > 1.8)) {
         seekHtml5To(targetTime, room.playback.isPlaying);
       }
       v.playbackRate = room.playback.playbackRate;
@@ -1850,6 +2021,7 @@ export function TogetherPlayer({
       inlinePosRef.current = next;
       setInlinePosSec(next);
       setDisplayTime(next);
+      lastDriftSeekAtRef.current = Date.now();
       syncInlinePlayer({
         isPlaying: room.playback.isPlaying,
         currentTimeSec: next,
@@ -1886,6 +2058,7 @@ export function TogetherPlayer({
       inlinePosRef.current = nextSec;
       setInlinePosSec(nextSec);
       setDisplayTime(nextSec);
+      lastDriftSeekAtRef.current = Date.now();
       syncInlinePlayer({
         isPlaying: room.playback.isPlaying,
         currentTimeSec: nextSec,
@@ -1910,19 +2083,53 @@ export function TogetherPlayer({
     }
   };
 
+  const handleVideoSurfaceTap = () => {
+    if (openMenu !== 'none') {
+      setOpenMenu('none');
+      if (inFullscreen) scheduleFsAutoHide();
+      return;
+    }
+    if (inFullscreen) {
+      setFsControlsVisible((prev) => {
+        const next = !prev;
+        if (next) {
+          clearFsHideTimer();
+          if (playbackRef.current.isPlaying) {
+            fsHideTimerRef.current = window.setTimeout(() => {
+              if (playbackRef.current.isPlaying && !isScrubbingRef.current) {
+                setFsControlsVisible(false);
+              }
+            }, 4000);
+          }
+        } else {
+          clearFsHideTimer();
+        }
+        return next;
+      });
+      return;
+    }
+    handleTogglePlay();
+  };
+
   const handleFullscreen = () => {
     if (useInlineNative) {
       const next = !isNativeFullscreen;
       setIsNativeFullscreen(next);
       setInlinePlayerFullscreen(next);
+      setFsControlsVisible(true);
       return;
     }
+    if (isWebFullscreen || document.fullscreenElement) {
+      exitFullscreenAll();
+      return;
+    }
+    setIsWebFullscreen(true);
+    setFsControlsVisible(true);
     const el = stageRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => undefined);
-    } else {
-      void el.requestFullscreen?.().catch(() => undefined);
+    if (el?.requestFullscreen) {
+      void el.requestFullscreen().catch(() => {
+        // Keep clean CSS fullscreen overlay even when browser blocks DOM requestFullscreen (e.g. iOS Safari)
+      });
     }
   };
 
@@ -2137,13 +2344,14 @@ export function TogetherPlayer({
     (activeSubtitleKey.startsWith('native:') || subtitleCues.length > 0);
   const showLangSubControls = !activeScreenStream && isHtml5Video && hasMedia && !videoError;
   const shownTime = useInlineNative && !isScrubbingRef.current ? inlinePosSec : displayTime;
+  const movieTitle = fileNameHint || room.mediaTitle || 'Rocket Player';
 
   return (
     <div
       ref={stageRef}
       className={
-        isNativeFullscreen && useInlineNative
-          ? 'fixed inset-0 z-50 bg-transparent flex flex-col'
+        inFullscreen
+          ? `fixed inset-0 z-50 flex flex-col ${useInlineNative ? 'bg-transparent' : 'bg-[#07080F]'}`
           : `w-full shrink-0 flex flex-col ${useInlineNative ? 'bg-transparent' : 'bg-[#07080F]'}`
       }
     >
@@ -2151,7 +2359,7 @@ export function TogetherPlayer({
       <div
         ref={videoBoxRef}
         className={`relative flex items-center justify-center overflow-hidden ${
-          isNativeFullscreen && useInlineNative ? 'flex-1 w-full bg-transparent' : 'aspect-video w-full'
+          inFullscreen ? 'w-full h-full' : 'aspect-video w-full'
         } ${useInlineNative ? 'bg-transparent' : 'bg-[#07080F]'}`}
       >
         {/* Hidden custom subtitle file picker */}
@@ -2208,13 +2416,7 @@ export function TogetherPlayer({
             {useInlineNative ? (
               <div
                 className="w-full h-full bg-transparent cursor-pointer"
-                onClick={() => {
-                  if (openMenu !== 'none') {
-                    setOpenMenu('none');
-                    return;
-                  }
-                  handleTogglePlay();
-                }}
+                onClick={handleVideoSurfaceTap}
               />
             ) : (resolvedVideoSrc || shouldUseHls) && !videoError ? (
               <video
@@ -2378,50 +2580,323 @@ export function TogetherPlayer({
                       });
                   }
                 }}
-                onClick={() => {
-                  if (openMenu !== 'none') {
-                    setOpenMenu('none');
-                    return;
-                  }
-                  handleTogglePlay();
-                }}
+                onClick={handleVideoSurfaceTap}
               />
             ) : null}
 
-            {/* Top-left subtle file/format pill when remuxing */}
-            {!videoError && (fileNameHint || isRemuxedStream) ? (
+            {/* Portrait Top-left subtle file/format pill */}
+            {!inFullscreen && !videoError && (fileNameHint || isRemuxedStream) ? (
               <div className="pointer-events-none absolute top-2.5 left-2.5 max-w-[60%] truncate px-2 py-0.5 rounded-full bg-black/65 border border-white/10 text-[10px] font-semibold text-white/80">
                 {fileNameHint || (isRemuxedStream ? 'HD Transmux' : '')}
               </div>
             ) : null}
 
-            {/* Crisp Top-Right Overlay Actions */}
-            <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
-              {canScreenShare && !localScreenStream && !videoError ? (
-                <button
-                  type="button"
-                  onClick={() => void onStartScreenShare()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/70 hover:bg-[#FF3E83]/90 border border-white/15 text-white text-[10px] font-bold shadow cursor-pointer backdrop-blur-sm whitespace-nowrap"
-                  title="Share your screen live"
+            {/* Portrait Top-Right Overlay Actions */}
+            {!inFullscreen ? (
+              <div className="absolute top-2.5 right-2.5 z-20 flex items-center gap-1.5">
+                {canScreenShare && !localScreenStream && !videoError ? (
+                  <button
+                    type="button"
+                    onClick={() => void onStartScreenShare()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/70 hover:bg-[#FF3E83]/90 border border-white/15 text-white text-[10px] font-bold shadow cursor-pointer backdrop-blur-sm whitespace-nowrap"
+                    title="Share your screen live"
+                  >
+                    <MonitorPlay size={11} /> Share
+                  </button>
+                ) : null}
+                {canControl && onClearMedia ? (
+                  <button
+                    type="button"
+                    onClick={onClearMedia}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/75 hover:bg-red-600/90 border border-white/20 text-white text-[10px] font-bold shadow cursor-pointer backdrop-blur-sm whitespace-nowrap"
+                    title="Remove video from room"
+                  >
+                    <Trash2 size={11} /> Remove
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Cinema Fullscreen Controls Overlay (Tap screen to hide / show!) */}
+            {inFullscreen && !videoError ? (
+              <div
+                className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between transition-opacity duration-200 ${
+                  fsControlsVisible ? 'opacity-100' : 'opacity-0'
+                }`}
+              >
+                {/* Top Fullscreen Bar */}
+                <div
+                  className="flex items-center justify-between gap-2 px-4 pt-3 pb-6 bg-gradient-to-b from-black/80 via-black/40 to-transparent"
+                  style={{ paddingTop: 'calc(0.75rem + env(safe-area-inset-top, 0px))' }}
                 >
-                  <MonitorPlay size={11} /> Share
-                </button>
-              ) : null}
-              {canControl && onClearMedia ? (
-                <button
-                  type="button"
-                  onClick={onClearMedia}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/75 hover:bg-red-600/90 border border-white/20 text-white text-[10px] font-bold shadow cursor-pointer backdrop-blur-sm whitespace-nowrap"
-                  title="Remove video from room"
+                  <div className={`flex items-center gap-2.5 min-w-0 ${fsControlsVisible ? 'pointer-events-auto' : 'pointer-events-none'}`}>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        exitFullscreenAll();
+                      }}
+                      className="w-9 h-9 rounded-full bg-black/55 hover:bg-black/80 border border-white/15 flex items-center justify-center text-white cursor-pointer shrink-0 backdrop-blur-sm"
+                      aria-label="Exit fullscreen"
+                    >
+                      <ArrowLeft size={18} />
+                    </button>
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-white truncate drop-shadow">
+                        {movieTitle}
+                      </div>
+                      <div className="text-[10px] font-semibold text-white/75 flex items-center gap-1.5">
+                        <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#10B981]" />
+                        {room.participants.length} watching ·{' '}
+                        {room.controllerMode === 'everyone' ? 'Everyone controls' : 'Host controls'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className={`flex items-center gap-1.5 shrink-0 ${fsControlsVisible ? 'pointer-events-auto' : 'pointer-events-none'}`}>
+                    {canScreenShare && !localScreenStream ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          touchFsControls();
+                          void onStartScreenShare();
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-black/55 hover:bg-[#FF3E83]/90 border border-white/15 text-white text-[11px] font-bold cursor-pointer backdrop-blur-sm"
+                      >
+                        <MonitorPlay size={12} /> Share
+                      </button>
+                    ) : null}
+                    {canControl && onClearMedia ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          exitFullscreenAll();
+                          onClearMedia();
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-black/55 hover:bg-red-600/90 border border-white/15 text-white text-[11px] font-bold cursor-pointer backdrop-blur-sm"
+                      >
+                        <Trash2 size={12} /> Remove
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {/* Center Transport Controls: -10s | Play-Pause | +10s */}
+                <div className="flex flex-col items-center justify-center gap-2.5">
+                  <div
+                    className={`flex items-center justify-center gap-7 sm:gap-10 ${
+                      fsControlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      disabled={!canControl}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSeekBy(-10);
+                        touchFsControls();
+                      }}
+                      className="w-13 h-13 rounded-full bg-black/55 hover:bg-black/80 border border-white/25 text-white flex flex-col items-center justify-center cursor-pointer disabled:opacity-40 backdrop-blur-sm shadow-lg active:scale-95 transition-transform"
+                      title="Back 10s"
+                      aria-label="Back 10 seconds"
+                    >
+                      <RotateCcw size={20} />
+                      <span className="text-[9px] font-extrabold leading-none -mt-0.5">10</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!canControl}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleTogglePlay();
+                        touchFsControls();
+                      }}
+                      className="w-16 h-16 rounded-full bg-[#7052FF]/92 hover:bg-[#7052FF] border border-white/30 text-white flex items-center justify-center cursor-pointer disabled:opacity-45 shadow-2xl active:scale-95 transition-transform"
+                      title={room.playback.isPlaying ? 'Pause for everyone' : 'Play for everyone'}
+                      aria-label={room.playback.isPlaying ? 'Pause' : 'Play'}
+                    >
+                      {room.playback.isPlaying ? (
+                        <Pause size={28} fill="currentColor" />
+                      ) : (
+                        <Play size={28} fill="currentColor" className="ml-0.5" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!canControl}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSeekBy(10);
+                        touchFsControls();
+                      }}
+                      className="w-13 h-13 rounded-full bg-black/55 hover:bg-black/80 border border-white/25 text-white flex flex-col items-center justify-center cursor-pointer disabled:opacity-40 backdrop-blur-sm shadow-lg active:scale-95 transition-transform"
+                      title="Forward 10s"
+                      aria-label="Forward 10 seconds"
+                    >
+                      <RotateCw size={20} />
+                      <span className="text-[9px] font-extrabold leading-none -mt-0.5">10</span>
+                    </button>
+                  </div>
+                  {!canControl ? (
+                    <span className="px-2.5 py-0.5 rounded-full bg-black/60 border border-white/15 text-[10px] font-semibold text-white/85">
+                      Host controls playback
+                    </span>
+                  ) : null}
+                </div>
+
+                {/* Bottom Fullscreen Scrubber & Utility Bar */}
+                <div
+                  className={`px-4 pt-6 pb-3 bg-gradient-to-t from-black/85 via-black/45 to-transparent space-y-2 ${
+                    fsControlsVisible ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
+                  style={{ paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom, 0px))' }}
+                  onClick={(e) => e.stopPropagation()}
                 >
-                  <Trash2 size={11} /> Remove
-                </button>
-              ) : null}
-            </div>
+                  {!activeScreenStream && duration > 0 ? (
+                    <div className="flex items-center gap-2.5">
+                      <span className="text-[11px] font-mono font-semibold tabular-nums text-white/95 shrink-0">
+                        {formatPlaybackTime(shownTime)}
+                      </span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={Math.floor(duration)}
+                        value={Math.min(Math.floor(shownTime), Math.floor(duration))}
+                        disabled={!canControl}
+                        onChange={(e) => {
+                          handleScrub(Number(e.target.value));
+                          touchFsControls();
+                        }}
+                        onMouseUp={(e) => {
+                          handleScrubCommit(Number((e.target as HTMLInputElement).value));
+                          touchFsControls();
+                        }}
+                        onTouchEnd={(e) => {
+                          handleScrubCommit(Number((e.target as HTMLInputElement).value));
+                          touchFsControls();
+                        }}
+                        className="flex-1 h-1.5 accent-[#7052FF] cursor-pointer disabled:cursor-not-allowed"
+                      />
+                      <span className="text-[11px] font-mono font-semibold tabular-nums text-white/80 shrink-0">
+                        {formatPlaybackTime(duration)}
+                      </span>
+                    </div>
+                  ) : null}
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!canControl}
+                        onClick={() => {
+                          cycleSpeed();
+                          touchFsControls();
+                        }}
+                        className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-white/15 hover:bg-white/25 text-white cursor-pointer disabled:opacity-40 backdrop-blur-sm"
+                        title="Playback speed"
+                      >
+                        {room.playback.playbackRate}x
+                      </button>
+                      {isRemuxedStream && !useInlineNative ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            toggleStreamQuality();
+                            touchFsControls();
+                          }}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-bold cursor-pointer backdrop-blur-sm ${
+                            streamQuality === '480p' ? 'bg-[#7052FF]/80 text-white' : 'bg-white/15 text-white'
+                          }`}
+                        >
+                          {streamQuality}
+                        </button>
+                      ) : null}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {showLangSubControls ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              clearFsHideTimer();
+                              setOpenMenu((m) => (m === 'audio' ? 'none' : 'audio'));
+                            }}
+                            className={`relative w-8 h-8 rounded-full flex items-center justify-center cursor-pointer backdrop-blur-sm ${
+                              openMenu === 'audio' ? 'bg-[#7052FF] text-white' : 'bg-white/15 hover:bg-white/25 text-white'
+                            }`}
+                            title="Audio Language"
+                          >
+                            <Languages size={14} />
+                            {totalAudioChoices > 1 ? (
+                              <span className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#7052FF] text-[8px] font-bold text-white flex items-center justify-center">
+                                {totalAudioChoices}
+                              </span>
+                            ) : null}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              clearFsHideTimer();
+                              setOpenMenu((m) => (m === 'subtitles' ? 'none' : 'subtitles'));
+                            }}
+                            className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer backdrop-blur-sm ${
+                              subtitlesActive || openMenu === 'subtitles'
+                                ? 'bg-[#7052FF] text-white'
+                                : 'bg-white/15 hover:bg-white/25 text-white'
+                            }`}
+                            title="Subtitles (CC)"
+                          >
+                            <Subtitles size={14} />
+                          </button>
+                        </>
+                      ) : null}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSendPlayback('sync_request');
+                          touchFsControls();
+                        }}
+                        className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer backdrop-blur-sm"
+                        title="Sync with room clock"
+                      >
+                        <RefreshCw size={13} />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleToggleMute();
+                          touchFsControls();
+                        }}
+                        className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer backdrop-blur-sm"
+                        title={muted ? 'Unmute' : 'Mute'}
+                      >
+                        {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={exitFullscreenAll}
+                        className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer backdrop-blur-sm"
+                        title="Exit fullscreen"
+                      >
+                        <Minimize size={14} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             {/* Loading / Buffering Spinner */}
             {!videoError && (probeLoading || isBuffering || subtitleLoading || !isStreamUrlReady) ? (
-              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/35">
+              <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-black/35">
                 <Loader2 size={28} className="text-[#A78BFA] animate-spin" />
                 <span className="text-[11px] font-semibold text-white/90 bg-black/60 px-2.5 py-0.5 rounded-full">
                   {subtitleLoading
@@ -2437,7 +2912,11 @@ export function TogetherPlayer({
 
             {/* Clean Subtitle Cue Overlay (safe React text rendering — no HTML injection) */}
             {!videoError && activeCueText ? (
-              <div className="pointer-events-none absolute bottom-3 inset-x-3 flex justify-center z-10">
+              <div
+                className={`pointer-events-none absolute inset-x-3 flex justify-center z-10 transition-all duration-200 ${
+                  inFullscreen ? (fsControlsVisible ? 'bottom-28' : 'bottom-11') : 'bottom-3'
+                }`}
+              >
                 <div className="max-w-[92%] text-center whitespace-pre-line rounded-lg bg-black/78 px-3 py-1.5 text-[13px] sm:text-sm font-semibold text-white leading-snug shadow-lg backdrop-blur-[2px]">
                   {activeCueText}
                 </div>
@@ -2497,6 +2976,15 @@ export function TogetherPlayer({
                     >
                       {driveConnecting ? <Loader2 size={13} className="animate-spin text-slate-700" /> : <GoogleLogoMark size={14} />}
                       {driveAuth.connected ? 'Switch Google Account' : 'Connect Google Drive'}
+                    </button>
+                  ) : null}
+                  {inFullscreen ? (
+                    <button
+                      type="button"
+                      onClick={exitFullscreenAll}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-bold text-white bg-white/15 border border-white/25 cursor-pointer"
+                    >
+                      <Minimize size={12} /> Exit Fullscreen
                     </button>
                   ) : null}
                   <button
@@ -2599,7 +3087,7 @@ export function TogetherPlayer({
         {/* Audio Language / Subtitles Popover Sheet inside Video Stage */}
         {openMenu !== 'none' ? (
           <div
-            className="absolute inset-0 z-30 bg-black/55 flex items-end justify-end p-2.5"
+            className="absolute inset-0 z-40 bg-black/55 flex items-end justify-end p-2.5"
             onClick={() => setOpenMenu('none')}
           >
             <div
@@ -2813,21 +3301,66 @@ export function TogetherPlayer({
             </div>
           ))}
         </div>
+        {/* Fallback Exit Fullscreen button for YouTube / Screen Share */}
+        {inFullscreen && !isHtml5Video ? (
+          <button
+            type="button"
+            onClick={exitFullscreenAll}
+            className="absolute top-3 left-3 z-40 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/70 hover:bg-black/90 border border-white/20 text-white text-xs font-bold cursor-pointer backdrop-blur-sm"
+            style={{ top: 'calc(0.75rem + env(safe-area-inset-top, 0px))' }}
+          >
+            <ArrowLeft size={14} /> Exit
+          </button>
+        ) : null}
+
+        {/* Left-to-Right Broadcast News-Ticker Chat Overlay in Fullscreen */}
+        {inFullscreen && tickerItems.length > 0 ? (
+          <div
+            className={`pointer-events-none absolute inset-x-0 z-30 overflow-hidden transition-all duration-200 flex flex-col gap-1.5 ${
+              fsControlsVisible ? 'bottom-24' : 'bottom-3'
+            }`}
+            style={{
+              paddingBottom: fsControlsVisible ? undefined : 'env(safe-area-inset-bottom, 0px)',
+            }}
+          >
+            {[1, 0].map((lane) => {
+              const itemsInLane = tickerItems.filter((it) => it.lane === lane);
+              if (itemsInLane.length === 0) return null;
+              return (
+                <div key={lane} className="relative h-7 w-full overflow-hidden">
+                  {itemsInLane.map((item) => (
+                    <div
+                      key={item.id}
+                      onAnimationEnd={() =>
+                        setTickerItems((prev) => prev.filter((p) => p.id !== item.id))
+                      }
+                      className="absolute left-0 top-0 inline-flex items-center gap-2 rounded-full bg-[#080A11]/85 border border-white/15 px-3 py-1 shadow-xl backdrop-blur-sm whitespace-nowrap animate-rocket-ticker-ltr"
+                      style={{ animationDuration: `${item.durationSec}s` }}
+                    >
+                      <span className="w-2 h-2 rounded-full bg-[#7052FF] shrink-0" />
+                      <span className="text-[11px] font-extrabold text-[#C4B5FD]">
+                        {item.senderName}
+                      </span>
+                      <span className="text-xs font-semibold text-white">
+                        {item.text}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
 
-      {/* Unified Synchronized Control Bar — crisp single-row mobile layout */}
+      {/* Unified Synchronized Control Bar — portrait mode only (fullscreen uses the floating cinema overlay above) */}
+      {!inFullscreen ? (
       <div
-        className={`px-2.5 py-2 border-b space-y-1.5 ${
-          isNativeFullscreen && useInlineNative ? 'bg-[#080A11]/88 backdrop-blur-md border-white/10' : ''
-        }`}
-        style={
-          isNativeFullscreen && useInlineNative
-            ? undefined
-            : {
-                backgroundColor: 'var(--rk-surface)',
-                borderColor: 'var(--rk-border-subtle)',
-              }
-        }
+        className="px-2.5 py-2 border-b space-y-1.5"
+        style={{
+          backgroundColor: 'var(--rk-surface)',
+          borderColor: 'var(--rk-border-subtle)',
+        }}
       >
         {/* Seek Scrubber for YouTube & HTML5 Video */}
         {!activeScreenStream && (isHtml5Video || ytId) && duration > 0 ? (
@@ -3021,6 +3554,7 @@ export function TogetherPlayer({
           </div>
         </div>
       </div>
+      ) : null}
     </div>
   );
 }

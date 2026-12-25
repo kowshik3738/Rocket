@@ -103,3 +103,33 @@ html.rk-inline-video .rk-app-shell {
   animation: rocketFloatUp 2.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+html.rk-video-fullscreen,
+html.rk-video-fullscreen body {
+  overflow: hidden !important;
+  background-color: transparent !important;
+}
+
+html.rk-video-fullscreen main {
+  max-width: none !important;
+  border-left: 0 !important;
+  border-right: 0 !important;
+  padding-top: 0 !important;
+}
+
+@keyframes rocketTickerLTR {
+  0% {
+    transform: translate3d(-105%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100vw, 0, 0);
+  }
+}
+
+.animate-rocket-ticker-ltr {
+  animation-name: rocketTickerLTR;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+  will-change: transform;
+}
+
+
