@@ -261,32 +261,41 @@ export function ChatsScreen({
     document.documentElement.style.overflowX = 'hidden';
     document.body.style.overscrollBehavior = 'none';
 
+    let lastHeight = window.visualViewport ? Math.round(window.visualViewport.height) : window.innerHeight;
+    let rafId: number | null = null;
     const updateViewport = () => {
       const vv = window.visualViewport;
       const layoutHeight = window.innerHeight;
-      if (vv) {
-        const nextHeight = Math.round(vv.height);
-        const nextTop = Math.round(vv.offsetTop);
-        const keyboardOpen = layoutHeight - nextHeight > 110;
-        setViewportBox({ top: nextTop, height: nextHeight, keyboardOpen });
-      } else {
-        setViewportBox({ top: 0, height: layoutHeight, keyboardOpen: false });
+      const nextHeight = vv ? Math.round(vv.height) : layoutHeight;
+      const nextTop = vv ? Math.round(vv.offsetTop) : 0;
+      const keyboardOpen = layoutHeight - nextHeight > 110;
+      setViewportBox((prev) =>
+        prev.top === nextTop && prev.height === nextHeight && prev.keyboardOpen === keyboardOpen
+          ? prev
+          : { top: nextTop, height: nextHeight, keyboardOpen },
+      );
+      const heightChanged = nextHeight !== lastHeight;
+      lastHeight = nextHeight;
+      if (heightChanged && (forceScrollBottomRef.current || isNearBottomRef.current)) {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          scrollMessagesToBottom('auto');
+        });
       }
-      window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
     };
 
     updateViewport();
     const vv = window.visualViewport;
     vv?.addEventListener('resize', updateViewport);
-    vv?.addEventListener('scroll', updateViewport);
     window.addEventListener('resize', updateViewport);
 
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       document.body.style.overflow = prevOverflow;
       document.documentElement.style.overflowX = prevOverflowX;
       document.body.style.overscrollBehavior = prevOverscroll;
       vv?.removeEventListener('resize', updateViewport);
-      vv?.removeEventListener('scroll', updateViewport);
       window.removeEventListener('resize', updateViewport);
     };
   }, [activeChat]);
@@ -321,31 +330,33 @@ export function ChatsScreen({
     const isFromMe = activeLastMessage?.senderId === currentUser.uid;
     if (isFromMe || forceScrollBottomRef.current || isNearBottomRef.current) {
       forceScrollBottomRef.current = false;
-      scrollMessagesToBottom('auto');
       const raf = window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
-      const timer = window.setTimeout(() => scrollMessagesToBottom('auto'), 80);
       return () => {
         window.cancelAnimationFrame(raf);
-        window.clearTimeout(timer);
       };
     }
   }, [activeChat?.id, activeLastMessageKey, activeLastMessage?.senderId, currentUser.uid]);
 
-  // Keep latest messages pinned above composer whenever images load, bubbles resize, or keyboard shrinks container
+  // Keep latest messages pinned above composer when images load or message height grows while already near bottom
   useEffect(() => {
     if (!activeChat || typeof ResizeObserver === 'undefined') return;
     const content = messagesContentRef.current;
-    const scroller = messagesScrollRef.current;
-    if (!content || !scroller) return;
+    if (!content) return;
 
+    let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
-      if (forceScrollBottomRef.current || isNearBottomRef.current) {
+      if (!forceScrollBottomRef.current && !isNearBottomRef.current) return;
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
         scrollMessagesToBottom('auto');
-      }
+      });
     });
     ro.observe(content);
-    ro.observe(scroller);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, [activeChat?.id, activeChat?.isGroup]);
 
   // Voice note recorder state
@@ -741,9 +752,7 @@ export function ChatsScreen({
           composerRef.current.style.height = '40px';
         }
         keepComposerFocused();
-        scrollMessagesToBottom('auto');
         window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
-        window.setTimeout(() => scrollMessagesToBottom('auto'), 80);
         return;
       }
 
@@ -774,9 +783,7 @@ export function ChatsScreen({
           composerRef.current.style.height = '40px';
         }
         keepComposerFocused();
-        scrollMessagesToBottom('auto');
         window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
-        window.setTimeout(() => scrollMessagesToBottom('auto'), 80);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to send file.');
       } finally {
@@ -1191,6 +1198,7 @@ export function ChatsScreen({
             isNearBottomRef.current = distanceFromBottom < 180;
             updateStickyDateFromScroll();
           }}
+          style={{ overflowAnchor: 'none' }}
           className="flex-1 min-h-0 min-w-0 w-full overflow-y-auto overflow-x-hidden overscroll-x-none overscroll-contain touch-pan-y px-4 pt-4 pb-3"
         >
           <div ref={messagesContentRef} className="w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden">
@@ -2106,10 +2114,10 @@ export function ChatsScreen({
                 }
               }}
               onFocus={() => {
-                forceScrollBottomRef.current = true;
-                scrollMessagesToBottom('auto');
-                window.setTimeout(() => scrollMessagesToBottom('auto'), 100);
-                window.setTimeout(() => scrollMessagesToBottom('auto'), 280);
+                if (isNearBottomRef.current) {
+                  forceScrollBottomRef.current = true;
+                  window.requestAnimationFrame(() => scrollMessagesToBottom('auto'));
+                }
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {

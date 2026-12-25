@@ -966,7 +966,6 @@ export function TogetherPlayer({
                 playsInline
                 preload="auto"
                 muted={muted}
-                crossOrigin={driveFileId || localFilename ? 'anonymous' : undefined}
                 className="w-full h-full object-contain bg-[#07080F]"
                 onWaiting={() => setIsBuffering(true)}
                 onPlaying={() => setIsBuffering(false)}
@@ -1030,6 +1029,21 @@ export function TogetherPlayer({
                       ? 'Could not play this Google Drive video stream. Confirm sharing is set to "Anyone with the link — Viewer" and tap Retry.'
                       : 'Could not decode this video link. Check that the link is a direct playable video or try another source.',
                   );
+                  if (driveFileId && resolvedVideoSrc) {
+                    void fetch(resolvedVideoSrc, { headers: { Range: 'bytes=0-1' } })
+                      .then(async (r) => {
+                        if (r.ok) return;
+                        const data = (await r.json().catch(() => null)) as {
+                          error?: string;
+                          errorCode?: string;
+                        } | null;
+                        if (data?.error) {
+                          if (data.errorCode) setErrorCode(data.errorCode);
+                          setVideoError(data.error);
+                        }
+                      })
+                      .catch(() => undefined);
+                  }
                 }}
                 onClick={() => {
                   if (openMenu !== 'none') {

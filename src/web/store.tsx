@@ -547,6 +547,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   const [convsAsB, setConvsAsB] = useState<Record<string, RawConversationDoc>>({});
   const [rawGroups, setRawGroups] = useState<RawGroupDoc[]>([]);
   const [messagesByChat, setMessagesByChat] = useState<Record<string, ChatMessage[]>>({});
+  const [pendingMessagesByChat, setPendingMessagesByChat] = useState<Record<string, ChatMessage[]>>({});
   const [unreadCountByChat, setUnreadCountByChat] = useState<Record<string, number>>({});
   const [receiptSummaryByChat, setReceiptSummaryByChat] = useState<
     Record<string, { senderId: string; delivered: boolean; seen: boolean }>
@@ -1304,8 +1305,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
     const msgsQuery = query(
       collection(db, parentCol, activeChatId, 'messages'),
-      orderBy('createdAt', 'asc'),
-      limit(100),
+      orderBy('createdAt', 'desc'),
+      limit(150),
     );
 
     const unsubscribe = onSnapshot(
@@ -1313,7 +1314,15 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       (snap) => {
         const list: ChatMessage[] = [];
         snap.forEach((docSnap) => {
-          list.push(mapChatMessageDoc(docSnap.id, docSnap.data()));
+          list.push(
+            mapChatMessageDoc(docSnap.id, docSnap.data({ serverTimestamps: 'estimate' })),
+          );
+        });
+        list.sort((a, b) => {
+          const ta = a.createdAt > 0 ? a.createdAt : Number.MAX_SAFE_INTEGER;
+          const tb = b.createdAt > 0 ? b.createdAt : Number.MAX_SAFE_INTEGER;
+          if (ta !== tb) return ta - tb;
+          return a.id.localeCompare(b.id);
         });
 
         if (initialLoadDone && saveMediaToDeviceRef.current) {
@@ -1340,7 +1349,20 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         }
 
         latestSnapshotList = list;
+        const confirmedIds = new Set(list.map((m) => m.id));
         setMessagesByChat((prev) => ({ ...prev, [chatKey]: list }));
+        setPendingMessagesByChat((prev) => {
+          const cur = prev[chatKey];
+          if (!cur || cur.length === 0) return prev;
+          const remaining = cur.filter((m) => !confirmedIds.has(m.id));
+          if (remaining.length === cur.length) return prev;
+          if (remaining.length === 0) {
+            const next = { ...prev };
+            delete next[chatKey];
+            return next;
+          }
+          return { ...prev, [chatKey]: remaining };
+        });
 
         // Track receipt state for latest message on this chat (skip call logs so ticks only apply to real messages)
         if (!activeChatIsGroup && list.length > 0) {
@@ -1676,9 +1698,15 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       .sort((a, b) => b.lastMessageAt - a.lastMessageAt)
       .map((c) => {
         const receipt = receiptSummaryByChat[c.id];
-        const msgs = (messagesByChat[`d:${c.id}`] || []).filter(
-          (m) => !deletedMessageIdSet.has(m.id),
-        );
+        const chatKey = `d:${c.id}`;
+        const serverMsgs = messagesByChat[chatKey] || [];
+        const pendingMsgs = pendingMessagesByChat[chatKey] || [];
+        const serverIds = new Set(serverMsgs.map((m) => m.id));
+        const mergedMsgs =
+          pendingMsgs.length > 0
+            ? [...serverMsgs, ...pendingMsgs.filter((m) => !serverIds.has(m.id))]
+            : serverMsgs;
+        const msgs = mergedMsgs.filter((m) => !deletedMessageIdSet.has(m.id));
         const isOpen =
           activeChatTarget?.id === c.id &&
           !activeChatTarget.isGroup;
@@ -1713,6 +1741,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     convsAsA,
     convsAsB,
     messagesByChat,
+    pendingMessagesByChat,
     deletedMessageIdSet,
     unreadCountByChat,
     receiptSummaryByChat,
@@ -1731,6 +1760,14 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           !isOpen && g.lastSenderUid && g.lastSenderUid !== signedInUid && g.lastMessageAt > lastRead
             ? 1
             : 0;
+        const chatKey = `g:${g.id}`;
+        const serverMsgs = messagesByChat[chatKey] || [];
+        const pendingMsgs = pendingMessagesByChat[chatKey] || [];
+        const serverIds = new Set(serverMsgs.map((m) => m.id));
+        const mergedMsgs =
+          pendingMsgs.length > 0
+            ? [...serverMsgs, ...pendingMsgs.filter((m) => !serverIds.has(m.id))]
+            : serverMsgs;
         return {
           id: g.id,
           name: g.name,
@@ -1741,14 +1778,13 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           lastMessageAt: g.lastMessageAt,
           lastSenderUid: g.lastSenderUid,
           unreadCount,
-          messages: (messagesByChat[`g:${g.id}`] || []).filter(
-            (m) => !deletedMessageIdSet.has(m.id),
-          ),
+          messages: mergedMsgs.filter((m) => !deletedMessageIdSet.has(m.id)),
         };
       }),
     [
       rawGroups,
       messagesByChat,
+      pendingMessagesByChat,
       deletedMessageIdSet,
       activeChatTarget,
       localPrefs.lastReadAtByChat,
@@ -2337,6 +2373,40 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         // Clear typing status immediately when sending
         setTyping(conversationId, false);
 
+        const chatKey = `d:${conversationId}`;
+        const optimisticReply: ReplyPreview | null =
+          typeof msgPayload.replyToMessageId === 'string' && reply
+            ? {
+                messageId: msgPayload.replyToMessageId,
+                senderName: reply.senderName,
+                senderId: String(msgPayload.replyToSenderId || ''),
+                type: (msgPayload.replyToType as ReplyPreview['type']) || 'text',
+                text: String(msgPayload.replyToText || ''),
+              }
+            : null;
+        const optimisticAttachment: ChatAttachment | null =
+          !imgUrl && att && attUrl ? { ...att, url: attUrl, downloadUrl: att.downloadUrl || attUrl } : null;
+        const optimisticMsg: ChatMessage = {
+          id: msgId,
+          senderId: signedInUid,
+          text: finalText,
+          imageUrl: imgUrl || null,
+          attachment: optimisticAttachment,
+          watchInvite: options?.watchInvite ?? null,
+          callLog: null,
+          replyTo: optimisticReply,
+          reactions: {},
+          editedAt: null,
+          deleted: false,
+          createdAt: Date.now(),
+          deliveredAt: null,
+          seenAt: null,
+        };
+        setPendingMessagesByChat((prev) => ({
+          ...prev,
+          [chatKey]: [...(prev[chatKey] || []), optimisticMsg],
+        }));
+
         void (async () => {
           try {
             const convRef = doc(db, 'conversations', conversationId);
@@ -2369,6 +2439,18 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               isCallLog: Boolean(customId && customId.startsWith('calllog_')),
             });
           } catch (error) {
+            setPendingMessagesByChat((prev) => {
+              const cur = prev[chatKey];
+              if (!cur) return prev;
+              const remaining = cur.filter((m) => m.id !== msgId);
+              if (remaining.length === 0) {
+                const next = { ...prev };
+                delete next[chatKey];
+                return next;
+              }
+              return { ...prev, [chatKey]: remaining };
+            });
+            showToast('Failed to send message. Please try again.');
             handleFirestoreError(
               error,
               OperationType.CREATE,
@@ -2465,6 +2547,30 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         const firstName = currentUser.displayName.split(' ')[0] || currentUser.username;
         const preview = `${firstName}: ${previewBase}`.slice(0, 500);
 
+        const groupChatKey = `g:${groupId}`;
+        const optimisticAttachment: ChatAttachment | null =
+          !imgUrl && att && attUrl ? { ...att, url: attUrl, downloadUrl: att.downloadUrl || attUrl } : null;
+        const optimisticGroupMsg: ChatMessage = {
+          id: msgId,
+          senderId: signedInUid,
+          text: finalText,
+          imageUrl: imgUrl || null,
+          attachment: optimisticAttachment,
+          watchInvite: options?.watchInvite ?? null,
+          callLog: null,
+          replyTo: null,
+          reactions: {},
+          editedAt: null,
+          deleted: false,
+          createdAt: Date.now(),
+          deliveredAt: null,
+          seenAt: null,
+        };
+        setPendingMessagesByChat((prev) => ({
+          ...prev,
+          [groupChatKey]: [...(prev[groupChatKey] || []), optimisticGroupMsg],
+        }));
+
         void (async () => {
           try {
             await setDoc(doc(db, 'groups', groupId, 'messages', msgId), msgPayload);
@@ -2486,6 +2592,18 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               });
             }
           } catch (error) {
+            setPendingMessagesByChat((prev) => {
+              const cur = prev[groupChatKey];
+              if (!cur) return prev;
+              const remaining = cur.filter((m) => m.id !== msgId);
+              if (remaining.length === 0) {
+                const next = { ...prev };
+                delete next[groupChatKey];
+                return next;
+              }
+              return { ...prev, [groupChatKey]: remaining };
+            });
+            showToast('Failed to send message. Please try again.');
             handleFirestoreError(
               error,
               OperationType.CREATE,

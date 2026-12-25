@@ -56,9 +56,6 @@ const SOURCE_KEYS: WatchSourceType[] = [
   'screen_share',
   'local_file',
   'video_url',
-  'netflix',
-  'prime',
-  'hotstar',
   'drive',
 ];
 

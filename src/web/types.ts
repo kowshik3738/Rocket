@@ -438,7 +438,7 @@ export const WATCH_SOURCE_CONFIG: Record<WatchSourceType, WatchSourceConfig> = {
   screen_share: {
     name: 'Share Tab / Screen',
     badgeColor: '#FF3E83',
-    description: 'Stream Netflix, Prime, Hotstar, or any browser tab live to friends via WebRTC.',
+    description: 'Share your screen or browser tab live with friends via WebRTC (DRM apps may show a black screen).',
     placeholder: 'Live browser tab or screen stream',
   },
   local_file: {

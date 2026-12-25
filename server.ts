@@ -2040,7 +2040,8 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type,X-File-Name');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type,X-File-Name,Range');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Range,Accept-Ranges,Content-Length,Content-Type');
     }
     if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
       res.status(204).end();
@@ -2444,8 +2445,10 @@ async function startServer() {
       const host = parsed.hostname.toLowerCase();
       return (
         host === 'drive.google.com' ||
+        host.endsWith('.drive.google.com') ||
         host === 'drive.usercontent.google.com' ||
         host === 'docs.google.com' ||
+        host.endsWith('.docs.google.com') ||
         host.endsWith('.googleusercontent.com') ||
         host.endsWith('.googlevideo.com')
       );
@@ -2749,7 +2752,6 @@ async function startServer() {
     let formMatch: RegExpExecArray | null;
     while ((formMatch = formRegex.exec(html)) !== null) {
       const actionRaw = decodeHtmlEntities(formMatch[1]);
-      if (!/drive\.usercontent\.google\.com|drive\.google\.com/i.test(actionRaw)) continue;
       let actionUrl: URL;
       try {
         actionUrl = new URL(actionRaw, baseUrl);
@@ -2757,6 +2759,7 @@ async function startServer() {
         continue;
       }
       if (!isAllowedGoogleHost(actionUrl.toString())) continue;
+      if (!/download|\/uc/i.test(actionUrl.pathname)) continue;
       const body = formMatch[2];
       const inputRegex = /<input[^>]*>/gi;
       let inputMatch: RegExpExecArray | null;
@@ -3141,6 +3144,7 @@ async function startServer() {
     res.setHeader('Content-Type', 'video/mp4');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 
     const proc = spawn('ffmpeg', args, { shell: false });
     let killed = false;
@@ -3409,6 +3413,7 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     fs.createReadStream(targetPath).pipe(res);
   });
 
@@ -3486,6 +3491,8 @@ async function startServer() {
     }
 
     let upstream: Response | null = null;
+    let lastUpstreamStatus = 0;
+    let lastUpstreamWasHtml = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const jar = new Map<string, string>();
@@ -3497,8 +3504,17 @@ async function startServer() {
         }
         const followed = await followGoogleDriveRequest(resolved.url, jar, upstreamHeaders);
         if (followed) {
+          lastUpstreamStatus = followed.response.status;
           const ct = (followed.response.headers.get('content-type') || '').toLowerCase();
-          if (followed.response.ok && ct && !ct.includes('text/html')) {
+          lastUpstreamWasHtml = ct.includes('text/html');
+          if (followed.response.status === 416) {
+            void followed.response.body?.cancel().catch(() => undefined);
+            const contentRange = followed.response.headers.get('content-range');
+            if (contentRange) res.setHeader('Content-Range', contentRange);
+            res.status(416).end();
+            return;
+          }
+          if (followed.response.ok && ct && !lastUpstreamWasHtml) {
             upstream = followed.response;
             break;
           }
@@ -3521,9 +3537,14 @@ async function startServer() {
     }
 
     if (!upstream || !upstream.body) {
-      res.status(403).json({
+      res.status(lastUpstreamStatus === 429 ? 429 : 403).json({
+        errorCode: lastUpstreamStatus === 429 ? 'quota' : 'unavailable',
         error:
-          'Could not stream this Google Drive video right now. Verify sharing is "Anyone with the link — Viewer" and try again.',
+          lastUpstreamStatus === 429
+            ? 'Google Drive temporarily hit the download limit for this file. Make a copy in your Google Drive or upload the video directly.'
+            : lastUpstreamWasHtml
+              ? 'Google Drive returned a verification page instead of video bytes. Make a copy in your Drive or upload the video directly.'
+              : 'Could not stream this Google Drive video right now. Verify sharing is "Anyone with the link — Viewer" and try again.',
       });
       return;
     }
@@ -3536,6 +3557,7 @@ async function startServer() {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=300');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     const contentRange = upstream.headers.get('content-range');
     if (contentRange) res.setHeader('Content-Range', contentRange);
     const contentLength = upstream.headers.get('content-length');
