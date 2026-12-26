@@ -17,6 +17,7 @@ import { CallOverlay } from './components/CallOverlay';
 import { MessageNotificationBanner } from './components/MessageNotificationBanner';
 import { OfflineIndicator } from './components/PWAUI';
 import { AppLockScreen } from './components/AppLockScreen';
+import { checkCurrentAccountLocked } from './admin-api';
 import { checkAdminAppLockReset, isAppLockEnabled, syncAppLockToServer } from './app-lock';
 import { RocketBrand } from './components/ui';
 
@@ -33,6 +34,7 @@ function RocketShell() {
     incomingRequestIds,
     totalUnreadChats,
     openOrCreateConversation,
+    signOut,
   } = useRocket();
   const {
     activeRoom,
@@ -108,6 +110,34 @@ function RocketShell() {
       });
     })();
   }, [signedIn, currentUser.uid, currentUser.displayName, currentUser.username, showToast]);
+
+  // Immediately enforce admin account locks on load, focus, and periodically
+  useEffect(() => {
+    if (!signedIn || !currentUser.uid) return;
+    let active = true;
+    const verifyNotLocked = async () => {
+      const res = await checkCurrentAccountLocked();
+      if (!active || !res.locked) return;
+      void signOut();
+      showToast(
+        res.reason ||
+          'Your account has been locked by the app admin. Contact rocketapp.contact@gmail.com for help.',
+      );
+    };
+    void verifyNotLocked();
+    const onFocus = () => {
+      void verifyNotLocked();
+    };
+    const interval = window.setInterval(() => {
+      void verifyNotLocked();
+    }, 60_000);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [signedIn, currentUser.uid, signOut, showToast]);
 
   useEffect(() => {
     const openChatFromNotification = ({ chatId, isGroup }: { chatId: string; isGroup: boolean }) => {

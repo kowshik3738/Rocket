@@ -237,6 +237,7 @@ export function TogetherScreen() {
   // Inside-room tabs & modals
   const [roomPanel, setRoomPanel] = useState<'chat' | 'queue' | 'switch'>('chat');
   const [chatInput, setChatInput] = useState('');
+  const [isRoomChatTyping, setIsRoomChatTyping] = useState(false);
   const [roomReplyTo, setRoomReplyTo] = useState<LiveChatReplyPreview | null>(null);
   const [roomReactionPickerId, setRoomReactionPickerId] = useState<string | null>(null);
   const [roomHighlightedMsgId, setRoomHighlightedMsgId] = useState<string | null>(null);
@@ -252,6 +253,7 @@ export function TogetherScreen() {
   const chatEndRef = useRef<HTMLDivElement>(null);
   const roomChatInputRef = useRef<HTMLInputElement>(null);
   const roomTypingTimerRef = useRef<number | null>(null);
+  const roomBlurTimerRef = useRef<number | null>(null);
   const roomLastTypingSentRef = useRef<number>(0);
 
   useEffect(() => {
@@ -262,8 +264,49 @@ export function TogetherScreen() {
     if (!activeRoom) {
       setRoomReplyTo(null);
       setRoomReactionPickerId(null);
+      setIsRoomChatTyping(false);
     }
   }, [activeRoom?.id]);
+
+  // Keep chat scrolled to bottom when typing mode activates & auto-restore bars when Android keyboard closes
+  useEffect(() => {
+    if (!isRoomChatTyping) return;
+    const scrollTimer = window.setTimeout(() => {
+      chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    }, 140);
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (!vv) {
+      return () => window.clearTimeout(scrollTimer);
+    }
+    let baselineHeight = Math.max(window.innerHeight, vv.height);
+    let sawKeyboardShrink = vv.height < baselineHeight - 100;
+    const onResize = () => {
+      if (vv.height > baselineHeight) baselineHeight = vv.height;
+      const shrunk = vv.height < baselineHeight - 100;
+      if (shrunk) {
+        sawKeyboardShrink = true;
+        window.setTimeout(() => {
+          chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
+        }, 60);
+      } else if (sawKeyboardShrink) {
+        setIsRoomChatTyping(false);
+        if (document.activeElement === roomChatInputRef.current) {
+          roomChatInputRef.current?.blur();
+        }
+      }
+    };
+    vv.addEventListener('resize', onResize);
+    return () => {
+      window.clearTimeout(scrollTimer);
+      vv.removeEventListener('resize', onResize);
+    };
+  }, [isRoomChatTyping]);
+
+  useEffect(() => {
+    if (roomPanel !== 'chat' && isRoomChatTyping) {
+      setIsRoomChatTyping(false);
+    }
+  }, [roomPanel, isRoomChatTyping]);
 
   const jumpToLiveMessage = (messageId: string, scope: 'room' | 'game') => {
     const el = document.querySelector(`[data-live-msg-id="${CSS.escape(messageId)}"]`);
@@ -286,6 +329,7 @@ export function TogetherScreen() {
   useEffect(() => {
     return () => {
       if (roomTypingTimerRef.current !== null) window.clearTimeout(roomTypingTimerRef.current);
+      if (roomBlurTimerRef.current !== null) window.clearTimeout(roomBlurTimerRef.current);
       if (gameTypingTimerRef.current !== null) window.clearTimeout(gameTypingTimerRef.current);
     };
   }, []);
@@ -622,8 +666,10 @@ export function TogetherScreen() {
           onFullscreenChange={setIsPlayerFullscreen}
         />
 
-        {/* Active Watchers & Controller Mode Strip */}
+        {/* Active Watchers & Controller Mode Strip (hidden while typing so chat has full room) */}
         {!isPlayerFullscreen ? (
+        <>
+        {!(isRoomChatTyping && roomPanel === 'chat') ? (
         <>
         <div
           className="flex items-center justify-between gap-2 px-3 py-2 border-b shrink-0 overflow-x-auto no-scrollbar"
@@ -709,13 +755,21 @@ export function TogetherScreen() {
             );
           })}
         </div>
+        </>
+        ) : null}
 
         {/* Panel Body */}
         {roomPanel === 'chat' ? (
           <>
             <div
-              className="flex-1 overflow-y-auto px-3 py-3 space-y-2.5"
+              className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-2.5"
               style={{ backgroundColor: 'var(--rk-bg)' }}
+              onClick={() => {
+                if (isRoomChatTyping) {
+                  setIsRoomChatTyping(false);
+                  roomChatInputRef.current?.blur();
+                }
+              }}
             >
               {activeRoom.messages.map((m) => (
                 <div key={m.id} className="text-sm">
@@ -747,6 +801,7 @@ export function TogetherScreen() {
                       }
                       onReply={(reply) => {
                         setRoomReplyTo(reply);
+                        setIsRoomChatTyping(true);
                         roomChatInputRef.current?.focus();
                       }}
                       onReact={(messageId, emoji) => reactToRoomMessage(messageId, emoji)}
@@ -759,15 +814,16 @@ export function TogetherScreen() {
               <div ref={chatEndRef} />
             </div>
 
-            {/* Quick Reactions + Reply Preview + Chat Input */}
+            {/* Quick Reactions (hidden while typing) + Reply Preview + Chat Input */}
             <div
-              className="px-3 pt-2 border-t space-y-2 shrink-0"
+              className={`px-3 border-t shrink-0 ${isRoomChatTyping ? 'pt-1.5 space-y-1.5' : 'pt-2 space-y-2'}`}
               style={{
                 backgroundColor: 'var(--rk-surface)',
                 borderColor: 'var(--rk-border-subtle)',
                 paddingBottom: 'max(0.625rem, env(safe-area-inset-bottom, 0px))',
               }}
             >
+              {!isRoomChatTyping ? (
               <div className="flex items-center justify-between gap-1">
                 {ROOM_REACTIONS.map((emoji) => (
                   <button
@@ -781,6 +837,7 @@ export function TogetherScreen() {
                   </button>
                 ))}
               </div>
+              ) : null}
 
               {roomReplyTo ? (
                 <div
@@ -800,6 +857,7 @@ export function TogetherScreen() {
                   </div>
                   <button
                     type="button"
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => setRoomReplyTo(null)}
                     aria-label="Cancel reply"
                     className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 cursor-pointer hover:bg-white/10"
@@ -815,6 +873,24 @@ export function TogetherScreen() {
                   ref={roomChatInputRef}
                   type="text"
                   value={chatInput}
+                  onFocus={() => {
+                    if (roomBlurTimerRef.current !== null) {
+                      window.clearTimeout(roomBlurTimerRef.current);
+                      roomBlurTimerRef.current = null;
+                    }
+                    setIsRoomChatTyping(true);
+                  }}
+                  onBlur={() => {
+                    if (roomBlurTimerRef.current !== null) {
+                      window.clearTimeout(roomBlurTimerRef.current);
+                    }
+                    roomBlurTimerRef.current = window.setTimeout(() => {
+                      roomBlurTimerRef.current = null;
+                      if (document.activeElement !== roomChatInputRef.current) {
+                        setIsRoomChatTyping(false);
+                      }
+                    }, 120);
+                  }}
                   onChange={(e) => handleRoomChatInputChange(e.target.value)}
                   placeholder="Chat with everyone watching..."
                   className="flex-1 rounded-full px-4 py-2 text-sm border outline-none"
@@ -827,6 +903,7 @@ export function TogetherScreen() {
                 <button
                   type="submit"
                   disabled={!chatInput.trim()}
+                  onMouseDown={(e) => e.preventDefault()}
                   className="w-9 h-9 rounded-full flex items-center justify-center text-white cursor-pointer disabled:opacity-40"
                   style={{ backgroundColor: 'var(--rk-accent)' }}
                 >

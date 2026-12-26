@@ -2,7 +2,10 @@ import { apiUrl } from './config';
 import { getIdTokenOrNull } from './firebase';
 
 export type PinLength = 4 | 6;
-export const APP_LOCK_ADMIN_EMAIL = 'kkowshikreddy19@gmail.com';
+// Public official contact email shown everywhere to users
+export const APP_LOCK_ADMIN_EMAIL = 'rocketapp.contact@gmail.com';
+// Private admin account email that unlocks Admin Options in Settings
+export const ADMIN_ACCESS_EMAIL = 'kkowshikreddy19@gmail.com';
 
 export interface AppLockConfig {
   enabled: boolean;
@@ -136,7 +139,8 @@ export function isAppLockEnabled(): boolean {
 }
 
 export function isAppLockAdminEmail(email?: string | null): boolean {
-  return Boolean(email && email.trim().toLowerCase() === APP_LOCK_ADMIN_EMAIL);
+  if (!email) return false;
+  return email.trim().toLowerCase() === ADMIN_ACCESS_EMAIL;
 }
 
 export function getAppLockLockoutSeconds(): number {

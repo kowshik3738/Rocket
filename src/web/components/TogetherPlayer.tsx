@@ -32,6 +32,7 @@ import {
   getDriveAuthState,
   GoogleLogoMark,
   invalidateDriveToken,
+  refreshGoogleDriveTokenSilent,
   subscribeDriveAuth,
 } from '../drive-oauth';
 import { getIdTokenOrNull } from '../firebase';
@@ -402,6 +403,10 @@ export function TogetherPlayer({
   const [driveTicketState, setDriveTicketState] = useState<{ fileId: string; ticket: string } | null>(null);
   const [driveConnecting, setDriveConnecting] = useState(false);
   const [driveConnectMsg, setDriveConnectMsg] = useState<string | null>(null);
+  const savedResumeSecRef = useRef<number>(0);
+  const silentRefreshAttemptedRef = useRef(false);
+  const lastDriveTokenRef = useRef<string | null>(null);
+  const driveFileIdRef = useRef<string | null>(null);
 
   useEffect(() => subscribeDriveAuth(setDriveAuth), []);
 
@@ -566,8 +571,54 @@ export function TogetherPlayer({
     setOpenMenu('none');
     setDriveTicketState(null);
     setDriveConnectMsg(null);
+    savedResumeSecRef.current = 0;
+    silentRefreshAttemptedRef.current = false;
     streamAutoRetryRef.current = 0;
   }, [room.mediaUrl, room.sourceType]);
+
+  useEffect(() => {
+    driveFileIdRef.current = driveFileId;
+  }, [driveFileId]);
+
+  // Proactively refresh Google Drive token ~4 min before real expiry while watching long movies
+  useEffect(() => {
+    if (!driveFileId || !driveAuth.connected || !driveAuth.expiresAt) return;
+    const msUntilRefresh = driveAuth.expiresAt - Date.now() - 4 * 60 * 1000;
+    const delay = Math.max(15_000, msUntilRefresh);
+    const timer = window.setTimeout(() => {
+      if (inlinePosRef.current > 0) {
+        savedResumeSecRef.current = inlinePosRef.current;
+      }
+      void refreshGoogleDriveTokenSilent().then((res) => {
+        if (res.ok) {
+          silentRefreshAttemptedRef.current = false;
+          // Also refresh the server-side stream ticket on web/HLS/MSE streams
+          if (!inlineNativeCapable && driveFileIdRef.current) {
+            const fId = driveFileIdRef.current;
+            void createDriveStreamTicket(fId).then((tRes) => {
+              if (tRes.ok && driveFileIdRef.current === fId) {
+                setDriveTicketState({ fileId: fId, ticket: tRes.ticket });
+              }
+            });
+          }
+        }
+      });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [driveFileId, driveAuth.connected, driveAuth.expiresAt, inlineNativeCapable]);
+
+  // Keep server-side Drive stream ticket fresh during long web/HLS/MSE watch parties (every 40 min)
+  useEffect(() => {
+    if (inlineNativeCapable || !driveFileId || !driveAuth.connected || !activeDriveTicket) return;
+    const timer = window.setInterval(() => {
+      void createDriveStreamTicket(driveFileId).then((res) => {
+        if (res.ok) {
+          setDriveTicketState({ fileId: driveFileId, ticket: res.ticket });
+        }
+      });
+    }, 40 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [inlineNativeCapable, driveFileId, driveAuth.connected, activeDriveTicket]);
 
   // Toggle WebView transparency class only while inline native ExoPlayer is mounted
   useEffect(() => {
@@ -775,9 +826,34 @@ export function TogetherPlayer({
           onSendPlaybackRef.current('pause', { currentTime: ev.durationSec || ev.positionSec });
         }
       } else if (ev.type === 'error') {
+        if (ev.httpStatus === 401 && driveFileIdRef.current && !silentRefreshAttemptedRef.current) {
+          silentRefreshAttemptedRef.current = true;
+          const savedPos =
+            inlinePosRef.current > 0
+              ? inlinePosRef.current
+              : Math.max(0, playbackRef.current.currentTime || 0);
+          if (savedPos > 0) savedResumeSecRef.current = savedPos;
+          const failedToken = lastDriveTokenRef.current;
+          setIsBuffering(true);
+          void refreshGoogleDriveTokenSilent().then((res) => {
+            if (res.ok) {
+              setVideoError(null);
+              setErrorCode(null);
+              setStreamReloadKey((k) => k + 1);
+              return;
+            }
+            setIsBuffering(false);
+            invalidateDriveToken(failedToken);
+            setErrorCode('drive_auth_expired');
+            setVideoError(ev.error);
+            destroyInlinePlayer();
+          });
+          return;
+        }
         setIsBuffering(false);
         if (ev.httpStatus === 401) {
-          invalidateDriveToken();
+          if (inlinePosRef.current > 0) savedResumeSecRef.current = inlinePosRef.current;
+          invalidateDriveToken(lastDriveTokenRef.current);
           setErrorCode('drive_auth_expired');
         } else if (ev.httpStatus === 403) {
           setErrorCode('private');
@@ -794,6 +870,10 @@ export function TogetherPlayer({
 
   // Mount & stream directly in inline native ExoPlayer on Android APK (no server hop, no "Fast Player" button)
   const driveTokenForMount = driveFileId && driveAuth.connected ? getDriveAccessToken() : null;
+  useEffect(() => {
+    lastDriveTokenRef.current = driveTokenForMount;
+  }, [driveTokenForMount]);
+
   useEffect(() => {
     if (!useInlineNative) {
       if (inlineNativeCapable) {
@@ -824,7 +904,8 @@ export function TogetherPlayer({
     setIsBuffering(true);
     setProbeLoading(false);
     setProbeDone(true);
-    const startSec = getExpectedTime();
+    const startSec = savedResumeSecRef.current > 0 ? savedResumeSecRef.current : getExpectedTime();
+    savedResumeSecRef.current = 0;
     inlinePosRef.current = startSec;
     setDisplayTime(startSec);
     mountInlinePlayer({
@@ -2304,6 +2385,9 @@ export function TogetherPlayer({
   };
 
   const handleRetryVideo = () => {
+    const resumeNow = getEffectiveVideoTime();
+    if (resumeNow > 0) savedResumeSecRef.current = resumeNow;
+    silentRefreshAttemptedRef.current = false;
     setVideoError(null);
     setErrorCode(null);
     setDriveConnectMsg(null);
@@ -2315,6 +2399,8 @@ export function TogetherPlayer({
   };
 
   const handleConnectDrive = async () => {
+    const resumeNow = inlinePosRef.current > 0 ? inlinePosRef.current : getEffectiveVideoTime();
+    if (resumeNow > 0) savedResumeSecRef.current = resumeNow;
     setDriveConnecting(true);
     setDriveConnectMsg(null);
     try {
@@ -2323,6 +2409,7 @@ export function TogetherPlayer({
         setDriveConnectMsg(res.error);
         return;
       }
+      silentRefreshAttemptedRef.current = false;
       setVideoError(null);
       setErrorCode(null);
       setIsBuffering(true);

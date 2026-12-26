@@ -264,6 +264,11 @@ jobs:
             fs.writeFileSync(appBuildGradle, appGradleText, 'utf8');
             console.log('Added Media3 ExoPlayer dependencies to android/app/build.gradle');
           }
+          if (!appGradleText.includes('com.google.android.gms:play-services-auth')) {
+            appGradleText += `\ndependencies {\n    implementation "com.google.android.gms:play-services-auth:22.0.0"\n}\n`;
+            fs.writeFileSync(appBuildGradle, appGradleText, 'utf8');
+            console.log('Added play-services-auth dependency to android/app/build.gradle');
+          }
 
           fs.writeFileSync(
             path.join(dir, 'RocketCallConfig.java'),
@@ -1723,6 +1728,11 @@ jobs:
           import androidx.activity.result.ActivityResultLauncher;
           import androidx.activity.result.contract.ActivityResultContracts;
           import com.getcapacitor.BridgeActivity;
+          import com.google.android.gms.auth.api.identity.AuthorizationRequest;
+          import com.google.android.gms.auth.api.identity.Identity;
+          import com.google.android.gms.common.api.Scope;
+          import java.util.ArrayList;
+          import java.util.List;
           import org.json.JSONObject;
 
           public class MainActivity extends BridgeActivity {
@@ -2216,6 +2226,78 @@ jobs:
                       runOnUiThread(() -> {
                           if (inlinePlayer != null) {
                               inlinePlayer.destroy();
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void silentRefreshDriveToken(String scopesCsv) {
+                      final String rawScopes = scopesCsv != null ? scopesCsv.trim() : "";
+                      runOnUiThread(() -> {
+                          try {
+                              if (isFinishing() || isDestroyed()) return;
+                              List<Scope> scopes = new ArrayList<>();
+                              if (!rawScopes.isEmpty()) {
+                                  for (String part : rawScopes.split(",")) {
+                                      String s = part.trim();
+                                      if (!s.isEmpty()) scopes.add(new Scope(s));
+                                  }
+                              }
+                              if (scopes.isEmpty()) {
+                                  scopes.add(new Scope("https://www.googleapis.com/auth/drive.readonly"));
+                              }
+                              AuthorizationRequest req = AuthorizationRequest.builder()
+                                  .setRequestedScopes(scopes)
+                                  .build();
+                              Identity.getAuthorizationClient(MainActivity.this)
+                                  .authorize(req)
+                                  .addOnSuccessListener(authResult -> {
+                                      try {
+                                          JSONObject obj = new JSONObject();
+                                          String token = authResult != null ? authResult.getAccessToken() : null;
+                                          if (authResult != null && !authResult.hasResolution() && token != null && !token.isEmpty()) {
+                                              obj.put("ok", true);
+                                              obj.put("accessToken", token);
+                                          } else {
+                                              obj.put("ok", false);
+                                              obj.put("needsInteractive", true);
+                                          }
+                                          final String payload = obj.toString();
+                                          if (getBridge() != null && getBridge().getWebView() != null) {
+                                              getBridge().getWebView().evaluateJavascript(
+                                                  "window.dispatchEvent(new CustomEvent('rocket-drive-token-event', { detail: " + payload + " }));",
+                                                  null
+                                              );
+                                          }
+                                      } catch (Throwable ignored) {}
+                                  })
+                                  .addOnFailureListener(err -> {
+                                      try {
+                                          JSONObject obj = new JSONObject();
+                                          obj.put("ok", false);
+                                          obj.put("needsInteractive", true);
+                                          final String payload = obj.toString();
+                                          if (getBridge() != null && getBridge().getWebView() != null) {
+                                              getBridge().getWebView().evaluateJavascript(
+                                                  "window.dispatchEvent(new CustomEvent('rocket-drive-token-event', { detail: " + payload + " }));",
+                                                  null
+                                              );
+                                          }
+                                      } catch (Throwable ignored) {}
+                                  });
+                          } catch (Throwable err) {
+                              try {
+                                  JSONObject obj = new JSONObject();
+                                  obj.put("ok", false);
+                                  obj.put("needsInteractive", true);
+                                  final String payload = obj.toString();
+                                  if (getBridge() != null && getBridge().getWebView() != null) {
+                                      getBridge().getWebView().evaluateJavascript(
+                                          "window.dispatchEvent(new CustomEvent('rocket-drive-token-event', { detail: " + payload + " }));",
+                                          null
+                                      );
+                                  }
+                              } catch (Throwable ignored) {}
                           }
                       });
                   }

@@ -11,12 +11,14 @@ import {
 import rocketFirebaseConfig from '../../rocket-firebase-config.json';
 import { apiUrl } from './config';
 import { getIdTokenOrNull } from './firebase';
+import { canSilentRefreshNativeDriveToken, requestSilentNativeDriveToken } from './native-player';
 
 export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
 
 const DRIVE_APP_NAME = 'rocket-drive-oauth';
-// Cache OAuth access tokens slightly shorter than Google's 1-hour expiry.
-const TOKEN_TTL_MS = 55 * 60 * 1000;
+// Fallback TTL slightly shorter than Google's 1-hour expiry when tokeninfo is unreachable.
+const TOKEN_TTL_MS = 50 * 60 * 1000;
+const MIN_VALID_REMAINING_SEC = 90;
 
 export interface DriveAuthState {
   connected: boolean;
@@ -28,8 +30,50 @@ export interface DriveAuthState {
 let cachedAccessToken: string | null = null;
 let cachedEmail: string | null = null;
 let cachedExpiresAt = 0;
+let lastFailedToken: string | null = null;
+let silentRefreshPromise: Promise<{ ok: true; expiresAt: number } | { ok: false; needsInteractive: boolean }> | null = null;
 
 const listeners = new Set<(state: DriveAuthState) => void>();
+
+/**
+ * Checks Google's tokeninfo endpoint so we know the REAL remaining lifetime of an access token
+ * instead of assuming a cached Android Play Services token still has 55 minutes left.
+ */
+async function probeDriveTokenValidity(
+  accessToken: string,
+): Promise<{ valid: boolean; expiresInSec: number; email: string | null; unreachable?: boolean }> {
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    const resp = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
+      { method: 'GET', signal: controller.signal },
+    );
+    window.clearTimeout(timer);
+    if (resp.status === 400 || resp.status === 401) {
+      return { valid: false, expiresInSec: 0, email: null };
+    }
+    if (!resp.ok) {
+      return { valid: true, expiresInSec: Math.floor(TOKEN_TTL_MS / 1000), email: null, unreachable: true };
+    }
+    const data = (await resp.json().catch(() => null)) as {
+      expires_in?: string | number;
+      email?: string;
+    } | null;
+    const rawExp = Number(data?.expires_in);
+    const expiresInSec = Number.isFinite(rawExp) && rawExp > 0 ? Math.floor(rawExp) : 0;
+    const email = typeof data?.email === 'string' && data.email.includes('@') ? data.email : null;
+    return { valid: expiresInSec >= MIN_VALID_REMAINING_SEC, expiresInSec, email };
+  } catch {
+    // Offline / CORS / transient network error: keep using the token with conservative fallback TTL.
+    return { valid: true, expiresInSec: Math.floor(TOKEN_TTL_MS / 1000), email: null, unreachable: true };
+  }
+}
+
+function computeSafeExpiresAt(expiresInSec: number): number {
+  const bufferedSec = Math.max(60, expiresInSec - 90);
+  return Date.now() + Math.min(bufferedSec * 1000, 56 * 60 * 1000);
+}
 
 function decodeEmailFromJwt(idToken?: string | null): string | null {
   if (!idToken) return null;
@@ -93,12 +137,68 @@ export function getDriveAccessToken(): string | null {
   return state.connected ? cachedAccessToken : null;
 }
 
-export function invalidateDriveToken(): void {
+export function invalidateDriveToken(failedToken?: string | null): void {
+  const tokenToMark = failedToken || cachedAccessToken;
+  if (tokenToMark) {
+    lastFailedToken = tokenToMark;
+  }
   if (!cachedAccessToken && !cachedEmail && !cachedExpiresAt) return;
   cachedAccessToken = null;
   cachedEmail = null;
   cachedExpiresAt = 0;
   emitChange();
+}
+
+/**
+ * Attempts to renew the Google Drive access token silently without popping up an account picker.
+ * Deduplicated so concurrent 401/timer handlers share a single refresh attempt.
+ */
+export async function refreshGoogleDriveTokenSilent(): Promise<
+  { ok: true; expiresAt: number } | { ok: false; needsInteractive: boolean }
+> {
+  if (silentRefreshPromise) {
+    return silentRefreshPromise;
+  }
+  silentRefreshPromise = (async () => {
+    try {
+      if (!Capacitor.isNativePlatform() || !canSilentRefreshNativeDriveToken()) {
+        // On web or older APKs without native silent refresh, check if existing cached token is still valid.
+        if (cachedAccessToken && cachedAccessToken !== lastFailedToken) {
+          const check = await probeDriveTokenValidity(cachedAccessToken);
+          if (check.valid && check.expiresInSec >= 180) {
+            cachedExpiresAt = computeSafeExpiresAt(check.expiresInSec);
+            if (check.email && !cachedEmail) cachedEmail = check.email;
+            emitChange();
+            return { ok: true as const, expiresAt: cachedExpiresAt };
+          }
+        }
+        return { ok: false as const, needsInteractive: true };
+      }
+
+      const nativeRes = await requestSilentNativeDriveToken(DRIVE_SCOPES);
+      if (!nativeRes.ok) {
+        return { ok: false as const, needsInteractive: nativeRes.needsInteractive };
+      }
+      const nextToken = nativeRes.accessToken;
+      if (lastFailedToken && nextToken === lastFailedToken) {
+        return { ok: false as const, needsInteractive: true };
+      }
+      const info = await probeDriveTokenValidity(nextToken);
+      if (!info.valid) {
+        lastFailedToken = nextToken;
+        return { ok: false as const, needsInteractive: true };
+      }
+      lastFailedToken = null;
+      cachedAccessToken = nextToken;
+      if (info.email) cachedEmail = info.email;
+      cachedExpiresAt = computeSafeExpiresAt(info.expiresInSec);
+      emitChange();
+      return { ok: true as const, expiresAt: cachedExpiresAt };
+    } finally {
+      silentRefreshPromise = null;
+    }
+  })();
+  return silentRefreshPromise;
 }
 
 export async function connectGoogleDrive(): Promise<
@@ -113,12 +213,33 @@ export async function connectGoogleDrive(): Promise<
 > {
   try {
     if (Capacitor.isNativePlatform()) {
-      // Use the exact same native Android Google account picker as the login screen,
-      // requesting read-only Google Drive scope via Google Identity AuthorizationClient.
+      // First try silent native authorization (no forceCodeForRefreshToken) so returning users
+      // skip Google's forced consent / unverified-app screen whenever Drive access is already granted.
+      let accessToken: string | undefined;
+      let emailFromLogin: string | null = null;
+
+      if (canSilentRefreshNativeDriveToken()) {
+        const silent = await requestSilentNativeDriveToken(DRIVE_SCOPES, 6000);
+        if (silent.ok && (!lastFailedToken || silent.accessToken !== lastFailedToken)) {
+          const silentInfo = await probeDriveTokenValidity(silent.accessToken);
+          if (silentInfo.valid) {
+            lastFailedToken = null;
+            cachedAccessToken = silent.accessToken;
+            cachedEmail = silentInfo.email || cachedEmail;
+            cachedExpiresAt = computeSafeExpiresAt(silentInfo.expiresInSec);
+            emitChange();
+            return { ok: true, email: cachedEmail };
+          }
+          lastFailedToken = silent.accessToken;
+        }
+      }
+
       const result = await FirebaseAuthentication.signInWithGoogle({
         scopes: DRIVE_SCOPES,
       });
-      const accessToken = result.credential?.accessToken;
+      accessToken = result.credential?.accessToken;
+      emailFromLogin = result.user?.email || decodeEmailFromJwt(result.credential?.idToken) || null;
+
       if (!accessToken) {
         return {
           ok: false,
@@ -126,9 +247,28 @@ export async function connectGoogleDrive(): Promise<
         };
       }
 
+      // Verify the token is genuinely live (Play Services can return a cached near-expired token after 1 hour).
+      const info = await probeDriveTokenValidity(accessToken);
+      if (!info.valid) {
+        lastFailedToken = accessToken;
+        return {
+          ok: false,
+          error:
+            'Google returned an expired cached session. Wait a moment and tap Connect Google Drive again (or pick another account).',
+        };
+      }
+      if (lastFailedToken && accessToken === lastFailedToken && !info.unreachable && info.expiresInSec < 240) {
+        return {
+          ok: false,
+          error:
+            'Google returned the previous expiring session. Please wait about a minute and tap Connect Google Drive again.',
+        };
+      }
+
+      lastFailedToken = null;
       cachedAccessToken = accessToken;
-      cachedEmail = result.user?.email || decodeEmailFromJwt(result.credential?.idToken) || null;
-      cachedExpiresAt = Date.now() + TOKEN_TTL_MS;
+      cachedEmail = info.email || emailFromLogin;
+      cachedExpiresAt = computeSafeExpiresAt(info.expiresInSec);
       emitChange();
 
       return { ok: true, email: cachedEmail };
@@ -150,9 +290,19 @@ export async function connectGoogleDrive(): Promise<
       };
     }
 
+    const info = await probeDriveTokenValidity(accessToken);
+    if (!info.valid) {
+      lastFailedToken = accessToken;
+      return {
+        ok: false,
+        error: 'Google returned an expired session. Please tap Connect Google Drive again.',
+      };
+    }
+
+    lastFailedToken = null;
     cachedAccessToken = accessToken;
-    cachedEmail = result.user?.email || null;
-    cachedExpiresAt = Date.now() + TOKEN_TTL_MS;
+    cachedEmail = info.email || result.user?.email || null;
+    cachedExpiresAt = computeSafeExpiresAt(info.expiresInSec);
     emitChange();
 
     return { ok: true, email: cachedEmail };

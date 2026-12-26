@@ -752,6 +752,8 @@ function extractBearerToken(req: express.Request): string | null {
   return match ? match[1].trim() : null;
 }
 
+const lockedUserUids = new Set<string>();
+
 async function requireAuth(
   req: AuthenticatedRequest,
   res: express.Response,
@@ -767,6 +769,13 @@ async function requireAuth(
     res.status(401).json({
       error: 'Invalid or expired session. Please sign in again.',
       reason: result.reason,
+    });
+    return;
+  }
+  if (lockedUserUids.has(result.user.uid) && !isAdminAuthUser(result.user)) {
+    res.status(403).json({
+      error: 'Your account has been locked by the app admin. Contact rocketapp.contact@gmail.com for help.',
+      reason: 'account_locked',
     });
     return;
   }
@@ -1153,7 +1162,8 @@ function persistAuthIndex() {
   writeJsonAtomic(AUTH_INDEX_PATH, out);
 }
 
-// ==================== SERVER-ONLY APP LOCK STATE & ADMIN RESET ====================
+// ==================== SERVER-ONLY APP LOCK STATE & ADMIN OPTIONS ====================
+const PUBLIC_CONTACT_EMAIL = 'rocketapp.contact@gmail.com';
 const ADMIN_EMAILS = new Set(
   (process.env.ROCKET_ADMIN_EMAILS || 'kkowshikreddy19@gmail.com')
     .split(',')
@@ -1163,6 +1173,10 @@ const ADMIN_EMAILS = new Set(
 
 function isAdminAuthUser(user?: VerifiedFirebaseUser): boolean {
   return Boolean(user?.email && ADMIN_EMAILS.has(user.email.trim().toLowerCase()));
+}
+
+function isAdminEmailString(email?: string): boolean {
+  return Boolean(email && ADMIN_EMAILS.has(email.trim().toLowerCase()));
 }
 
 interface AppLockStateRecord {
@@ -1176,6 +1190,9 @@ interface AppLockStateRecord {
   adminResetAt: number;
   resetRequested: boolean;
   resetRequestedAt: number;
+  accountLocked?: boolean;
+  accountLockedReason?: string;
+  accountLockedAt?: number;
   updatedAt: number;
 }
 
@@ -1190,6 +1207,7 @@ function loadAppLockStates() {
     if (!raw || typeof raw !== 'object') return;
     for (const [uid, entry] of Object.entries(raw as Record<string, Partial<AppLockStateRecord>>)) {
       if (!uid || !entry || typeof entry !== 'object') continue;
+      const accountLocked = Boolean(entry.accountLocked);
       appLockStates.set(uid, {
         uid,
         email: typeof entry.email === 'string' ? entry.email : '',
@@ -1210,11 +1228,22 @@ function loadAppLockStates() {
           typeof entry.resetRequestedAt === 'number' && Number.isFinite(entry.resetRequestedAt)
             ? entry.resetRequestedAt
             : 0,
+        accountLocked,
+        accountLockedReason: typeof entry.accountLockedReason === 'string' ? entry.accountLockedReason : '',
+        accountLockedAt:
+          typeof entry.accountLockedAt === 'number' && Number.isFinite(entry.accountLockedAt)
+            ? entry.accountLockedAt
+            : 0,
         updatedAt:
           typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
             ? entry.updatedAt
             : Date.now(),
       });
+      if (accountLocked) {
+        lockedUserUids.add(uid);
+      } else {
+        lockedUserUids.delete(uid);
+      }
     }
   } catch {
     // ignore corrupt cache
@@ -1258,9 +1287,14 @@ async function fetchAppLockStateFromFirestore(uid: string): Promise<AppLockState
       adminResetAt: Number(f.adminResetAt?.integerValue) || 0,
       resetRequested: Boolean(f.resetRequested?.booleanValue),
       resetRequestedAt: Number(f.resetRequestedAt?.integerValue) || 0,
+      accountLocked: Boolean(f.accountLocked?.booleanValue),
+      accountLockedReason: f.accountLockedReason?.stringValue || '',
+      accountLockedAt: Number(f.accountLockedAt?.integerValue) || 0,
       updatedAt: Number(f.updatedAt?.integerValue) || Date.now(),
     };
     appLockStates.set(uid, rec);
+    if (rec.accountLocked) lockedUserUids.add(uid);
+    else lockedUserUids.delete(uid);
     persistAppLockStates();
     return rec;
   } catch {
@@ -1270,6 +1304,8 @@ async function fetchAppLockStateFromFirestore(uid: string): Promise<AppLockState
 
 async function persistAppLockStateRecord(rec: AppLockStateRecord): Promise<void> {
   appLockStates.set(rec.uid, rec);
+  if (rec.accountLocked) lockedUserUids.add(rec.uid);
+  else lockedUserUids.delete(rec.uid);
   persistAppLockStates();
   if (!FCM_ACCOUNT) return;
   const accessToken = await getFcmAccessToken();
@@ -1296,6 +1332,9 @@ async function persistAppLockStateRecord(rec: AppLockStateRecord): Promise<void>
           adminResetAt: { integerValue: String(rec.adminResetAt) },
           resetRequested: { booleanValue: rec.resetRequested },
           resetRequestedAt: { integerValue: String(rec.resetRequestedAt) },
+          accountLocked: { booleanValue: Boolean(rec.accountLocked) },
+          accountLockedReason: { stringValue: rec.accountLockedReason || '' },
+          accountLockedAt: { integerValue: String(rec.accountLockedAt || 0) },
           updatedAt: { integerValue: String(rec.updatedAt) },
         },
       }),
@@ -1312,7 +1351,7 @@ async function loadAllAppLockStatesFromFirestore(): Promise<void> {
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
       FCM_ACCOUNT.projectId,
-    )}/databases/(default)/documents/appLockStates?pageSize=200`;
+    )}/databases/(default)/documents/appLockStates?pageSize=300`;
     const resp = await fetch(url, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
@@ -1333,6 +1372,7 @@ async function loadAllAppLockStatesFromFirestore(): Promise<void> {
       const remoteUpdated = Number(f.updatedAt?.integerValue) || 0;
       const existing = appLockStates.get(uid);
       if (!existing || remoteUpdated >= existing.updatedAt) {
+        const accountLocked = Boolean(f.accountLocked?.booleanValue);
         appLockStates.set(uid, {
           uid,
           email: f.email?.stringValue || existing?.email || '',
@@ -1344,14 +1384,133 @@ async function loadAllAppLockStatesFromFirestore(): Promise<void> {
           adminResetAt: Number(f.adminResetAt?.integerValue) || 0,
           resetRequested: Boolean(f.resetRequested?.booleanValue),
           resetRequestedAt: Number(f.resetRequestedAt?.integerValue) || 0,
+          accountLocked,
+          accountLockedReason: f.accountLockedReason?.stringValue || '',
+          accountLockedAt: Number(f.accountLockedAt?.integerValue) || 0,
           updatedAt: remoteUpdated || Date.now(),
         });
+        if (accountLocked) lockedUserUids.add(uid);
+        else lockedUserUids.delete(uid);
       }
     }
     appLockFirestoreLoaded = true;
     persistAppLockStates();
   } catch {
     // ignore transient Firestore read failure
+  }
+}
+
+interface AdminFirebaseUserRaw {
+  localId?: string;
+  email?: string;
+  displayName?: string;
+  photoUrl?: string;
+  disabled?: boolean;
+  createdAt?: string;
+  lastLoginAt?: string;
+  providerUserInfo?: Array<{ providerId?: string }>;
+}
+
+async function fetchAllFirebaseAuthUsers(): Promise<AdminFirebaseUserRaw[]> {
+  if (!FCM_ACCOUNT) return [];
+  const accessToken = await getIdentityAccessToken();
+  if (!accessToken) return [];
+  const out: AdminFirebaseUserRaw[] = [];
+  let pageToken = '';
+  for (let page = 0; page < 5; page++) {
+    const url = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/accounts:batchGet?maxResults=500${pageToken ? `&nextPageToken=${encodeURIComponent(pageToken)}` : ''}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) break;
+    const data = (await resp.json().catch(() => ({}))) as {
+      users?: AdminFirebaseUserRaw[];
+      nextPageToken?: string;
+    };
+    if (Array.isArray(data.users)) out.push(...data.users);
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+  return out;
+}
+
+async function lookupFirebaseAuthUserByUid(uid: string): Promise<AdminFirebaseUserRaw | null> {
+  if (!FCM_ACCOUNT || !uid) return null;
+  const accessToken = await getIdentityAccessToken();
+  if (!accessToken) return null;
+  try {
+    const url = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/accounts:lookup`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ localId: [uid] }),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json().catch(() => ({}))) as { users?: AdminFirebaseUserRaw[] };
+    return data.users?.[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchFirestoreUsersProfileMap(): Promise<
+  Map<string, { displayName: string; username: string; photoUrl: string }>
+> {
+  const map = new Map<string, { displayName: string; username: string; photoUrl: string }>();
+  if (!FCM_ACCOUNT) return map;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return map;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/users?pageSize=500`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) return map;
+    const data = (await resp.json().catch(() => ({}))) as {
+      documents?: Array<{
+        name?: string;
+        fields?: Record<string, { stringValue?: string }>;
+      }>;
+    };
+    for (const docItem of data.documents || []) {
+      const uid = (docItem.name || '').split('/').pop() || '';
+      if (!uid) continue;
+      const f = docItem.fields || {};
+      map.set(uid, {
+        displayName: f.displayName?.stringValue || '',
+        username: f.username?.stringValue || '',
+        photoUrl: f.photoUrl?.stringValue || '',
+      });
+    }
+  } catch {
+    // non-fatal
+  }
+  return map;
+}
+
+async function deleteFirestoreDocument(collectionName: string, docId: string): Promise<void> {
+  if (!FCM_ACCOUNT || !docId) return;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`;
+    await fetch(url, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+  } catch {
+    // ignore missing doc or transient errors
   }
 }
 
@@ -3461,7 +3620,7 @@ async function startServer() {
     expiresAt: number;
   }
 
-  const DRIVE_TICKET_TTL_MS = 30 * 60 * 1000;
+  const DRIVE_TICKET_TTL_MS = 55 * 60 * 1000;
   const DRIVE_TICKET_MAX = 1000;
   const driveStreamTickets = new Map<string, DriveStreamTicket>();
 
@@ -6813,7 +6972,9 @@ async function startServer() {
       resetVersion: rec ? rec.resetVersion : 0,
       adminResetAt: rec ? rec.adminResetAt : 0,
       resetRequested: rec ? rec.resetRequested : false,
-      adminEmail: 'kkowshikreddy19@gmail.com',
+      accountLocked: rec ? Boolean(rec.accountLocked) : false,
+      accountLockedReason: rec?.accountLockedReason || '',
+      adminEmail: PUBLIC_CONTACT_EMAIL,
     });
   });
 
@@ -6847,6 +7008,9 @@ async function startServer() {
       adminResetAt: existing?.adminResetAt || 0,
       resetRequested: enabled ? existing?.resetRequested || false : false,
       resetRequestedAt: enabled ? existing?.resetRequestedAt || 0 : 0,
+      accountLocked: Boolean(existing?.accountLocked),
+      accountLockedReason: existing?.accountLockedReason || '',
+      accountLockedAt: existing?.accountLockedAt || 0,
       updatedAt: Date.now(),
     };
     await persistAppLockStateRecord(next);
@@ -6886,13 +7050,16 @@ async function startServer() {
       adminResetAt: existing?.adminResetAt || 0,
       resetRequested: true,
       resetRequestedAt: now,
+      accountLocked: Boolean(existing?.accountLocked),
+      accountLockedReason: existing?.accountLockedReason || '',
+      accountLockedAt: existing?.accountLockedAt || 0,
       updatedAt: now,
     };
     await persistAppLockStateRecord(next);
     res.json({
       ok: true,
       resetRequested: true,
-      adminEmail: 'kkowshikreddy19@gmail.com',
+      adminEmail: 'rocketapp.contact@gmail.com',
     });
   });
 
@@ -6951,6 +7118,331 @@ async function startServer() {
     };
     await persistAppLockStateRecord(next);
     res.json({ ok: true, uid: targetUid, resetVersion: next.resetVersion, adminResetAt: now });
+  });
+
+  // ==================== ADMIN OPTIONS: USERS LIST, RESET PASS, LOCK, DELETE ====================
+  app.get('/api/admin/users', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (!isAdminAuthUser(req.authUser)) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    if (!FCM_ACCOUNT) {
+      res.status(503).json({ error: 'Server Firebase Admin credentials are not configured.' });
+      return;
+    }
+    await loadAllAppLockStatesFromFirestore();
+    const [authUsers, profilesMap] = await Promise.all([
+      fetchAllFirebaseAuthUsers(),
+      fetchFirestoreUsersProfileMap(),
+    ]);
+
+    const seen = new Set<string>();
+    const users = authUsers
+      .filter((u) => typeof u.localId === 'string' && u.localId.length > 0)
+      .map((u) => {
+        const uid = u.localId as string;
+        seen.add(uid);
+        const profile = profilesMap.get(uid);
+        const lockRec = appLockStates.get(uid);
+        const email = (u.email || lockRec?.email || '').trim();
+        const providers = (u.providerUserInfo || [])
+          .map((p) => (p.providerId || '').trim())
+          .filter(Boolean);
+        const disabled = Boolean(u.disabled || lockRec?.accountLocked);
+        return {
+          uid,
+          email,
+          displayName: profile?.displayName || u.displayName || lockRec?.displayName || 'Member',
+          username: (profile?.username || lockRec?.username || '').replace(/^@+/, ''),
+          photoUrl: profile?.photoUrl || u.photoUrl || '',
+          disabled,
+          disabledReason: lockRec?.accountLockedReason || '',
+          disabledAt: lockRec?.accountLockedAt || 0,
+          isAdmin: isAdminEmailString(email),
+          hasPasswordProvider: providers.includes('password'),
+          providers,
+          appLockEnabled: Boolean(lockRec?.enabled),
+          pinLength: (lockRec?.pinLength === 6 ? 6 : 4) as 4 | 6,
+          resetRequested: Boolean(lockRec?.resetRequested),
+          createdAt: Number(u.createdAt) || 0,
+          lastLoginAt: Number(u.lastLoginAt) || 0,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isAdmin !== b.isAdmin) return a.isAdmin ? 1 : -1;
+        if (a.disabled !== b.disabled) return a.disabled ? -1 : 1;
+        if (a.resetRequested !== b.resetRequested) return a.resetRequested ? -1 : 1;
+        return (a.displayName || a.email).localeCompare(b.displayName || b.email);
+      });
+
+    // Also include any orphaned Firestore profile docs if Auth listing was partial
+    for (const [uid, profile] of profilesMap.entries()) {
+      if (seen.has(uid)) continue;
+      const lockRec = appLockStates.get(uid);
+      const email = (lockRec?.email || '').trim();
+      users.push({
+        uid,
+        email,
+        displayName: profile.displayName || lockRec?.displayName || 'Member',
+        username: (profile.username || lockRec?.username || '').replace(/^@+/, ''),
+        photoUrl: profile.photoUrl || '',
+        disabled: Boolean(lockRec?.accountLocked),
+        disabledReason: lockRec?.accountLockedReason || '',
+        disabledAt: lockRec?.accountLockedAt || 0,
+        isAdmin: isAdminEmailString(email),
+        hasPasswordProvider: false,
+        providers: [],
+        appLockEnabled: Boolean(lockRec?.enabled),
+        pinLength: (lockRec?.pinLength === 6 ? 6 : 4) as 4 | 6,
+        resetRequested: Boolean(lockRec?.resetRequested),
+        createdAt: 0,
+        lastLoginAt: 0,
+      });
+    }
+
+    res.json({ ok: true, users });
+  });
+
+  app.post('/api/admin/users/reset-password', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (!isAdminAuthUser(req.authUser)) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    if (!targetUid || !/^[a-zA-Z0-9:_-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+    if (!FIREBASE_API_KEY) {
+      res.status(503).json({ error: 'Firebase API key is not configured on the server.' });
+      return;
+    }
+    const targetUser = await lookupFirebaseAuthUserByUid(targetUid);
+    const targetEmail = (targetUser?.email || '').trim();
+    if (!targetEmail || targetEmail.endsWith('@users.rocket.app')) {
+      res.status(400).json({
+        error: 'This user does not have a real email address linked for password reset.',
+      });
+      return;
+    }
+    try {
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            requestType: 'PASSWORD_RESET',
+            email: targetEmail,
+          }),
+        },
+      );
+      const data = (await resp.json().catch(() => ({}))) as { error?: { message?: string } };
+      if (!resp.ok) {
+        const msg = data.error?.message || 'Could not send password reset email.';
+        res.status(400).json({ error: msg });
+        return;
+      }
+      res.json({
+        ok: true,
+        email: targetEmail,
+        message: `Password reset link sent to ${targetEmail}.`,
+      });
+    } catch {
+      res.status(502).json({ error: 'Could not reach Firebase to send password reset email.' });
+    }
+  });
+
+  app.post('/api/admin/users/set-locked', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (!isAdminAuthUser(req.authUser)) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    const locked = Boolean(req.body?.locked);
+    const reason =
+      typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 200) : '';
+    if (!targetUid || !/^[a-zA-Z0-9:_-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+    if (targetUid === req.authUser?.uid) {
+      res.status(400).json({ error: 'You cannot lock your own admin account.' });
+      return;
+    }
+    if (!FCM_ACCOUNT) {
+      res.status(503).json({ error: 'Server Firebase Admin credentials are not configured.' });
+      return;
+    }
+    const targetUser = await lookupFirebaseAuthUserByUid(targetUid);
+    if (!targetUser) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    if (isAdminEmailString(targetUser.email)) {
+      res.status(400).json({ error: 'Admin accounts cannot be locked.' });
+      return;
+    }
+    const accessToken = await getIdentityAccessToken();
+    if (!accessToken) {
+      res.status(503).json({ error: 'Could not obtain Firebase Admin access token.' });
+      return;
+    }
+    try {
+      const updatePayload: Record<string, unknown> = {
+        localId: targetUid,
+        disableUser: locked,
+      };
+      if (locked) {
+        updatePayload.validSince = String(Math.floor(Date.now() / 1000));
+      }
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+          FCM_ACCOUNT.projectId,
+        )}/accounts:update`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(updatePayload),
+        },
+      );
+      if (!resp.ok) {
+        const errBody = (await resp.json().catch(() => ({}))) as { error?: { message?: string } };
+        res.status(502).json({
+          error: errBody.error?.message || 'Failed to update Firebase account lock status.',
+        });
+        return;
+      }
+
+      const existing = (await fetchAppLockStateFromFirestore(targetUid)) || appLockStates.get(targetUid);
+      const now = Date.now();
+      const nextRec: AppLockStateRecord = {
+        uid: targetUid,
+        email: targetUser.email || existing?.email || '',
+        displayName: existing?.displayName || targetUser.displayName || 'Member',
+        username: existing?.username || '',
+        enabled: Boolean(existing?.enabled),
+        pinLength: existing?.pinLength === 6 ? 6 : 4,
+        resetVersion: existing?.resetVersion || 0,
+        adminResetAt: existing?.adminResetAt || 0,
+        resetRequested: Boolean(existing?.resetRequested),
+        resetRequestedAt: existing?.resetRequestedAt || 0,
+        accountLocked: locked,
+        accountLockedReason: locked ? reason : '',
+        accountLockedAt: locked ? now : 0,
+        updatedAt: now,
+      };
+      await persistAppLockStateRecord(nextRec);
+      res.json({ ok: true, uid: targetUid, disabled: locked });
+    } catch {
+      res.status(502).json({ error: 'Could not reach Firebase Auth to update account lock.' });
+    }
+  });
+
+  app.post('/api/admin/users/delete', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (!isAdminAuthUser(req.authUser)) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    if (!targetUid || !/^[a-zA-Z0-9:_-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+    if (targetUid === req.authUser?.uid) {
+      res.status(400).json({ error: 'You cannot delete your own admin account.' });
+      return;
+    }
+    if (!FCM_ACCOUNT) {
+      res.status(503).json({ error: 'Server Firebase Admin credentials are not configured.' });
+      return;
+    }
+    const targetUser = await lookupFirebaseAuthUserByUid(targetUid);
+    if (targetUser && isAdminEmailString(targetUser.email)) {
+      res.status(400).json({ error: 'Admin accounts cannot be deleted.' });
+      return;
+    }
+    const accessToken = await getIdentityAccessToken();
+    if (!accessToken) {
+      res.status(503).json({ error: 'Could not obtain Firebase Admin access token.' });
+      return;
+    }
+
+    // Grab username before deleting profile so authIndex can be released cleanly
+    let usernameLower = '';
+    const lockRec = appLockStates.get(targetUid);
+    if (lockRec?.username) usernameLower = lockRec.username.trim().toLowerCase().replace(/^@+/, '');
+    if (!usernameLower) {
+      const profiles = await fetchFirestoreUsersProfileMap();
+      const prof = profiles.get(targetUid);
+      if (prof?.username) usernameLower = prof.username.trim().toLowerCase().replace(/^@+/, '');
+    }
+
+    // Delete from Firebase Authentication first (if account still exists in Auth)
+    if (targetUser) {
+      try {
+        const resp = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+            FCM_ACCOUNT.projectId,
+          )}/accounts:delete`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ localId: targetUid }),
+          },
+        );
+        if (!resp.ok) {
+          const errBody = (await resp.json().catch(() => ({}))) as { error?: { message?: string } };
+          res.status(502).json({
+            error: errBody.error?.message || 'Failed to delete user from Firebase Auth.',
+          });
+          return;
+        }
+      } catch {
+        res.status(502).json({ error: 'Could not reach Firebase Auth to delete account.' });
+        return;
+      }
+    }
+
+    // Delete user's Firestore records & local caches
+    const deleteTasks: Array<Promise<void>> = [
+      deleteFirestoreDocument('users', targetUid),
+      deleteFirestoreDocument('privacyLists', targetUid),
+      deleteFirestoreDocument('appLockStates', targetUid),
+    ];
+    if (usernameLower) {
+      const idxEntry = authIndexByUsername.get(usernameLower);
+      if (!idxEntry || idxEntry.uid === targetUid) {
+        authIndexByUsername.delete(usernameLower);
+        persistAuthIndex();
+        deleteTasks.push(deleteFirestoreDocument('authIndex', usernameLower));
+      }
+    }
+    for (const [k, v] of Array.from(authIndexByUsername.entries())) {
+      if (v.uid === targetUid) {
+        authIndexByUsername.delete(k);
+        persistAuthIndex();
+        deleteTasks.push(deleteFirestoreDocument('authIndex', k));
+      }
+    }
+    await Promise.all(deleteTasks);
+
+    appLockStates.delete(targetUid);
+    lockedUserUids.delete(targetUid);
+    persistAppLockStates();
+
+    if (pushTokensByUid.has(targetUid)) {
+      pushTokensByUid.delete(targetUid);
+      persistPushTokens();
+    }
+
+    res.json({ ok: true, uid: targetUid });
   });
 
   app.post('/api/push/register', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -7288,6 +7780,99 @@ async function startServer() {
   // Return JSON 404 for unknown /api/* routes instead of serving SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Public Privacy Policy endpoint for Google OAuth verification & user transparency
+  app.get('/privacy', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.status(200).send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy - Rocket</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #080A11; color: #E2E8F0; line-height: 1.6; margin: 0; padding: 32px 20px; }
+    .container { max-width: 760px; margin: 0 auto; background: #0E121E; padding: 32px; border-radius: 18px; border: 1px solid #1E2538; }
+    h1 { color: #FFFFFF; font-size: 26px; margin-top: 0; }
+    h2 { color: #A78BFA; font-size: 18px; margin-top: 24px; }
+    p, li { color: #CBD5E1; font-size: 14px; }
+    a { color: #818CF8; }
+    .badge { display: inline-block; background: #7052FF22; color: #A78BFA; border: 1px solid #7052FF55; padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: bold; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="badge">Rocket App</div>
+    <h1>Privacy Policy</h1>
+    <p>Last updated: December 2026</p>
+
+    <h2>1. Overview</h2>
+    <p>Rocket ("we", "our", or "the app") provides real-time chat, media sharing, and synchronized watch parties ("Together Party"). We respect your privacy and are committed to protecting your personal data.</p>
+
+    <h2>2. Google Drive Access & Usage</h2>
+    <p>When you use Rocket's Together Party feature to stream videos from Google Drive:</p>
+    <ul>
+      <li>Rocket requests <strong>read-only access</strong> (<code>https://www.googleapis.com/auth/drive.readonly</code>) solely to read video file metadata and stream the video you explicitly choose.</li>
+      <li>Google OAuth access tokens are handled strictly in-memory during active sessions and are <strong>never stored on persistent disk, database, or Firestore</strong>.</li>
+      <li>We do not modify, delete, download, or share your Drive files with any third party. Your private Drive contents remain entirely yours.</li>
+    </ul>
+
+    <h2>3. Information We Collect</h2>
+    <p>Rocket only collects minimal account details required for application functionality: display name, username, authentication email, and profile avatar. Messages and media uploads are securely transmitted using encrypted channels.</p>
+
+    <h2>4. Data Sharing & Security</h2>
+    <p>We do not sell, rent, or monetize your personal information or media. Data stored in Rocket is safeguarded using industry-standard Firebase security rules and encrypted transport.</p>
+
+    <h2>5. Contact Us</h2>
+    <p>If you have any questions or requests regarding your data, contact us at: <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a>.</p>
+  </div>
+</body>
+</html>`);
+  });
+
+  // Public Terms of Service endpoint for Google OAuth verification
+  app.get('/terms', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.status(200).send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Terms of Service - Rocket</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #080A11; color: #E2E8F0; line-height: 1.6; margin: 0; padding: 32px 20px; }
+    .container { max-width: 760px; margin: 0 auto; background: #0E121E; padding: 32px; border-radius: 18px; border: 1px solid #1E2538; }
+    h1 { color: #FFFFFF; font-size: 26px; margin-top: 0; }
+    h2 { color: #A78BFA; font-size: 18px; margin-top: 24px; }
+    p, li { color: #CBD5E1; font-size: 14px; }
+    a { color: #818CF8; }
+    .badge { display: inline-block; background: #7052FF22; color: #A78BFA; border: 1px solid #7052FF55; padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: bold; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="badge">Rocket App</div>
+    <h1>Terms of Service</h1>
+    <p>Last updated: December 2026</p>
+
+    <h2>1. Acceptance of Terms</h2>
+    <p>By creating an account or using Rocket, you agree to these Terms of Service. If you do not agree, do not use the application.</p>
+
+    <h2>2. User Conduct & Content</h2>
+    <p>You agree not to upload, transmit, or share illegal content, malicious software, or material that infringes third-party intellectual property rights.</p>
+
+    <h2>3. Third-Party Integrations</h2>
+    <p>Rocket provides integration with third-party services such as Google Drive and YouTube. Your use of these services is subject to their respective terms and privacy policies.</p>
+
+    <h2>4. Termination</h2>
+    <p>We reserve the right to suspend or terminate accounts that violate these terms or compromise the safety of other users.</p>
+
+    <h2>5. Contact</h2>
+    <p>For inquiries regarding these terms, reach us at: <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a>.</p>
+  </div>
+</body>
+</html>`);
   });
 
   // Serve Android Digital Asset Links explicitly (express.static ignores dotfiles by default)

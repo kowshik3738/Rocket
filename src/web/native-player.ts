@@ -14,6 +14,7 @@ interface NativePlayerBridge {
   setMuted?: (muted: boolean) => void;
   setFullscreen?: (fullscreen: boolean) => void;
   destroyInline?: () => void;
+  silentRefreshDriveToken?: (scopesCsv: string) => void;
 }
 
 export interface NativeInlineTrack {
@@ -182,6 +183,49 @@ export function destroyInlinePlayer(): void {
   } catch {
     // ignore
   }
+}
+
+export function canSilentRefreshNativeDriveToken(): boolean {
+  const bridge = getPlayerBridge();
+  return Boolean(bridge && typeof bridge.silentRefreshDriveToken === 'function');
+}
+
+export function requestSilentNativeDriveToken(
+  scopes: string[],
+  timeoutMs = 10_000,
+): Promise<{ ok: true; accessToken: string } | { ok: false; needsInteractive: boolean }> {
+  const bridge = getPlayerBridge();
+  if (!bridge || typeof bridge.silentRefreshDriveToken !== 'function') {
+    return Promise.resolve({ ok: false, needsInteractive: true });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: { ok: true; accessToken: string } | { ok: false; needsInteractive: boolean }) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener('rocket-drive-token-event', handler);
+      resolve(res);
+    };
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail;
+      if (!detail) return;
+      if (detail.ok && typeof detail.accessToken === 'string' && detail.accessToken.length >= 20) {
+        finish({ ok: true, accessToken: detail.accessToken });
+      } else {
+        finish({ ok: false, needsInteractive: Boolean(detail.needsInteractive) });
+      }
+    };
+    const timer = window.setTimeout(() => {
+      finish({ ok: false, needsInteractive: true });
+    }, timeoutMs);
+    window.addEventListener('rocket-drive-token-event', handler);
+    try {
+      bridge.silentRefreshDriveToken!(scopes.join(','));
+    } catch {
+      finish({ ok: false, needsInteractive: true });
+    }
+  });
 }
 
 function parseTrackArray(raw: unknown): NativeInlineTrack[] {
