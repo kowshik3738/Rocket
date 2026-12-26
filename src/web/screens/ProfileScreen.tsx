@@ -6,6 +6,7 @@ import {
   Download,
   Globe,
   Grid3X3,
+  KeyRound,
   List,
   Lock,
   LogOut,
@@ -14,12 +15,24 @@ import {
   Play,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Star,
   Sun,
 } from 'lucide-react';
 import { resolveMediaUrl } from '../config';
 import { useRocket } from '../store';
 import { isVideoPostUrl } from '../types';
+import {
+  AdminAppLockEntry,
+  adminResetUserAppLock,
+  disableAppLock,
+  fetchAdminAppLockList,
+  getAppLockConfig,
+  isAppLockAdminEmail,
+  PinLength,
+  syncAppLockToServer,
+} from '../app-lock';
+import { AppLockMode, AppLockScreen } from '../components/AppLockScreen';
 import {
   checkPushDiagnostics,
   initPushNotifications,
@@ -67,6 +80,31 @@ export function ProfileScreen({
   const [pushDiag, setPushDiag] = useState<PushDiagnostics | null>(null);
   const [pushChecking, setPushChecking] = useState(false);
   const [pushTesting, setPushTesting] = useState(false);
+  const [appLockMeta, setAppLockMeta] = useState<{ enabled: boolean; pinLength: PinLength }>(() => {
+    const cfg = getAppLockConfig();
+    return { enabled: Boolean(cfg?.enabled), pinLength: cfg?.pinLength === 6 ? 6 : 4 };
+  });
+  const [appLockModalMode, setAppLockModalMode] = useState<Exclude<AppLockMode, 'unlock'> | null>(null);
+  const isAppAdmin = isAppLockAdminEmail(currentUser.email);
+  const [adminLocks, setAdminLocks] = useState<AdminAppLockEntry[]>([]);
+  const [adminLocksLoading, setAdminLocksLoading] = useState(false);
+  const [adminResettingUid, setAdminResettingUid] = useState<string | null>(null);
+
+  const refreshAppLockState = () => {
+    const cfg = getAppLockConfig();
+    setAppLockMeta({ enabled: Boolean(cfg?.enabled), pinLength: cfg?.pinLength === 6 ? 6 : 4 });
+  };
+
+  const refreshAdminAppLocks = async () => {
+    if (!isAppAdmin) return;
+    setAdminLocksLoading(true);
+    try {
+      const res = await fetchAdminAppLockList();
+      if (res.ok) setAdminLocks(res.items);
+    } finally {
+      setAdminLocksLoading(false);
+    }
+  };
 
   const refreshPushDiagnostics = async () => {
     setPushChecking(true);
@@ -81,8 +119,10 @@ export function ProfileScreen({
   useEffect(() => {
     if (settingsOpen) {
       void refreshPushDiagnostics();
+      refreshAppLockState();
+      if (isAppAdmin) void refreshAdminAppLocks();
     }
-  }, [settingsOpen]);
+  }, [settingsOpen, isAppAdmin]);
 
   const [editName, setEditName] = useState(currentUser.displayName);
   const [editUsername, setEditUsername] = useState(currentUser.username);
@@ -627,6 +667,95 @@ export function ProfileScreen({
             </button>
           </div>
 
+          {/* Security · App Lock */}
+          <div className="space-y-2.5 pt-2 border-t" style={{ borderColor: 'var(--rk-border-subtle)' }}>
+            <div
+              className="text-xs font-bold uppercase tracking-wider flex items-center gap-1.5"
+              style={{ color: 'var(--rk-text-muted)' }}
+            >
+              <ShieldCheck size={12} style={{ color: 'var(--rk-accent)' }} /> App Lock
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={appLockMeta.enabled}
+              onClick={() => setAppLockModalMode(appLockMeta.enabled ? 'disable' : 'setup')}
+              className="w-full flex items-center justify-between gap-3 p-3.5 rounded-2xl border text-left cursor-pointer transition-colors"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: appLockMeta.enabled ? 'var(--rk-accent)' : 'var(--rk-border-subtle)',
+              }}
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-sm font-bold flex items-center gap-2" style={{ color: 'var(--rk-text)' }}>
+                  Passcode lock
+                  <span
+                    className="text-[10px] font-bold px-2 py-0.5 rounded-full"
+                    style={{
+                      backgroundColor: appLockMeta.enabled
+                        ? 'rgba(112, 82, 255, 0.2)'
+                        : 'rgba(148, 163, 184, 0.16)',
+                      color: appLockMeta.enabled ? 'var(--rk-accent)' : 'var(--rk-text-muted)',
+                    }}
+                  >
+                    {appLockMeta.enabled ? `${appLockMeta.pinLength}-DIGIT` : 'OFF'}
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+                  {appLockMeta.enabled
+                    ? 'Ask for your PIN whenever you open Rocket on this device.'
+                    : 'Protect Rocket with a 4 or 6-digit PIN every time you open the app.'}
+                </p>
+              </div>
+              <div
+                className="w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+                style={{
+                  backgroundColor: appLockMeta.enabled ? 'var(--rk-accent)' : 'rgba(148, 163, 184, 0.3)',
+                }}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full bg-white shadow-sm transition-transform ${
+                    appLockMeta.enabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </div>
+            </button>
+
+            {appLockMeta.enabled ? (
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAppLockModalMode('change')}
+                  className="py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-opacity hover:opacity-85"
+                  style={{
+                    backgroundColor: 'var(--rk-surface-secondary)',
+                    borderColor: 'var(--rk-border-subtle)',
+                    color: 'var(--rk-text)',
+                  }}
+                >
+                  <KeyRound size={13} style={{ color: 'var(--rk-accent)' }} />
+                  Change PIN
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettingsOpen(false);
+                    window.dispatchEvent(new Event('rocket-lock-now'));
+                  }}
+                  className="py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-opacity hover:opacity-85"
+                  style={{
+                    backgroundColor: 'rgba(112, 82, 255, 0.12)',
+                    borderColor: 'rgba(112, 82, 255, 0.35)',
+                    color: 'var(--rk-accent)',
+                  }}
+                >
+                  <Lock size={13} />
+                  Lock now
+                </button>
+              </div>
+            ) : null}
+          </div>
+
           {/* Story Privacy / Close Friends */}
           <div className="space-y-2">
             <div className="text-xs font-bold uppercase tracking-wider flex items-center gap-1.5" style={{ color: 'var(--rk-text-muted)' }}>
@@ -822,6 +951,111 @@ export function ProfileScreen({
             </button>
           </div>
 
+          {/* Admin · Manage Users' App Lock (visible only to app admin) */}
+          {isAppAdmin ? (
+            <div className="space-y-2.5 pt-2 border-t" style={{ borderColor: 'var(--rk-border-subtle)' }}>
+              <div className="flex items-center justify-between">
+                <div
+                  className="text-xs font-bold uppercase tracking-wider flex items-center gap-1.5"
+                  style={{ color: 'var(--rk-text-muted)' }}
+                >
+                  <ShieldCheck size={12} style={{ color: '#F59E0B' }} /> Admin · App Locks
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refreshAdminAppLocks()}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold cursor-pointer"
+                  style={{ color: 'var(--rk-text-secondary)' }}
+                >
+                  <RefreshCw size={11} className={adminLocksLoading ? 'animate-spin' : ''} />
+                  Refresh
+                </button>
+              </div>
+              <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-muted)' }}>
+                PINs are securely hashed and never stored in plain text. You can view who has App Lock on and reset any user&apos;s lock below.
+              </p>
+
+              {adminLocks.length === 0 ? (
+                <div
+                  className="rounded-2xl border p-3.5 text-center text-xs"
+                  style={{
+                    backgroundColor: 'var(--rk-surface-secondary)',
+                    borderColor: 'var(--rk-border-subtle)',
+                    color: 'var(--rk-text-muted)',
+                  }}
+                >
+                  {adminLocksLoading ? 'Loading users...' : 'No users have App Lock enabled yet.'}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {adminLocks.map((entry) => (
+                    <div
+                      key={entry.uid}
+                      className="rounded-2xl border p-3 flex items-center justify-between gap-2.5"
+                      style={{
+                        backgroundColor: 'var(--rk-surface-secondary)',
+                        borderColor: entry.resetRequested
+                          ? 'rgba(245, 158, 11, 0.5)'
+                          : 'var(--rk-border-subtle)',
+                      }}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-bold truncate" style={{ color: 'var(--rk-text)' }}>
+                            {entry.displayName || 'Member'}
+                          </span>
+                          {entry.resetRequested ? (
+                            <span
+                              className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full"
+                              style={{ backgroundColor: 'rgba(245, 158, 11, 0.2)', color: '#F59E0B' }}
+                            >
+                              Reset requested
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="text-[11px] truncate" style={{ color: 'var(--rk-text-secondary)' }}>
+                          {entry.username ? `@${entry.username}` : entry.email}
+                        </div>
+                        <div className="text-[10px] mt-0.5" style={{ color: 'var(--rk-text-muted)' }}>
+                          {entry.enabled
+                            ? `Locked (${entry.pinLength}-digit PIN)`
+                            : 'Reset · Unlocked'}
+                        </div>
+                      </div>
+
+                      {entry.enabled || entry.resetRequested ? (
+                        <button
+                          type="button"
+                          disabled={adminResettingUid === entry.uid}
+                          onClick={() => {
+                            void (async () => {
+                              setAdminResettingUid(entry.uid);
+                              const res = await adminResetUserAppLock(entry.uid);
+                              setAdminResettingUid(null);
+                              if (res.ok) {
+                                showToast(`App Lock reset for ${entry.displayName || 'user'}`);
+                                if (entry.uid === currentUser.uid) {
+                                  disableAppLock();
+                                  refreshAppLockState();
+                                }
+                                await refreshAdminAppLocks();
+                              } else {
+                                showToast(res.error || 'Could not reset App Lock');
+                              }
+                            })();
+                          }}
+                          className="shrink-0 px-3 py-1.5 rounded-xl text-[11px] font-bold text-white bg-amber-500 hover:bg-amber-600 cursor-pointer disabled:opacity-60"
+                        >
+                          {adminResettingUid === entry.uid ? 'Resetting...' : 'Reset'}
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+
           {/* Account Actions */}
           <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--rk-border-subtle)' }}>
             <button
@@ -837,6 +1071,53 @@ export function ProfileScreen({
           </div>
         </div>
       </ModalShell>
+
+      {appLockModalMode ? (
+        <AppLockScreen
+          mode={appLockModalMode}
+          onCancel={() => setAppLockModalMode(null)}
+          onSuccess={(info) => {
+            if (appLockModalMode === 'disable') {
+              disableAppLock();
+              refreshAppLockState();
+              void syncAppLockToServer({
+                enabled: false,
+                pinLength: appLockMeta.pinLength,
+                displayName: currentUser.displayName,
+                username: currentUser.username,
+              }).then(() => {
+                if (isAppAdmin) void refreshAdminAppLocks();
+              });
+              showToast('App Lock turned off');
+            } else if (appLockModalMode === 'change') {
+              const nextLen = info?.pinLength || 4;
+              refreshAppLockState();
+              void syncAppLockToServer({
+                enabled: true,
+                pinLength: nextLen,
+                displayName: currentUser.displayName,
+                username: currentUser.username,
+              }).then(() => {
+                if (isAppAdmin) void refreshAdminAppLocks();
+              });
+              showToast(`Passcode updated (${nextLen}-digit PIN)`);
+            } else {
+              const nextLen = info?.pinLength || 4;
+              refreshAppLockState();
+              void syncAppLockToServer({
+                enabled: true,
+                pinLength: nextLen,
+                displayName: currentUser.displayName,
+                username: currentUser.username,
+              }).then(() => {
+                if (isAppAdmin) void refreshAdminAppLocks();
+              });
+              showToast(`App Lock enabled (${nextLen}-digit PIN)`);
+            }
+            setAppLockModalMode(null);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

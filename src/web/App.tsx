@@ -16,6 +16,8 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { CallOverlay } from './components/CallOverlay';
 import { MessageNotificationBanner } from './components/MessageNotificationBanner';
 import { OfflineIndicator } from './components/PWAUI';
+import { AppLockScreen } from './components/AppLockScreen';
+import { checkAdminAppLockReset, isAppLockEnabled, syncAppLockToServer } from './app-lock';
 import { RocketBrand } from './components/ui';
 
 function RocketShell() {
@@ -56,10 +58,56 @@ function RocketShell() {
   const [pendingChat, setPendingChat] = useState<{ id: string; isGroup: boolean } | null>(null);
   const [chatThreadOpen, setChatThreadOpen] = useState(false);
   const [homeOverlayOpen, setHomeOverlayOpen] = useState(false);
+  const [appLocked, setAppLocked] = useState(() => isAppLockEnabled());
+  const hiddenAtRef = useRef<number | null>(null);
   const activeChatRef = useRef<{ id: string; isGroup: boolean } | null>(null);
   const chatBackHandlerRef = useRef<(() => boolean) | null>(null);
   const homeBackHandlerRef = useRef<(() => boolean) | null>(null);
   const backHandlerImplRef = useRef<() => boolean>(() => false);
+
+  // Re-lock after leaving Rocket for >8s (skips brief system pickers like Gallery) and support "Lock now"
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAtRef.current = Date.now();
+        return;
+      }
+      const hiddenAt = hiddenAtRef.current;
+      hiddenAtRef.current = null;
+      if (hiddenAt && Date.now() - hiddenAt >= 8000 && isAppLockEnabled()) {
+        setAppLocked(true);
+      }
+    };
+    const onLockNow = () => {
+      if (isAppLockEnabled()) {
+        setAppLocked(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('rocket-lock-now', onLockNow);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('rocket-lock-now', onLockNow);
+    };
+  }, []);
+
+  // Keep server-side App Lock status synced (never sends PIN) and honor remote admin resets
+  useEffect(() => {
+    if (!signedIn || !currentUser.uid) return;
+    if (!isAppLockEnabled()) return;
+    void (async () => {
+      const check = await checkAdminAppLockReset();
+      if (check.wasReset) {
+        setAppLocked(false);
+        showToast('Your App Lock was reset by the admin');
+        return;
+      }
+      await syncAppLockToServer({
+        displayName: currentUser.displayName,
+        username: currentUser.username,
+      });
+    })();
+  }, [signedIn, currentUser.uid, currentUser.displayName, currentUser.username, showToast]);
 
   useEffect(() => {
     const openChatFromNotification = ({ chatId, isGroup }: { chatId: string; isGroup: boolean }) => {
@@ -217,6 +265,21 @@ function RocketShell() {
 
   if (!signedIn) {
     return <AuthScreen />;
+  }
+
+  if (appLocked) {
+    return (
+      <AppLockScreen
+        mode="unlock"
+        userName={currentUser.displayName}
+        username={currentUser.username}
+        onSuccess={() => setAppLocked(false)}
+        onAdminReset={() => {
+          setAppLocked(false);
+          showToast('Your App Lock was reset by the admin');
+        }}
+      />
+    );
   }
 
   const handleOpenDirectChat = (uid: string) => {

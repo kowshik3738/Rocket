@@ -132,4 +132,60 @@ html.rk-video-fullscreen main {
   will-change: transform;
 }
 
+@keyframes rocketPinShake {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  18% {
+    transform: translateX(-11px);
+  }
+  36% {
+    transform: translateX(10px);
+  }
+  54% {
+    transform: translateX(-7px);
+  }
+  72% {
+    transform: translateX(5px);
+  }
+  88% {
+    transform: translateX(-2px);
+  }
+}
+
+.animate-rocket-pin-shake {
+  animation: rocketPinShake 0.42s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+@keyframes rocketPinDotPop {
+  0% {
+    transform: scale(0.65);
+  }
+  55% {
+    transform: scale(1.22);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-rocket-dot-pop {
+  animation: rocketPinDotPop 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes rocketLockFadeIn {
+  0% {
+    opacity: 0;
+    transform: scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-rocket-lock-in {
+  animation: rocketLockFadeIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 

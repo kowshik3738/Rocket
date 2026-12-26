@@ -1153,6 +1153,208 @@ function persistAuthIndex() {
   writeJsonAtomic(AUTH_INDEX_PATH, out);
 }
 
+// ==================== SERVER-ONLY APP LOCK STATE & ADMIN RESET ====================
+const ADMIN_EMAILS = new Set(
+  (process.env.ROCKET_ADMIN_EMAILS || 'kkowshikreddy19@gmail.com')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean),
+);
+
+function isAdminAuthUser(user?: VerifiedFirebaseUser): boolean {
+  return Boolean(user?.email && ADMIN_EMAILS.has(user.email.trim().toLowerCase()));
+}
+
+interface AppLockStateRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  username: string;
+  enabled: boolean;
+  pinLength: 4 | 6;
+  resetVersion: number;
+  adminResetAt: number;
+  resetRequested: boolean;
+  resetRequestedAt: number;
+  updatedAt: number;
+}
+
+const APP_LOCK_STATE_PATH = path.join(PUSH_DATA_DIR, 'app-lock-state.json');
+const appLockStates = new Map<string, AppLockStateRecord>();
+let appLockFirestoreLoaded = false;
+
+function loadAppLockStates() {
+  try {
+    if (!fs.existsSync(APP_LOCK_STATE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(APP_LOCK_STATE_PATH, 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object') return;
+    for (const [uid, entry] of Object.entries(raw as Record<string, Partial<AppLockStateRecord>>)) {
+      if (!uid || !entry || typeof entry !== 'object') continue;
+      appLockStates.set(uid, {
+        uid,
+        email: typeof entry.email === 'string' ? entry.email : '',
+        displayName: typeof entry.displayName === 'string' ? entry.displayName : '',
+        username: typeof entry.username === 'string' ? entry.username : '',
+        enabled: Boolean(entry.enabled),
+        pinLength: entry.pinLength === 6 ? 6 : 4,
+        resetVersion:
+          typeof entry.resetVersion === 'number' && Number.isFinite(entry.resetVersion)
+            ? entry.resetVersion
+            : 0,
+        adminResetAt:
+          typeof entry.adminResetAt === 'number' && Number.isFinite(entry.adminResetAt)
+            ? entry.adminResetAt
+            : 0,
+        resetRequested: Boolean(entry.resetRequested),
+        resetRequestedAt:
+          typeof entry.resetRequestedAt === 'number' && Number.isFinite(entry.resetRequestedAt)
+            ? entry.resetRequestedAt
+            : 0,
+        updatedAt:
+          typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+            ? entry.updatedAt
+            : Date.now(),
+      });
+    }
+  } catch {
+    // ignore corrupt cache
+  }
+}
+loadAppLockStates();
+
+function persistAppLockStates() {
+  const out: Record<string, AppLockStateRecord> = {};
+  for (const [k, v] of appLockStates.entries()) out[k] = v;
+  writeJsonAtomic(APP_LOCK_STATE_PATH, out);
+}
+
+async function fetchAppLockStateFromFirestore(uid: string): Promise<AppLockStateRecord | null> {
+  if (!FCM_ACCOUNT) return null;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return null;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/appLockStates/${encodeURIComponent(uid)}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      fields?: Record<
+        string,
+        { stringValue?: string; booleanValue?: boolean; integerValue?: string }
+      >;
+    };
+    const f = data.fields || {};
+    const rec: AppLockStateRecord = {
+      uid,
+      email: f.email?.stringValue || '',
+      displayName: f.displayName?.stringValue || '',
+      username: f.username?.stringValue || '',
+      enabled: Boolean(f.enabled?.booleanValue),
+      pinLength: Number(f.pinLength?.integerValue) === 6 ? 6 : 4,
+      resetVersion: Number(f.resetVersion?.integerValue) || 0,
+      adminResetAt: Number(f.adminResetAt?.integerValue) || 0,
+      resetRequested: Boolean(f.resetRequested?.booleanValue),
+      resetRequestedAt: Number(f.resetRequestedAt?.integerValue) || 0,
+      updatedAt: Number(f.updatedAt?.integerValue) || Date.now(),
+    };
+    appLockStates.set(uid, rec);
+    persistAppLockStates();
+    return rec;
+  } catch {
+    return null;
+  }
+}
+
+async function persistAppLockStateRecord(rec: AppLockStateRecord): Promise<void> {
+  appLockStates.set(rec.uid, rec);
+  persistAppLockStates();
+  if (!FCM_ACCOUNT) return;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/appLockStates/${encodeURIComponent(rec.uid)}`;
+    await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fields: {
+          uid: { stringValue: rec.uid },
+          email: { stringValue: rec.email },
+          displayName: { stringValue: rec.displayName },
+          username: { stringValue: rec.username },
+          enabled: { booleanValue: rec.enabled },
+          pinLength: { integerValue: String(rec.pinLength) },
+          resetVersion: { integerValue: String(rec.resetVersion) },
+          adminResetAt: { integerValue: String(rec.adminResetAt) },
+          resetRequested: { booleanValue: rec.resetRequested },
+          resetRequestedAt: { integerValue: String(rec.resetRequestedAt) },
+          updatedAt: { integerValue: String(rec.updatedAt) },
+        },
+      }),
+    });
+  } catch {
+    // keep local persisted copy
+  }
+}
+
+async function loadAllAppLockStatesFromFirestore(): Promise<void> {
+  if (appLockFirestoreLoaded || !FCM_ACCOUNT) return;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/appLockStates?pageSize=200`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) return;
+    const data = (await resp.json()) as {
+      documents?: Array<{
+        name?: string;
+        fields?: Record<
+          string,
+          { stringValue?: string; booleanValue?: boolean; integerValue?: string }
+        >;
+      }>;
+    };
+    for (const docItem of data.documents || []) {
+      const uid = (docItem.name || '').split('/').pop() || '';
+      if (!uid) continue;
+      const f = docItem.fields || {};
+      const remoteUpdated = Number(f.updatedAt?.integerValue) || 0;
+      const existing = appLockStates.get(uid);
+      if (!existing || remoteUpdated >= existing.updatedAt) {
+        appLockStates.set(uid, {
+          uid,
+          email: f.email?.stringValue || existing?.email || '',
+          displayName: f.displayName?.stringValue || existing?.displayName || '',
+          username: f.username?.stringValue || existing?.username || '',
+          enabled: Boolean(f.enabled?.booleanValue),
+          pinLength: Number(f.pinLength?.integerValue) === 6 ? 6 : 4,
+          resetVersion: Number(f.resetVersion?.integerValue) || 0,
+          adminResetAt: Number(f.adminResetAt?.integerValue) || 0,
+          resetRequested: Boolean(f.resetRequested?.booleanValue),
+          resetRequestedAt: Number(f.resetRequestedAt?.integerValue) || 0,
+          updatedAt: remoteUpdated || Date.now(),
+        });
+      }
+    }
+    appLockFirestoreLoaded = true;
+    persistAppLockStates();
+  } catch {
+    // ignore transient Firestore read failure
+  }
+}
+
 function isValidRealEmail(raw: string): boolean {
   const clean = raw.trim().toLowerCase();
   if (clean.length < 5 || clean.length > 254) return false;
@@ -6593,6 +6795,162 @@ async function startServer() {
     }
     persistPushPrefs();
     res.json({ ok: true, hideContent });
+  });
+
+  // ==================== APP LOCK STATUS & ADMIN RESET ROUTES ====================
+  app.get('/api/app-lock/status', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    if (!uid) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const remote = await fetchAppLockStateFromFirestore(uid);
+    const rec = remote || appLockStates.get(uid) || null;
+    res.json({
+      ok: true,
+      enabled: rec ? rec.enabled : false,
+      pinLength: rec ? rec.pinLength : 4,
+      resetVersion: rec ? rec.resetVersion : 0,
+      adminResetAt: rec ? rec.adminResetAt : 0,
+      resetRequested: rec ? rec.resetRequested : false,
+      adminEmail: 'kkowshikreddy19@gmail.com',
+    });
+  });
+
+  app.post('/api/app-lock/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    if (!uid) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const existing = (await fetchAppLockStateFromFirestore(uid)) || appLockStates.get(uid);
+    const enabled = Boolean(req.body?.enabled);
+    const pinLength: 4 | 6 = req.body?.pinLength === 6 ? 6 : 4;
+    const displayName =
+      typeof req.body?.displayName === 'string' && req.body.displayName.trim()
+        ? req.body.displayName.trim().slice(0, 80)
+        : existing?.displayName || req.authUser?.name || 'Member';
+    const username =
+      typeof req.body?.username === 'string' && req.body.username.trim()
+        ? req.body.username.trim().replace(/^@+/, '').slice(0, 32)
+        : existing?.username || '';
+    const email = req.authUser?.email || existing?.email || '';
+
+    const next: AppLockStateRecord = {
+      uid,
+      email,
+      displayName,
+      username,
+      enabled,
+      pinLength,
+      resetVersion: existing?.resetVersion || 0,
+      adminResetAt: existing?.adminResetAt || 0,
+      resetRequested: enabled ? existing?.resetRequested || false : false,
+      resetRequestedAt: enabled ? existing?.resetRequestedAt || 0 : 0,
+      updatedAt: Date.now(),
+    };
+    await persistAppLockStateRecord(next);
+    res.json({
+      ok: true,
+      enabled: next.enabled,
+      pinLength: next.pinLength,
+      resetVersion: next.resetVersion,
+      adminResetAt: next.adminResetAt,
+    });
+  });
+
+  app.post('/api/app-lock/request-reset', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    if (!uid) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const existing = (await fetchAppLockStateFromFirestore(uid)) || appLockStates.get(uid);
+    const now = Date.now();
+    const displayName =
+      typeof req.body?.displayName === 'string' && req.body.displayName.trim()
+        ? req.body.displayName.trim().slice(0, 80)
+        : existing?.displayName || req.authUser?.name || 'Member';
+    const username =
+      typeof req.body?.username === 'string' && req.body.username.trim()
+        ? req.body.username.trim().replace(/^@+/, '').slice(0, 32)
+        : existing?.username || '';
+    const next: AppLockStateRecord = {
+      uid,
+      email: req.authUser?.email || existing?.email || '',
+      displayName,
+      username,
+      enabled: true,
+      pinLength: existing?.pinLength === 6 ? 6 : 4,
+      resetVersion: existing?.resetVersion || 0,
+      adminResetAt: existing?.adminResetAt || 0,
+      resetRequested: true,
+      resetRequestedAt: now,
+      updatedAt: now,
+    };
+    await persistAppLockStateRecord(next);
+    res.json({
+      ok: true,
+      resetRequested: true,
+      adminEmail: 'kkowshikreddy19@gmail.com',
+    });
+  });
+
+  app.get('/api/admin/app-locks', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (!isAdminAuthUser(req.authUser)) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    await loadAllAppLockStatesFromFirestore();
+    const items = Array.from(appLockStates.values())
+      .filter((rec) => rec.enabled || rec.resetRequested || rec.adminResetAt > 0)
+      .sort((a, b) => {
+        if (a.resetRequested !== b.resetRequested) return a.resetRequested ? -1 : 1;
+        if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+        return b.updatedAt - a.updatedAt;
+      })
+      .map((rec) => ({
+        uid: rec.uid,
+        displayName: rec.displayName || 'Member',
+        username: rec.username || '',
+        email: rec.email || '',
+        enabled: rec.enabled,
+        pinLength: rec.pinLength,
+        resetRequested: rec.resetRequested,
+        resetRequestedAt: rec.resetRequestedAt,
+        adminResetAt: rec.adminResetAt,
+        updatedAt: rec.updatedAt,
+      }));
+    res.json({ ok: true, items });
+  });
+
+  app.post('/api/admin/app-locks/reset', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (!isAdminAuthUser(req.authUser)) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    if (!targetUid) {
+      res.status(400).json({ error: 'Target user ID is required.' });
+      return;
+    }
+    const existing = (await fetchAppLockStateFromFirestore(targetUid)) || appLockStates.get(targetUid);
+    if (!existing) {
+      res.status(404).json({ error: 'No App Lock record found for this user.' });
+      return;
+    }
+    const now = Date.now();
+    const next: AppLockStateRecord = {
+      ...existing,
+      enabled: false,
+      resetRequested: false,
+      resetRequestedAt: 0,
+      resetVersion: (existing.resetVersion || 0) + 1,
+      adminResetAt: now,
+      updatedAt: now,
+    };
+    await persistAppLockStateRecord(next);
+    res.json({ ok: true, uid: targetUid, resetVersion: next.resetVersion, adminResetAt: now });
   });
 
   app.post('/api/push/register', requireAuth, (req: AuthenticatedRequest, res) => {
