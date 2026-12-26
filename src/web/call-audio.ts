@@ -14,6 +14,8 @@ interface RocketNativeCallBridge {
   stopRinging?: () => void;
   silence?: () => void;
   consumePendingCallAction?: () => string | null;
+  consumePendingChatAction?: () => string | null;
+  clearChatNotification?: (chatId: string) => void;
   setCallPipActive?: (active: boolean, isVideo: boolean) => void;
 }
 
@@ -225,5 +227,45 @@ export function consumeNativePendingCallAction(): NativeCallActionPayload | null
     };
   } catch {
     return null;
+  }
+}
+
+let lastMessageChimeAt = 0;
+
+export function playMessageNotificationChime(): void {
+  const now = Date.now();
+  if (now - lastMessageChimeAt < 1200) return;
+  lastMessageChimeAt = now;
+
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate([35, 30, 35]);
+    }
+  } catch {
+    // ignore vibration errors
+  }
+
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => undefined);
+    }
+    const t0 = ctx.currentTime;
+    const gain = ctx.createGain();
+    gain.connect(ctx.destination);
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.linearRampToValueAtTime(0.08, t0 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.34);
+
+    const osc1 = ctx.createOscillator();
+    osc1.type = 'sine';
+    osc1.frequency.setValueAtTime(660, t0);
+    osc1.frequency.setValueAtTime(880, t0 + 0.09);
+    osc1.connect(gain);
+    osc1.start(t0);
+    osc1.stop(t0 + 0.36);
+  } catch {
+    // ignore audio autoplay restrictions
   }
 }

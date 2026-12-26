@@ -4,12 +4,15 @@ import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import {
   createUserWithEmailAndPassword,
   deleteUser,
+  EmailAuthProvider,
   GoogleAuthProvider,
+  linkWithCredential,
   onAuthStateChanged,
   signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseSignOut,
+  updatePassword,
   updateProfile as updateFirebaseAuthProfile,
   User as FirebaseUser,
 } from 'firebase/auth';
@@ -41,15 +44,18 @@ import {
   OperationType,
   usernameToAuthEmail,
 } from './firebase';
-import { resolveMediaUrl } from './config';
+import { apiUrl, resolveMediaUrl } from './config';
 import { disconnectGoogleDrive } from './drive-oauth';
 import {
+  clearNativeChatNotification,
   getHideNotificationContentLocal,
   notifyServerOfMessage,
   showWebNotification,
   syncHideNotificationContentPref,
   unregisterPushNotifications,
 } from './push';
+import { playMessageNotificationChime } from './call-audio';
+import type { InAppMessageNotification } from './components/MessageNotificationBanner';
 import {
   AccountPrivacy,
   CallLogMeta,
@@ -438,7 +444,19 @@ interface RocketContextValue {
   typingByChat: Record<string, boolean>;
   watchRooms: WatchRoom[];
   toastMessage: string | null;
+  messageNotification: InAppMessageNotification | null;
   showToast: (msg: string) => void;
+  triggerMessageNotification: (input: {
+    chatId: string;
+    isGroup: boolean;
+    senderUid?: string;
+    senderName?: string;
+    senderPhotoUrl?: string | null;
+    chatTitle?: string;
+    preview: string;
+    hidden?: boolean;
+  }) => void;
+  dismissMessageNotification: () => void;
   setActiveChatTarget: (target: { id: string; isGroup: boolean } | null) => void;
   setTheme: (theme: 'dark' | 'light') => void;
   setSaveMediaToDevice: (enabled: boolean) => void;
@@ -449,13 +467,16 @@ interface RocketContextValue {
   signUpWithCredentials: (input: {
     displayName: string;
     username: string;
+    email: string;
     password: string;
     accountPrivacy: AccountPrivacy;
+    emailVerifyToken: string;
   }) => Promise<void>;
   signInWithGoogle: () => Promise<void>;
   completeProfileSetup: (input: {
     displayName: string;
     username: string;
+    password?: string;
     accountPrivacy: AccountPrivacy;
   }) => Promise<void>;
   signOut: () => Promise<void>;
@@ -522,6 +543,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [needsProfileSetup, setNeedsProfileSetup] = useState(false);
+  const isSigningUpRef = useRef(false);
+  const syncedUsernameForUidRef = useRef<string | null>(null);
   const [currentUser, setCurrentUser] = useState<UserProfile>(EMPTY_USER);
   const [localPrefs, setLocalPrefs] = useState<LocalPrefs>(() => loadLocalPrefs(null));
 
@@ -555,6 +578,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   >({});
   const [activeChatTarget, setActiveChatTarget] = useState<{ id: string; isGroup: boolean } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [messageNotification, setMessageNotification] = useState<InAppMessageNotification | null>(null);
 
   const loadedPostMetaRef = useRef<Set<string>>(new Set());
   const autoSavedMsgIdsRef = useRef<Set<string>>(new Set());
@@ -568,6 +592,13 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   const checkedConvTimestampRef = useRef<Record<string, number>>({});
   const seenAlertTimestampRef = useRef<Record<string, number>>({});
   const alertBootstrappedRef = useRef(false);
+  const initialChatSnapshotsRef = useRef<{ a: boolean; b: boolean; g: boolean }>({
+    a: false,
+    b: false,
+    g: false,
+  });
+  const recentNotifKeysRef = useRef<Map<string, number>>(new Map());
+  const notifDismissTimerRef = useRef<number | null>(null);
   const activeChatTargetRef = useRef<{ id: string; isGroup: boolean } | null>(null);
   const usersRef = useRef<Record<string, UserProfile>>({});
   const localPrefsRef = useRef<LocalPrefs>(localPrefs);
@@ -581,6 +612,21 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     activeChatTargetRef.current = activeChatTarget;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('rocket-active-chat-change', { detail: activeChatTarget }),
+      );
+    }
+    if (activeChatTarget?.id) {
+      clearNativeChatNotification(activeChatTarget.id);
+      setMessageNotification((prev) =>
+        prev &&
+        prev.chatId === activeChatTarget.id &&
+        prev.isGroup === activeChatTarget.isGroup
+          ? null
+          : prev,
+      );
+    }
   }, [activeChatTarget]);
 
   useEffect(() => {
@@ -609,6 +655,108 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       setToastMessage((prev) => (prev === msg ? null : prev));
     }, 3200);
   }, []);
+
+  const dismissMessageNotification = useCallback(() => {
+    if (notifDismissTimerRef.current !== null) {
+      window.clearTimeout(notifDismissTimerRef.current);
+      notifDismissTimerRef.current = null;
+    }
+    setMessageNotification(null);
+  }, []);
+
+  const triggerMessageNotification = useCallback(
+    (input: {
+      chatId: string;
+      isGroup: boolean;
+      senderUid?: string;
+      senderName?: string;
+      senderPhotoUrl?: string | null;
+      chatTitle?: string;
+      preview: string;
+      hidden?: boolean;
+    }) => {
+      if (!input.chatId) return;
+      const isCurrentlyOpen =
+        activeChatTargetRef.current?.id === input.chatId &&
+        activeChatTargetRef.current.isGroup === input.isGroup &&
+        document.visibilityState === 'visible';
+      if (isCurrentlyOpen) return;
+
+      const senderUid = input.senderUid || '';
+      const senderProfile = senderUid ? usersRef.current[senderUid] : undefined;
+      const resolvedName =
+        input.senderName?.trim() ||
+        senderProfile?.displayName ||
+        senderProfile?.username ||
+        'New message';
+      const resolvedPhoto = input.senderPhotoUrl ?? senderProfile?.photoUrl ?? null;
+      const cleanPreview = (input.preview || 'Sent a message').trim().slice(0, 180);
+      const hidden = Boolean(input.hidden || getHideNotificationContentLocal());
+
+      // Deduplicate between Firestore snapshot listener and foreground FCM push
+      const now = Date.now();
+      const dedupeKey = `${input.isGroup ? 'g' : 'd'}:${input.chatId}:${cleanPreview.slice(0, 60)}`;
+      const lastShown = recentNotifKeysRef.current.get(dedupeKey) || 0;
+      if (now - lastShown < 6000) return;
+      recentNotifKeysRef.current.set(dedupeKey, now);
+      if (recentNotifKeysRef.current.size > 40) {
+        for (const [k, ts] of recentNotifKeysRef.current.entries()) {
+          if (now - ts > 15_000) recentNotifKeysRef.current.delete(k);
+        }
+      }
+
+      if (document.visibilityState !== 'visible') {
+        const title =
+          hidden
+            ? 'Rocket'
+            : input.isGroup && input.chatTitle
+              ? input.chatTitle
+              : resolvedName;
+        const body =
+          hidden
+            ? 'Content hidden'
+            : input.isGroup && input.chatTitle
+              ? `${resolvedName}: ${cleanPreview}`
+              : cleanPreview;
+        showWebNotification(title, body, () => {
+          window.dispatchEvent(
+            new CustomEvent('rocket-chat-action', {
+              detail: {
+                chatId: input.chatId,
+                isGroup: input.isGroup,
+                senderUid,
+                senderName: resolvedName,
+              },
+            }),
+          );
+        });
+        return;
+      }
+
+      const next: InAppMessageNotification = {
+        id: `${input.chatId}_${now}`,
+        chatId: input.chatId,
+        isGroup: input.isGroup,
+        senderUid,
+        senderName: resolvedName,
+        senderPhotoUrl: resolvedPhoto,
+        chatTitle: input.chatTitle,
+        preview: cleanPreview,
+        hidden,
+        createdAt: now,
+      };
+      setMessageNotification(next);
+      playMessageNotificationChime();
+      if (notifDismissTimerRef.current !== null) {
+        window.clearTimeout(notifDismissTimerRef.current);
+      }
+      notifDismissTimerRef.current = window.setTimeout(() => {
+        setMessageNotification((prev) => (prev?.id === next.id ? null : prev));
+        notifDismissTimerRef.current = null;
+      }, 4800);
+    },
+    [],
+  );
 
   const updateLocalPrefs = useCallback((uid: string | null, next: LocalPrefs) => {
     setLocalPrefs(next);
@@ -662,16 +810,19 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     setUnreadCountByChat({});
     setReceiptSummaryByChat({});
     setActiveChatTarget(null);
+    dismissMessageNotification();
     loadedPostMetaRef.current.clear();
     markedDeliveredIdsRef.current.clear();
     markedSeenIdsRef.current.clear();
     checkedConvTimestampRef.current = {};
     seenAlertTimestampRef.current = {};
+    recentNotifKeysRef.current.clear();
     alertBootstrappedRef.current = false;
+    initialChatSnapshotsRef.current = { a: false, b: false, g: false };
     userCreatedAtRef.current = null;
     userPhotoUrlRawRef.current = null;
     userUsernameLowerRef.current = '';
-  }, []);
+  }, [dismissMessageNotification]);
 
   const subscribeStoryViewers = useCallback(
     (
@@ -762,6 +913,9 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         if (!snap.exists()) {
+          if (isSigningUpRef.current) {
+            return;
+          }
           setCurrentUser(EMPTY_USER);
           setNeedsProfileSetup(true);
           markAuthReady();
@@ -786,6 +940,29 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         setCurrentUser(profile);
         setNeedsProfileSetup(false);
         markAuthReady();
+
+        // Keep server username -> email index synced so Google & username/password logins share the same account
+        if (
+          uname &&
+          fbUser.email &&
+          !fbUser.email.toLowerCase().endsWith('@users.rocket.app') &&
+          syncedUsernameForUidRef.current !== `${fbUser.uid}:${uname.toLowerCase()}`
+        ) {
+          syncedUsernameForUidRef.current = `${fbUser.uid}:${uname.toLowerCase()}`;
+          void fbUser
+            .getIdToken()
+            .then((idToken) =>
+              fetch(apiUrl('/api/auth/register-username'), {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${idToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ username: uname }),
+              }),
+            )
+            .catch(() => undefined);
+        }
 
         // Publish online presence in /userPresence (original Rocket schema)
         void setDoc(doc(db, 'userPresence', fbUser.uid), {
@@ -1067,6 +1244,11 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               lastSenderUid: typeof d.lastMessageSenderId === 'string' ? d.lastMessageSenderId : '',
             };
           });
+          initialChatSnapshotsRef.current.a = true;
+          if (initialChatSnapshotsRef.current.b && initialChatSnapshotsRef.current.g) {
+            // Ensure even users starting with 0 chats alert on their very first incoming message
+            alertBootstrappedRef.current = true;
+          }
           setConvsAsA(map);
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'conversations'),
@@ -1092,6 +1274,10 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               lastSenderUid: typeof d.lastMessageSenderId === 'string' ? d.lastMessageSenderId : '',
             };
           });
+          initialChatSnapshotsRef.current.b = true;
+          if (initialChatSnapshotsRef.current.a && initialChatSnapshotsRef.current.g) {
+            alertBootstrappedRef.current = true;
+          }
           setConvsAsB(map);
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'conversations'),
@@ -1120,6 +1306,10 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
             });
           });
           list.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+          initialChatSnapshotsRef.current.g = true;
+          if (initialChatSnapshotsRef.current.a && initialChatSnapshotsRef.current.b) {
+            alertBootstrappedRef.current = true;
+          }
           setRawGroups(list);
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'groups'),
@@ -1515,13 +1705,14 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         c.lastMessageAt > prevAlertTs
       ) {
         const sender = usersRef.current[c.lastSenderUid];
-        const senderLabel = sender?.displayName || 'New message';
-        const body = c.lastMessage || 'Sent a message';
-        if (document.visibilityState === 'visible') {
-          showToast(`${senderLabel}: ${body.slice(0, 80)}`);
-        } else {
-          showWebNotification(senderLabel, body);
-        }
+        triggerMessageNotification({
+          chatId: c.id,
+          isGroup: false,
+          senderUid: c.lastSenderUid,
+          senderName: sender?.displayName || sender?.username || 'New message',
+          senderPhotoUrl: sender?.photoUrl || null,
+          preview: c.lastMessage || 'Sent a message',
+        });
       }
       if (c.lastMessageAt > prevAlertTs) {
         seenAlertTimestampRef.current[c.id] = c.lastMessageAt;
@@ -1601,22 +1792,32 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         g.lastSenderUid !== signedInUid &&
         g.lastMessageAt > prevAlertTs
       ) {
-        const body = g.lastMessage || 'New group message';
-        if (document.visibilityState === 'visible') {
-          showToast(`${g.name}: ${body.slice(0, 80)}`);
-        } else {
-          showWebNotification(g.name, body);
-        }
+        const sender = g.lastSenderUid ? usersRef.current[g.lastSenderUid] : undefined;
+        triggerMessageNotification({
+          chatId: g.id,
+          isGroup: true,
+          senderUid: g.lastSenderUid,
+          senderName: sender?.displayName || sender?.username || '',
+          senderPhotoUrl: sender?.photoUrl || null,
+          chatTitle: g.name,
+          preview: g.lastMessage || 'New group message',
+        });
       }
       if (g.lastMessageAt > prevAlertTs) {
         seenAlertTimestampRef.current[g.id] = g.lastMessageAt;
       }
     }
 
-    if (entries.length > 0 || rawGroups.length > 0) {
+    if (
+      entries.length > 0 ||
+      rawGroups.length > 0 ||
+      (initialChatSnapshotsRef.current.a &&
+        initialChatSnapshotsRef.current.b &&
+        initialChatSnapshotsRef.current.g)
+    ) {
       alertBootstrappedRef.current = true;
     }
-  }, [authReady, signedInUid, convsAsA, convsAsB, rawGroups, showToast]);
+  }, [authReady, signedInUid, convsAsA, convsAsB, rawGroups, triggerMessageNotification]);
 
   // Heartbeat current user presence while visible; flip offline immediately when hidden/closing
   useEffect(() => {
@@ -1666,10 +1867,20 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authReady, signedInUid]);
 
-  // Users merged with live presence (only truly online if state==='online' AND heartbeat < 90s old)
+  // Users merged with live presence (only expose online/lastSeen for self and friends)
   const users = useMemo<Record<string, UserProfile>>(() => {
+    const friendSet = new Set(friendIds);
     const out: Record<string, UserProfile> = {};
     for (const [uid, profile] of Object.entries(rawUsers)) {
+      const canSeePresence = uid === signedInUid || friendSet.has(uid);
+      if (!canSeePresence) {
+        out[uid] = {
+          ...profile,
+          online: false,
+          lastSeen: null,
+        };
+        continue;
+      }
       const entry = presenceMap[uid];
       const lastSeen = entry?.lastSeen || null;
       const isFreshOnline =
@@ -1689,7 +1900,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     }
     usersRef.current = out;
     return out;
-  }, [rawUsers, presenceMap, presenceNow, signedInUid]);
+  }, [rawUsers, presenceMap, presenceNow, signedInUid, friendIds]);
 
   // Merged chatPrefs (remote /chatPreferences + local deleted state)
   const chatPrefs = useMemo<Record<string, ChatPref>>(() => {
@@ -1945,7 +2156,10 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       typingByChat,
       watchRooms: [],
       toastMessage,
+      messageNotification,
       showToast,
+      triggerMessageNotification,
+      dismissMessageNotification,
       setActiveChatTarget,
 
       setTheme: (theme) => {
@@ -1999,26 +2213,93 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
       signInWithCredentials: async (identifier, password) => {
         const clean = identifier.trim();
-        const email = clean.includes('@') ? clean.toLowerCase() : usernameToAuthEmail(clean);
-        await signInWithEmailAndPassword(auth, email, password);
+        if (clean.includes('@')) {
+          await signInWithEmailAndPassword(auth, clean.toLowerCase(), password);
+          return;
+        }
+        const cleanHandle = normalizeUsername(clean);
+        if (!isValidUsernameFormat(cleanHandle)) {
+          throw new Error('Enter a valid username or email address.');
+        }
+        let resolvedEmail: string | null = null;
+        try {
+          const resp = await fetch(apiUrl('/api/auth/signin-username'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: cleanHandle, password }),
+          });
+          if (resp.ok) {
+            const data = (await resp.json()) as { email?: string };
+            if (data.email) resolvedEmail = data.email;
+          } else if (resp.status === 401 || resp.status === 429) {
+            const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+            throw new Error(
+              errData.error || 'Invalid username or password. Double-check your details or sign in with Google.',
+            );
+          }
+        } catch (err) {
+          if (err instanceof Error && /Invalid username|Too many|Double-check/i.test(err.message)) {
+            throw err;
+          }
+        }
+        await signInWithEmailAndPassword(auth, resolvedEmail || usernameToAuthEmail(cleanHandle), password);
       },
 
-      signUpWithCredentials: async ({ displayName, username, password, accountPrivacy }) => {
+      signUpWithCredentials: async ({
+        displayName,
+        username,
+        email,
+        password,
+        accountPrivacy,
+        emailVerifyToken,
+      }) => {
         const cleanUsername = normalizeUsername(username);
+        const cleanEmail = email.trim().toLowerCase();
         if (!isValidUsernameFormat(cleanUsername)) {
           throw new Error('Username must be 3–24 characters using lowercase letters, numbers, _ or .');
         }
-        const authEmail = usernameToAuthEmail(cleanUsername);
-        const cred = await createUserWithEmailAndPassword(auth, authEmail, password);
+        if (!cleanEmail || !cleanEmail.includes('@') || cleanEmail.endsWith('@users.rocket.app')) {
+          throw new Error('Please enter a valid email address.');
+        }
+        if (!emailVerifyToken) {
+          throw new Error('Please verify your email with the 6-digit code first.');
+        }
+
+        isSigningUpRef.current = true;
         try {
-          await createUserDocuments(cred.user, {
-            displayName,
-            username: cleanUsername,
-            accountPrivacy,
-          });
-        } catch (err) {
-          await deleteUser(cred.user).catch(() => undefined);
-          throw err;
+          const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+          try {
+            await createUserDocuments(cred.user, {
+              displayName,
+              username: cleanUsername,
+              accountPrivacy,
+            });
+          } catch (err) {
+            await deleteUser(cred.user).catch(() => undefined);
+            throw err;
+          }
+          try {
+            const idToken = await cred.user.getIdToken();
+            const regRes = await fetch(apiUrl('/api/auth/register-username'), {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                username: cleanUsername,
+                emailVerifyToken,
+              }),
+            });
+            if (regRes.ok) {
+              syncedUsernameForUidRef.current = `${cred.user.uid}:${cleanUsername}`;
+              await cred.user.getIdToken(true).catch(() => undefined);
+            }
+          } catch {
+            // Non-fatal: sync will retry automatically on next sign-in
+          }
+        } finally {
+          isSigningUpRef.current = false;
         }
       },
 
@@ -2038,9 +2319,62 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         await signInWithPopup(auth, googleProvider);
       },
 
-      completeProfileSetup: async ({ displayName, username, accountPrivacy }) => {
+      completeProfileSetup: async ({ displayName, username, password, accountPrivacy }) => {
         if (!firebaseUser) throw new Error('Not signed in.');
-        await createUserDocuments(firebaseUser, { displayName, username, accountPrivacy });
+        const cleanUsername = normalizeUsername(username);
+        if (!isValidUsernameFormat(cleanUsername)) {
+          throw new Error('Username must be 3–24 characters using lowercase letters, numbers, _ or .');
+        }
+        const unameSnap = await getDoc(doc(db, 'usernames', cleanUsername));
+        if (unameSnap.exists() && unameSnap.data().uid !== firebaseUser.uid) {
+          throw new Error(`@${cleanUsername} is already taken. Try another username.`);
+        }
+
+        if (password) {
+          if (password.length < 6) {
+            throw new Error('Password must be at least 6 characters.');
+          }
+          if (!firebaseUser.email) {
+            throw new Error('Could not read your Google email to link a password.');
+          }
+          const emailCred = EmailAuthProvider.credential(firebaseUser.email, password);
+          try {
+            await linkWithCredential(firebaseUser, emailCred);
+          } catch (linkErr) {
+            const linkCode =
+              typeof linkErr === 'object' && linkErr !== null && 'code' in linkErr
+                ? String((linkErr as { code?: unknown }).code)
+                : '';
+            if (linkCode === 'auth/provider-already-linked') {
+              await updatePassword(firebaseUser, password);
+            } else {
+              throw linkErr;
+            }
+          }
+        }
+
+        await createUserDocuments(firebaseUser, {
+          displayName,
+          username: cleanUsername,
+          accountPrivacy,
+        });
+
+        try {
+          if (firebaseUser.email && !firebaseUser.email.toLowerCase().endsWith('@users.rocket.app')) {
+            const idToken = await firebaseUser.getIdToken(true);
+            await fetch(apiUrl('/api/auth/register-username'), {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ username: cleanUsername }),
+            });
+            syncedUsernameForUidRef.current = `${firebaseUser.uid}:${cleanUsername}`;
+          }
+        } catch {
+          // non-fatal
+        }
       },
 
       signOut: async () => {
@@ -2099,6 +2433,24 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
             }
             await batch.commit();
             userUsernameLowerRef.current = targetLower;
+            if (firebaseUser?.email && !firebaseUser.email.toLowerCase().endsWith('@users.rocket.app')) {
+              void firebaseUser
+                .getIdToken()
+                .then((idToken) =>
+                  fetch(apiUrl('/api/auth/register-username'), {
+                    method: 'POST',
+                    headers: {
+                      Authorization: `Bearer ${idToken}`,
+                      'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                      username: targetHandle,
+                      previousUsername: prevLower,
+                    }),
+                  }),
+                )
+                .catch(() => undefined);
+            }
           } else {
             await setDoc(doc(db, 'users', uid), payload);
           }
@@ -3020,7 +3372,10 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       chatPrefs,
       typingByChat,
       toastMessage,
+      messageNotification,
       showToast,
+      triggerMessageNotification,
+      dismissMessageNotification,
       updateLocalPrefs,
       setTyping,
       firebaseUser,

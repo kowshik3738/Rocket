@@ -171,7 +171,7 @@ export function UserProfileScreen({
           <InteractiveProfileAvatar
             user={user}
             size={80}
-            showOnline
+            showOnline={isFriend}
             canViewStories={!isPrivateLocked || isIncomingRequest}
           />
 
@@ -206,12 +206,14 @@ export function UserProfileScreen({
                         ? 'Private'
                         : 'Public'}
               </div>
-              <div
-                className="text-xs font-medium"
-                style={{ color: user.online ? 'var(--rk-success)' : 'var(--rk-text-secondary)' }}
-              >
-                {user.online ? 'Online' : formatLastSeen(user.lastSeen)}
-              </div>
+              {isFriend ? (
+                <div
+                  className="text-xs font-medium"
+                  style={{ color: user.online ? 'var(--rk-success)' : 'var(--rk-text-secondary)' }}
+                >
+                  {user.online ? 'Online' : formatLastSeen(user.lastSeen)}
+                </div>
+              ) : null}
             </div>
           </div>
         </div>

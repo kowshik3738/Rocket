@@ -57,6 +57,16 @@ export interface PushChatPayload {
   senderName?: string;
 }
 
+export interface PushIncomingMessagePayload {
+  chatId: string;
+  isGroup: boolean;
+  senderUid: string;
+  senderName: string;
+  chatTitle?: string;
+  preview: string;
+  hidden?: boolean;
+}
+
 export interface PushIncomingCallPayload {
   callId: string;
   kind: DirectCallKind;
@@ -69,6 +79,7 @@ export interface PushIncomingCallPayload {
 export interface PushHandlers {
   getActiveChat: () => { id: string; isGroup: boolean } | null;
   onOpenChat: (payload: PushChatPayload) => void;
+  onIncomingMessagePush?: (payload: PushIncomingMessagePayload) => void;
   onOpenIncomingCall: (payload: PushIncomingCallPayload) => void;
   onForegroundToast: (message: string) => void;
 }
@@ -280,12 +291,48 @@ function handleNativeCallActionPayload(payload: NativeCallActionPayload): void {
   });
 }
 
+export function consumeNativePendingChatAction(): PushChatPayload | null {
+  if (typeof window === 'undefined') return null;
+  const raw = window.RocketNativeCall?.consumePendingChatAction?.();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Omit<Partial<PushChatPayload>, 'isGroup'> & {
+      isGroup?: boolean | string;
+    };
+    const chatId = typeof parsed.chatId === 'string' ? parsed.chatId.trim() : '';
+    if (!chatId) return null;
+    const isGroup =
+      parsed.isGroup === true || parsed.isGroup === '1' || parsed.isGroup === 'true';
+    return {
+      chatId,
+      isGroup,
+      senderUid: typeof parsed.senderUid === 'string' ? parsed.senderUid : undefined,
+      senderName: typeof parsed.senderName === 'string' ? parsed.senderName : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearNativeChatNotification(chatId: string): void {
+  if (typeof window === 'undefined' || !chatId) return;
+  try {
+    window.RocketNativeCall?.clearChatNotification?.(chatId);
+  } catch {
+    // ignore native bridge errors
+  }
+}
+
 export function setPushHandlers(handlers: PushHandlers | null): void {
   currentHandlers = handlers;
   if (handlers) {
-    const pending = consumeNativePendingCallAction();
-    if (pending) {
-      handleNativeCallActionPayload(pending);
+    const pendingCall = consumeNativePendingCallAction();
+    if (pendingCall) {
+      handleNativeCallActionPayload(pendingCall);
+    }
+    const pendingChat = consumeNativePendingChatAction();
+    if (pendingChat) {
+      handlers.onOpenChat(pendingChat);
     }
   }
 }
@@ -325,8 +372,34 @@ export async function initPushNotifications(uid: string): Promise<void> {
           if (!handlers) return;
           const data = (notification.data || {}) as Record<string, unknown>;
           if (data.type === 'chat') {
+            const chatId = typeof data.chatId === 'string' ? data.chatId : '';
+            const isGroup = data.isGroup === true || data.isGroup === '1' || data.isGroup === 'true';
             const active = handlers.getActiveChat();
-            if (active && typeof data.chatId === 'string' && active.id === data.chatId) {
+            if (active && chatId && active.id === chatId && active.isGroup === isGroup) {
+              return;
+            }
+            const hidden =
+              data.hidden === '1' || data.hidden === true || getHideNotificationContentLocal();
+            const senderUid = typeof data.senderUid === 'string' ? data.senderUid : '';
+            const senderName =
+              typeof data.senderName === 'string' && data.senderName.trim()
+                ? data.senderName.trim()
+                : notification.title || 'New message';
+            const chatTitle = typeof data.chatTitle === 'string' ? data.chatTitle : '';
+            const preview =
+              typeof data.preview === 'string' && data.preview.trim()
+                ? data.preview.trim()
+                : notification.body || 'New message';
+            if (chatId && handlers.onIncomingMessagePush) {
+              handlers.onIncomingMessagePush({
+                chatId,
+                isGroup,
+                senderUid,
+                senderName,
+                chatTitle,
+                preview,
+                hidden,
+              });
               return;
             }
           }
@@ -364,6 +437,22 @@ export async function initPushNotifications(uid: string): Promise<void> {
         if (detail && detail.callId) {
           handleNativeCallActionPayload(detail);
         }
+      });
+
+      window.addEventListener('rocket-chat-action', (evt: Event) => {
+        const detail = (
+          evt as CustomEvent<Omit<PushChatPayload, 'isGroup'> & { isGroup?: boolean | string }>
+        ).detail;
+        const handlers = currentHandlers;
+        if (!handlers || !detail?.chatId) return;
+        const isGroup =
+          detail.isGroup === true || detail.isGroup === '1' || detail.isGroup === 'true';
+        handlers.onOpenChat({
+          chatId: detail.chatId,
+          isGroup,
+          senderUid: typeof detail.senderUid === 'string' ? detail.senderUid : undefined,
+          senderName: typeof detail.senderName === 'string' ? detail.senderName : undefined,
+        });
       });
     }
 

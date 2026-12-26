@@ -1,6 +1,18 @@
-import React, { useState } from 'react';
-import { Eye, EyeOff, Globe, Lock, LogOut, Sparkles, UserPlus } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowLeft,
+  Eye,
+  EyeOff,
+  Globe,
+  Lock,
+  LogOut,
+  Mail,
+  ShieldCheck,
+  Sparkles,
+  UserPlus,
+} from 'lucide-react';
 import { useRocket } from '../store';
+import { apiUrl } from '../config';
 import { AccountPrivacy } from '../types';
 import { RocketBrand } from '../components/ui';
 import {
@@ -8,6 +20,14 @@ import {
   isValidUsernameFormat,
   normalizeUsername,
 } from '../firebase';
+
+function isValidRealEmailInput(raw: string): boolean {
+  const clean = raw.trim().toLowerCase();
+  if (clean.length < 5 || clean.length > 254 || clean.endsWith('@users.rocket.app')) return false;
+  return /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
+    clean,
+  );
+}
 
 export function AuthScreen() {
   const {
@@ -21,20 +41,49 @@ export function AuthScreen() {
   } = useRocket();
 
   const [tab, setTab] = useState<'signin' | 'signup'>('signin');
+  const [signupStep, setSignupStep] = useState<'details' | 'otp'>('details');
+
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
   // Sign-up / onboarding fields
+  const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState(pendingAuthUser?.displayName || '');
   const [username, setUsername] = useState(() =>
     pendingAuthUser?.email ? normalizeUsername(pendingAuthUser.email.split('@')[0]) : '',
   );
   const [accountPrivacy, setAccountPrivacy] = useState<AccountPrivacy>('public');
 
+  // OTP state
+  const [otpCode, setOtpCode] = useState('');
+  const [resendSeconds, setResendSeconds] = useState(0);
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [infoMsg, setInfoMsg] = useState('');
   const [showPasswordProviderHelp, setShowPasswordProviderHelp] = useState(false);
+
+  // Sync Google profile defaults whenever a brand-new Google user lands on onboarding
+  useEffect(() => {
+    if (needsProfileSetup && pendingAuthUser) {
+      setDisplayName(pendingAuthUser.displayName || '');
+      setUsername(
+        pendingAuthUser.email ? normalizeUsername(pendingAuthUser.email.split('@')[0]) : '',
+      );
+      setPassword('');
+      setConfirmPassword('');
+      setError('');
+      setInfoMsg('');
+    }
+  }, [needsProfileSetup, pendingAuthUser?.uid]);
+
+  useEffect(() => {
+    if (resendSeconds <= 0) return;
+    const t = window.setTimeout(() => setResendSeconds((s) => Math.max(0, s - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [resendSeconds]);
 
   const handleAuthError = (err: unknown) => {
     const code =
@@ -57,11 +106,15 @@ export function AuthScreen() {
       code === 'auth/wrong-password' ||
       code === 'auth/user-not-found'
     ) {
-      setError('Invalid username or password. Double-check your credentials or create an account.');
+      setError('Invalid username/email or password. Double-check your details or create an account.');
     } else if (code === 'auth/email-already-in-use') {
-      setError('That username is already taken. Try a different @username or sign in.');
+      setError(
+        'An account with this email already exists. Try signing in with Google or your password instead.',
+      );
     } else if (code === 'auth/weak-password') {
       setError('Password must be at least 6 characters long.');
+    } else if (code === 'auth/requires-recent-login') {
+      setError('Please sign in with Google again before setting your password.');
     } else if (code === 'auth/popup-closed-by-user' || msg.toLowerCase().includes('cancel')) {
       setError('Google sign-in was closed before finishing.');
     } else if (
@@ -71,7 +124,7 @@ export function AuthScreen() {
       msg.includes('10:')
     ) {
       setError(
-        'Native Google Sign-In needs google-services.json and your APK SHA-1 added in Firebase Console for kowshik.rocket. You can sign in with username/password right now.',
+        'Native Google Sign-In needs google-services.json and your APK SHA-1 added in Firebase Console for kowshik.rocket. You can sign in with email/username and password right now.',
       );
     } else if (code === 'auth/too-many-requests') {
       setError('Too many attempts. Please wait a moment and try again.');
@@ -80,7 +133,29 @@ export function AuthScreen() {
     }
   };
 
-  // One-time username onboarding after Google Sign-In
+  const requestOtpCode = async (targetEmail: string, targetUsername: string) => {
+    const resp = await fetch(apiUrl('/api/auth/otp/send'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: targetEmail,
+        username: targetUsername,
+      }),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      waitSec?: number;
+      resendCooldownSec?: number;
+    };
+    if (!resp.ok || !data.ok) {
+      if (typeof data.waitSec === 'number') setResendSeconds(data.waitSec);
+      throw new Error(data.error || 'Could not send verification code. Please try again.');
+    }
+    setResendSeconds(typeof data.resendCooldownSec === 'number' ? data.resendCooldownSec : 45);
+  };
+
+  // ==================== NEW GOOGLE ACCOUNT ONBOARDING ====================
   if (needsProfileSetup && pendingAuthUser) {
     const normalized = normalizeUsername(username);
     const validHandle = isValidUsernameFormat(normalized);
@@ -95,12 +170,21 @@ export function AuthScreen() {
         setError('Username must be 3–24 characters using lowercase letters, numbers, _ or .');
         return;
       }
+      if (password.length < 6) {
+        setError('Set a password of at least 6 characters so you can also sign in with your username.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
       setBusy(true);
       setError('');
       try {
         await completeProfileSetup({
           displayName: displayName.trim(),
           username: normalized,
+          password,
           accountPrivacy,
         });
       } catch (err) {
@@ -122,10 +206,10 @@ export function AuthScreen() {
         <div className="mb-6 flex flex-col items-center text-center gap-2.5">
           <RocketBrand showSpark />
           <h1 className="text-2xl font-extrabold tracking-tight" style={{ color: 'var(--rk-text)' }}>
-            Claim your @username
+            Complete your account
           </h1>
           <p className="text-xs max-w-xs" style={{ color: 'var(--rk-text-secondary)' }}>
-            Choose how friends find and connect with you on Rocket.
+            Pick your name, @username, and password. Next time you can sign in with Google or your username &amp; password.
           </p>
         </div>
 
@@ -137,6 +221,20 @@ export function AuthScreen() {
             borderColor: 'var(--rk-border)',
           }}
         >
+          {pendingAuthUser.email ? (
+            <div
+              className="flex items-center gap-2 rounded-xl px-3.5 py-2.5 text-xs border"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border-subtle)',
+                color: 'var(--rk-text-secondary)',
+              }}
+            >
+              <Mail size={14} style={{ color: 'var(--rk-accent)' }} />
+              <span className="truncate font-medium">{pendingAuthUser.email}</span>
+            </div>
+          ) : null}
+
           <div className="space-y-1.5">
             <label className="text-xs font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
               Display Name
@@ -147,6 +245,7 @@ export function AuthScreen() {
               onChange={(e) => setDisplayName(e.target.value.slice(0, 60))}
               placeholder="Your name"
               required
+              autoComplete="name"
               className="w-full rounded-xl px-4 py-3 text-sm border outline-none"
               style={{
                 backgroundColor: 'var(--rk-surface-secondary)',
@@ -176,6 +275,7 @@ export function AuthScreen() {
                 onChange={(e) => setUsername(normalizeUsername(e.target.value))}
                 placeholder="your_handle"
                 required
+                autoComplete="username"
                 className="flex-1 bg-transparent text-sm outline-none"
                 style={{ color: 'var(--rk-text)' }}
               />
@@ -183,6 +283,61 @@ export function AuthScreen() {
             <p className="text-[11px]" style={{ color: 'var(--rk-text-muted)' }}>
               3–24 chars · lowercase letters, numbers, underscores, or dots
             </p>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
+              Set Password
+            </label>
+            <div
+              className="flex items-center rounded-xl px-4 py-3 border gap-2"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border)',
+              }}
+            >
+              <input
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="At least 6 characters"
+                required
+                minLength={6}
+                autoComplete="new-password"
+                className="flex-1 bg-transparent text-sm outline-none"
+                style={{ color: 'var(--rk-text)' }}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="cursor-pointer"
+                style={{ color: 'var(--rk-text-muted)' }}
+              >
+                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
+              Confirm Password
+            </label>
+            <input
+              type={showPassword ? 'text' : 'password'}
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              placeholder="Re-enter password"
+              required
+              minLength={6}
+              autoComplete="new-password"
+              className="w-full rounded-xl px-4 py-3 text-sm border outline-none"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border)',
+                color: 'var(--rk-text)',
+              }}
+            />
           </div>
 
           <div className="space-y-1.5">
@@ -233,7 +388,7 @@ export function AuthScreen() {
             className="w-full py-3.5 rounded-full text-sm font-bold text-white cursor-pointer disabled:opacity-50"
             style={{ backgroundColor: 'var(--rk-accent)' }}
           >
-            {busy ? 'Creating profile...' : 'Enter Rocket Orbit'}
+            {busy ? 'Saving account...' : 'Enter Rocket Orbit'}
           </button>
 
           <button
@@ -249,14 +404,187 @@ export function AuthScreen() {
     );
   }
 
+  // ==================== SIGN UP STEP 2: EMAIL OTP VERIFICATION ====================
+  if (tab === 'signup' && signupStep === 'otp') {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanHandle = normalizeUsername(username);
+
+    const handleVerifyOtpAndCreate = async (e: React.FormEvent) => {
+      e.preventDefault();
+      const digits = otpCode.replace(/\D/g, '').slice(0, 6);
+      if (digits.length !== 6) {
+        setError('Enter the 6-digit verification code sent to your email.');
+        return;
+      }
+      setBusy(true);
+      setError('');
+      setInfoMsg('');
+      try {
+        const verifyRes = await fetch(apiUrl('/api/auth/otp/verify'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: cleanEmail, code: digits }),
+        });
+        const verifyData = (await verifyRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          emailVerifyToken?: string;
+          error?: string;
+        };
+        if (!verifyRes.ok || !verifyData.emailVerifyToken) {
+          throw new Error(verifyData.error || 'Invalid or expired code. Please try again.');
+        }
+
+        await signUpWithCredentials({
+          displayName: displayName.trim(),
+          username: cleanHandle,
+          email: cleanEmail,
+          password,
+          accountPrivacy,
+          emailVerifyToken: verifyData.emailVerifyToken,
+        });
+      } catch (err) {
+        handleAuthError(err);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const handleResend = async () => {
+      if (resendSeconds > 0 || busy) return;
+      setBusy(true);
+      setError('');
+      setInfoMsg('');
+      try {
+        await requestOtpCode(cleanEmail, cleanHandle);
+        setOtpCode('');
+        setInfoMsg(`A fresh 6-digit code was sent to ${cleanEmail}.`);
+      } catch (err) {
+        handleAuthError(err);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    return (
+      <div
+        className="min-h-screen flex flex-col justify-center px-6 py-10 max-w-md mx-auto"
+        style={{
+          backgroundColor: 'var(--rk-bg)',
+          paddingTop: 'calc(2.5rem + env(safe-area-inset-top, 0px))',
+          paddingBottom: 'calc(2.5rem + env(safe-area-inset-bottom, 0px))',
+        }}
+      >
+        <div className="mb-6 flex flex-col items-center text-center gap-2.5">
+          <div
+            className="w-12 h-12 rounded-2xl flex items-center justify-center"
+            style={{ backgroundColor: 'var(--rk-accent-subtle)' }}
+          >
+            <ShieldCheck size={24} style={{ color: 'var(--rk-accent)' }} />
+          </div>
+          <h1 className="text-2xl font-extrabold tracking-tight" style={{ color: 'var(--rk-text)' }}>
+            Verify your email
+          </h1>
+          <p className="text-xs max-w-xs leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+            Enter the 6-digit code we sent to <strong style={{ color: 'var(--rk-text)' }}>{cleanEmail}</strong>. Check spam/junk if you don&apos;t see it.
+          </p>
+        </div>
+
+        <form
+          onSubmit={handleVerifyOtpAndCreate}
+          className="rounded-3xl border p-6 space-y-4"
+          style={{
+            backgroundColor: 'var(--rk-surface)',
+            borderColor: 'var(--rk-border)',
+          }}
+        >
+          <div className="space-y-1.5">
+            <label className="text-[11px] font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
+              6-Digit Code
+            </label>
+            <input
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              value={otpCode}
+              onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              placeholder="000000"
+              required
+              autoFocus
+              className="w-full rounded-2xl px-4 py-4 text-center text-2xl font-mono font-black tracking-[0.45em] border outline-none"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border)',
+                color: 'var(--rk-text)',
+              }}
+            />
+          </div>
+
+          <p className="text-[11px] text-center leading-relaxed" style={{ color: 'var(--rk-text-muted)' }}>
+            After verifying, you can sign in anytime with <strong>@{cleanHandle}</strong> &amp; password or <strong>Continue with Google</strong> using this same email.
+          </p>
+
+          {infoMsg ? (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-300">
+              {infoMsg}
+            </div>
+          ) : null}
+
+          {error ? (
+            <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300">
+              {error}
+            </div>
+          ) : null}
+
+          <button
+            type="submit"
+            disabled={busy || otpCode.length !== 6}
+            className="w-full py-3.5 rounded-full text-sm font-bold text-white cursor-pointer disabled:opacity-50"
+            style={{ backgroundColor: 'var(--rk-accent)' }}
+          >
+            {busy ? 'Verifying & creating account...' : 'Verify & Create Account'}
+          </button>
+
+          <div className="flex items-center justify-between pt-1">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setSignupStep('details');
+                setOtpCode('');
+                setError('');
+                setInfoMsg('');
+              }}
+              className="text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              style={{ color: 'var(--rk-text-secondary)' }}
+            >
+              <ArrowLeft size={13} /> Change email
+            </button>
+            <button
+              type="button"
+              disabled={busy || resendSeconds > 0}
+              onClick={() => void handleResend()}
+              className="text-xs font-bold cursor-pointer disabled:opacity-50"
+              style={{ color: 'var(--rk-accent)' }}
+            >
+              {resendSeconds > 0 ? `Resend in ${resendSeconds}s` : 'Resend code'}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
+  // ==================== SIGN IN & CREATE ACCOUNT (STEP 1) ====================
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setInfoMsg('');
     setShowPasswordProviderHelp(false);
 
     if (tab === 'signin') {
       if (!identifier.trim() || !password) {
-        setError('Enter both your username and password.');
+        setError('Enter both your username/email and password.');
         return;
       }
       setBusy(true);
@@ -270,8 +598,9 @@ export function AuthScreen() {
       return;
     }
 
-    // Sign up
+    // Sign up Step 1: validate and send email OTP
     const cleanHandle = normalizeUsername(username);
+    const cleanEmail = email.trim().toLowerCase();
     if (!displayName.trim()) {
       setError('Enter your display name.');
       return;
@@ -280,18 +609,19 @@ export function AuthScreen() {
       setError('Username must be 3–24 characters using lowercase letters, numbers, _ or .');
       return;
     }
+    if (!isValidRealEmailInput(cleanEmail)) {
+      setError('Enter a valid email address so we can send your verification code.');
+      return;
+    }
     if (password.length < 6) {
       setError('Password must be at least 6 characters.');
       return;
     }
     setBusy(true);
     try {
-      await signUpWithCredentials({
-        displayName: displayName.trim(),
-        username: cleanHandle,
-        password,
-        accountPrivacy,
-      });
+      await requestOtpCode(cleanEmail, cleanHandle);
+      setOtpCode('');
+      setSignupStep('otp');
     } catch (err) {
       handleAuthError(err);
     } finally {
@@ -301,6 +631,7 @@ export function AuthScreen() {
 
   const handleGoogleSignIn = async () => {
     setError('');
+    setInfoMsg('');
     setShowPasswordProviderHelp(false);
     setBusy(true);
     try {
@@ -327,7 +658,7 @@ export function AuthScreen() {
           Your people. Your orbit.
         </h1>
         <p className="text-xs max-w-[290px]" style={{ color: 'var(--rk-text-secondary)' }}>
-          Sign in or create your own account to add real friends, chat live, share stories, and watch together.
+          Sign in or verify your email to create your account, add real friends, chat live, and watch together.
         </p>
       </div>
 
@@ -350,6 +681,7 @@ export function AuthScreen() {
             type="button"
             onClick={() => {
               setTab('signin');
+              setSignupStep('details');
               setError('');
             }}
             className="py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors"
@@ -364,6 +696,7 @@ export function AuthScreen() {
             type="button"
             onClick={() => {
               setTab('signup');
+              setSignupStep('details');
               setError('');
             }}
             className="py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors inline-flex items-center justify-center gap-1"
@@ -425,6 +758,29 @@ export function AuthScreen() {
                   />
                 </div>
               </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
+                  Email Address
+                </label>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@gmail.com"
+                  required
+                  autoComplete="email"
+                  className="w-full rounded-xl px-4 py-3 text-sm border outline-none"
+                  style={{
+                    backgroundColor: 'var(--rk-surface-secondary)',
+                    borderColor: 'var(--rk-border)',
+                    color: 'var(--rk-text)',
+                  }}
+                />
+                <p className="text-[10px]" style={{ color: 'var(--rk-text-muted)' }}>
+                  We&apos;ll send a 6-digit OTP to verify it. Also lets you sign in with Google.
+                </p>
+              </div>
             </>
           ) : (
             <div className="space-y-1">
@@ -435,7 +791,7 @@ export function AuthScreen() {
                 type="text"
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="your_username"
+                placeholder="your_username or email"
                 required
                 autoComplete="username"
                 className="w-full rounded-xl px-4 py-3 text-sm border outline-none"
@@ -545,7 +901,9 @@ export function AuthScreen() {
                       Firebase Authentication Providers
                     </a>
                   </div>
-                  <div>2. Click <strong>Email/Password</strong> → toggle <strong>Enable</strong> → <strong>Save</strong></div>
+                  <div>
+                    2. Click <strong>Email/Password</strong> → toggle <strong>Enable</strong> → <strong>Save</strong>
+                  </div>
                 </div>
               ) : null}
             </div>
@@ -560,10 +918,10 @@ export function AuthScreen() {
             {busy
               ? tab === 'signin'
                 ? 'Signing in...'
-                : 'Creating account...'
+                : 'Sending verification code...'
               : tab === 'signin'
                 ? 'Sign In'
-                : 'Create Account'}
+                : 'Send Verification Code'}
           </button>
         </form>
 

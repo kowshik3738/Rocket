@@ -645,13 +645,18 @@ export function ChatsScreen({
     const messages: ChatMessage[] = conv ? conv.messages : grp ? grp.messages : [];
     const title = grp ? grp.name : otherUser?.displayName || 'Conversation';
     const isOtherTyping = Boolean(!grp && activeChat && typingByChat[activeChat.id]);
+    const isOtherFriend = Boolean(otherUser && friendIds.includes(otherUser.uid));
     const subtitle = grp
       ? `${grp.memberIds.length} members`
       : isOtherTyping
         ? 'typing...'
-        : otherUser?.online
-          ? 'Online'
-          : formatLastSeen(otherUser?.lastSeen);
+        : isOtherFriend
+          ? otherUser?.online
+            ? 'Online'
+            : formatLastSeen(otherUser?.lastSeen)
+          : otherUser?.username
+            ? `@${otherUser.username}`
+            : '';
 
     const buildReplyPreview = (msg: ChatMessage, senderName: string): ReplyPreview => {
       let type: ReplyPreview['type'] = 'text';
@@ -1713,7 +1718,16 @@ export function ChatsScreen({
                               <PlayCircle size={13} />
                               {WATCH_SOURCE_CONFIG[msg.watchInvite.sourceType]?.name || 'Watch Party'}
                             </span>
-                            <span className="font-mono opacity-80">{msg.watchInvite.code}</span>
+                            <span
+                              className="font-mono font-extrabold px-2 py-0.5 rounded text-[10px] tracking-wider"
+                              style={{
+                                backgroundColor: isMe
+                                  ? 'rgba(255,255,255,0.2)'
+                                  : 'rgba(112, 82, 255, 0.18)',
+                              }}
+                            >
+                              Code: {msg.watchInvite.code}
+                            </span>
                           </div>
                           <div className="text-xs font-extrabold">{msg.watchInvite.title}</div>
                           <button

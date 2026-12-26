@@ -15,6 +15,7 @@ import {
   GameType,
   IncomingGameInvite,
   IncomingWatchInvite,
+  LiveChatReplyPreview,
   ServerWatchRoom,
   ServerWatchRoomSummary,
   WatchRoomMessage,
@@ -98,7 +99,10 @@ interface TogetherContextValue {
   addToQueue: (title: string, sourceType: WatchSourceType, mediaUrl: string) => void;
   playQueueItem: (itemId: string) => void;
   removeQueueItem: (itemId: string) => void;
-  sendRoomChat: (text: string) => void;
+  sendRoomChat: (text: string, replyTo?: LiveChatReplyPreview | null) => void;
+  reactToRoomMessage: (messageId: string, emoji: string) => void;
+  setRoomTyping: (isTyping: boolean) => void;
+  roomTypingUsers: Array<{ uid: string; name: string }>;
   sendRoomReaction: (reaction: string) => void;
   inviteFriendsToRoom: (uids: string[]) => void;
   startScreenShare: () => Promise<boolean>;
@@ -115,7 +119,10 @@ interface TogetherContextValue {
   deleteGame: (gameId?: string) => void;
   sendGameMove: (payload: Record<string, unknown>) => void;
   requestRematch: () => void;
-  sendGameChat: (text: string) => void;
+  sendGameChat: (text: string, replyTo?: LiveChatReplyPreview | null) => void;
+  reactToGameMessage: (messageId: string, emoji: string) => void;
+  setGameTyping: (isTyping: boolean) => void;
+  gameTypingUsers: Array<{ uid: string; name: string }>;
   inviteFriendsToGame: (uids: string[]) => void;
   activeCall: ActiveDirectCall | null;
   localCallStream: MediaStream | null;
@@ -205,10 +212,12 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const [socketId, setSocketId] = useState<string | null>(null);
   const [rooms, setRooms] = useState<ServerWatchRoomSummary[]>([]);
   const [activeRoom, setActiveRoom] = useState<ServerWatchRoom | null>(null);
+  const [roomTypingUsers, setRoomTypingUsers] = useState<Array<{ uid: string; name: string }>>([]);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [incomingInvite, setIncomingInvite] = useState<IncomingWatchInvite | null>(null);
   const [games, setGames] = useState<GameRoomSummary[]>([]);
   const [activeGame, setActiveGame] = useState<GameState | null>(null);
+  const [gameTypingUsers, setGameTypingUsers] = useState<Array<{ uid: string; name: string }>>([]);
   const [incomingGameInvite, setIncomingGameInvite] = useState<IncomingGameInvite | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveDirectCall | null>(null);
   const [localCallStream, setLocalCallStream] = useState<MediaStream | null>(null);
@@ -856,14 +865,18 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             for (const uid of room.invitedUids) {
               if (uid === currentUserRef.current.uid) continue;
               const convId = openOrCreateConversationRef.current(uid);
-              sendDirectMessageRef.current(convId, `Join my Watch Party: ${room.title}`, {
-                watchInvite: {
-                  roomId: room.id,
-                  code: room.code,
-                  title: room.title,
-                  sourceType: room.sourceType,
+              sendDirectMessageRef.current(
+                convId,
+                `🎬 Join my Watch Party: ${room.title}\nRoom Code: ${room.code}`,
+                {
+                  watchInvite: {
+                    roomId: room.id,
+                    code: room.code,
+                    title: room.title,
+                    sourceType: room.sourceType,
+                  },
                 },
-              });
+              );
             }
           }
 
@@ -933,6 +946,28 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
+        if (type === 'room:message_updated' && msg.message) {
+          const updated = msg.message as WatchRoomMessage;
+          setActiveRoom((prev) => {
+            if (!prev || prev.id !== msg.roomId) return prev;
+            return {
+              ...prev,
+              messages: prev.messages.map((m) => (m.id === updated.id ? { ...m, ...updated } : m)),
+            };
+          });
+          return;
+        }
+
+        if (type === 'room:typing' && msg.roomId === activeRoomIdRef.current) {
+          const list = Array.isArray(msg.users)
+            ? (msg.users as Array<{ uid?: unknown; name?: unknown }>)
+                .filter((u) => typeof u?.uid === 'string' && u.uid !== currentUserRef.current.uid)
+                .map((u) => ({ uid: String(u.uid), name: String(u.name || 'Someone') }))
+            : [];
+          setRoomTypingUsers(list);
+          return;
+        }
+
         if (type === 'room:reaction' && msg.message) {
           const rxMsg = msg.message as WatchRoomMessage;
           if (rxMsg.reaction) {
@@ -949,6 +984,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         if (type === 'room:ended') {
           cleanupAllPeersRef.current();
           setActiveRoom(null);
+          setRoomTypingUsers([]);
           showToastRef.current(typeof msg.reason === 'string' ? msg.reason : 'Watch party ended');
           return;
         }
@@ -985,17 +1021,38 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           const game = msg.game as GameState;
           setActiveGame(game);
           if (type === 'game:created' && game.invitedUids.length > 0) {
-            const url = `${window.location.origin}${window.location.pathname}?game=${game.code}`;
             const label = GAME_CONFIG[game.gameType]?.name || 'a mini-game';
             for (const uid of game.invitedUids) {
               if (uid === currentUserRef.current.uid) continue;
               const convId = openOrCreateConversationRef.current(uid);
               sendDirectMessageRef.current(
                 convId,
-                `🎮 Play ${label} with me in Rocket Together! Code: ${game.code} — ${url}`,
+                `🎮 I invited you to play ${label} in Rocket Together! Room Code: ${game.code}`,
               );
             }
           }
+          return;
+        }
+
+        if (type === 'game:message_updated' && msg.message) {
+          const updated = msg.message as GameState['messages'][number];
+          setActiveGame((prev) => {
+            if (!prev || prev.id !== msg.gameId) return prev;
+            return {
+              ...prev,
+              messages: prev.messages.map((m) => (m.id === updated.id ? { ...m, ...updated } : m)),
+            };
+          });
+          return;
+        }
+
+        if (type === 'game:typing' && msg.gameId === activeGameIdRef.current) {
+          const list = Array.isArray(msg.users)
+            ? (msg.users as Array<{ uid?: unknown; name?: unknown }>)
+                .filter((u) => typeof u?.uid === 'string' && u.uid !== currentUserRef.current.uid)
+                .map((u) => ({ uid: String(u.uid), name: String(u.name || 'Someone') }))
+            : [];
+          setGameTypingUsers(list);
           return;
         }
 
@@ -1003,6 +1060,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           const leftId = typeof msg.gameId === 'string' ? msg.gameId : '';
           if (!leftId || leftId === activeGameIdRef.current) {
             setActiveGame(null);
+            setGameTypingUsers([]);
           }
           if (typeof msg.reason === 'string') {
             showToastRef.current(msg.reason);
@@ -1372,11 +1430,24 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       };
     };
 
+    let currentActiveChat: { id: string; isGroup: boolean } | null = null;
+    const sendVisibility = (visible: boolean) => {
+      if (!wsAuthedRef.current) return;
+      sendWs({
+        type: 'app:visibility',
+        visible,
+        activeChatId: visible && currentActiveChat ? currentActiveChat.id : null,
+        activeChatIsGroup: Boolean(visible && currentActiveChat?.isGroup),
+      });
+    };
+    const handleActiveChatChange = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ id: string; isGroup: boolean } | null>).detail ?? null;
+      currentActiveChat = detail;
+      sendVisibility(document.visibilityState === 'visible');
+    };
     const handleVisibilityOrOnline = () => {
       const visible = document.visibilityState === 'visible';
-      if (wsAuthedRef.current) {
-        sendWs({ type: 'app:visibility', visible });
-      }
+      sendVisibility(visible);
       if (
         visible &&
         !isMissingNativeServerUrl &&
@@ -1392,18 +1463,17 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       }
     };
     const handlePageHide = () => {
-      if (wsAuthedRef.current) {
-        sendWs({ type: 'app:visibility', visible: false });
-      }
+      sendVisibility(false);
     };
     const visibilityHeartbeat = window.setInterval(() => {
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         sendWs({ type: 'ping' });
         if (document.visibilityState === 'visible' && wsAuthedRef.current) {
-          sendWs({ type: 'app:visibility', visible: true });
+          sendVisibility(true);
         }
       }
     }, 20000);
+    window.addEventListener('rocket-active-chat-change', handleActiveChatChange);
     document.addEventListener('visibilitychange', handleVisibilityOrOnline);
     window.addEventListener('online', handleVisibilityOrOnline);
     window.addEventListener('pagehide', handlePageHide);
@@ -1411,6 +1481,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     connect();
     return () => {
       window.clearInterval(visibilityHeartbeat);
+      window.removeEventListener('rocket-active-chat-change', handleActiveChatChange);
       window.removeEventListener('pagehide', handlePageHide);
       disposed = true;
       wsAuthedRef.current = false;
@@ -1698,58 +1769,344 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
 
   const uploadLocalVideo = useCallback(
     async (file: File, onProgress?: (pct: number) => void): Promise<string> => {
-      const token = await getIdTokenOrNull();
+      const MAX_BYTES = 200 * 1024 * 1024;
+      const CHUNK_SIZE = 4 * 1024 * 1024;
+      if (!file || file.size <= 0) {
+        throw new Error('Selected video file is empty.');
+      }
+      if (file.size > MAX_BYTES) {
+        throw new Error('Video exceeds the 200 MB limit. Please pick a smaller video or compress it.');
+      }
+
+      const isNotReadable = (err: unknown): boolean => {
+        if (!err || typeof err !== 'object') return false;
+        const e = err as { name?: string; message?: string };
+        return (
+          e.name === 'NotReadableError' ||
+          e.name === 'SecurityError' ||
+          /could not be read|permission problems/i.test(e.message || '')
+        );
+      };
+      const friendlyUnreadableError = () =>
+        new Error(
+          "Couldn't read that video from your phone (file permission expired or it's cloud-only). Pick a video saved locally in Downloads or Camera and start uploading right away.",
+        );
+
+      const concatChunks = (parts: Uint8Array[], total: number): Uint8Array => {
+        const out = new Uint8Array(total);
+        let offset = 0;
+        for (const p of parts) {
+          out.set(p, offset);
+          offset += p.byteLength;
+        }
+        return out;
+      };
+
+      const readFileViaReader = (f: File): Promise<ArrayBuffer> =>
+        new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (reader.result instanceof ArrayBuffer) {
+              resolve(reader.result);
+            } else {
+              reject(new Error('Could not read video bytes.'));
+            }
+          };
+          reader.onerror = () => reject(reader.error || new Error('Could not read video file.'));
+          reader.readAsArrayBuffer(f);
+        });
+
+      const ext = file.name.split('.').pop()?.toLowerCase() || '';
+      const inferredMime =
+        file.type && file.type.startsWith('video/')
+          ? file.type
+          : ext === 'mkv'
+            ? 'video/x-matroska'
+            : ext === 'webm'
+              ? 'video/webm'
+              : ext === 'ogg' || ext === 'ogv'
+                ? 'video/ogg'
+                : ext === 'mov'
+                  ? 'video/quicktime'
+                  : 'video/mp4';
+
+      const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+
+      // Start reading immediately before any async awaits so Android content:// permissions stay hot
+      let streamReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      try {
+        if (typeof file.stream === 'function') {
+          streamReader = file.stream().getReader();
+        }
+      } catch {
+        streamReader = null;
+      }
+
+      let token = await getIdTokenOrNull();
       if (!token) {
+        void streamReader?.cancel().catch(() => undefined);
         throw new Error('Please sign in to upload a video.');
       }
-      return new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', apiUrl('/api/together/upload'));
-        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-        const ext = file.name.split('.').pop()?.toLowerCase() || '';
-        const inferredMime =
-          file.type && file.type.startsWith('video/')
-            ? file.type
-            : ext === 'mkv'
-              ? 'video/x-matroska'
-              : ext === 'webm'
-                ? 'video/webm'
-                : ext === 'ogg' || ext === 'ogv'
-                  ? 'video/ogg'
-                  : ext === 'mov'
-                    ? 'video/quicktime'
-                    : 'video/mp4';
-        xhr.setRequestHeader('Content-Type', inferredMime);
-        xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'video.mp4'));
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable && onProgress) {
-            onProgress(Math.round((e.loaded / e.total) * 100));
-          }
-        };
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            try {
-              const parsed = JSON.parse(xhr.responseText) as { url?: string };
-              if (parsed.url) {
-                resolve(parsed.url.startsWith('/') ? apiUrl(parsed.url) : parsed.url);
-                return;
+
+      onProgress?.(2);
+
+      // Legacy single-shot fallback for small files (<= 30 MB) or older server builds
+      const uploadLegacy = () =>
+        new Promise<string>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', apiUrl('/api/together/upload'));
+          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+          xhr.setRequestHeader('Content-Type', inferredMime);
+          xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'video.mp4'));
+          xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable && onProgress) {
+              onProgress(Math.round((e.loaded / e.total) * 100));
+            }
+          };
+          xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              try {
+                const parsed = JSON.parse(xhr.responseText) as { url?: string };
+                if (parsed.url) {
+                  resolve(parsed.url.startsWith('/') ? apiUrl(parsed.url) : parsed.url);
+                  return;
+                }
+              } catch {
+                // fall through
               }
+            }
+            if (xhr.status === 413) {
+              reject(new Error('Video is too large for the current server limit. Please publish Rocket or pick a smaller clip.'));
+              return;
+            }
+            let errMsg = `Could not upload video (HTTP ${xhr.status}).`;
+            try {
+              const parsed = JSON.parse(xhr.responseText) as { error?: string };
+              if (parsed.error) errMsg = parsed.error;
             } catch {
-              // fall through
+              // ignore
+            }
+            reject(new Error(errMsg));
+          };
+          xhr.onerror = () =>
+            reject(
+              new Error(
+                file.size > 30 * 1024 * 1024
+                  ? 'Upload blocked by the server size limit. Please publish Rocket and try again.'
+                  : 'Connection dropped while uploading video. Check your internet and try again.',
+              ),
+            );
+          xhr.send(file);
+        });
+
+      const uploadChunkBytes = async (
+        uploadId: string,
+        index: number,
+        chunkBytes: ArrayBuffer,
+      ): Promise<void> => {
+        let lastErr: Error | null = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const chunkRes = await fetch(
+              apiUrl(`/api/together/upload/chunk?uploadId=${encodeURIComponent(uploadId)}&index=${index}`),
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  'Content-Type': 'application/octet-stream',
+                },
+                body: chunkBytes,
+              },
+            );
+            if (chunkRes.status === 401 && attempt < 2) {
+              const refreshed = await getIdTokenOrNull(true);
+              if (refreshed) token = refreshed;
+              continue;
+            }
+            if (!chunkRes.ok) {
+              const errData = (await chunkRes.json().catch(() => ({}))) as { error?: string };
+              throw new Error(errData.error || `Chunk ${index + 1} failed (HTTP ${chunkRes.status}).`);
+            }
+            return;
+          } catch (err) {
+            lastErr = err instanceof Error ? err : new Error('Connection lost while uploading.');
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
             }
           }
-          let errMsg = 'Could not upload video.';
-          try {
-            const parsed = JSON.parse(xhr.responseText) as { error?: string };
-            if (parsed.error) errMsg = parsed.error;
-          } catch {
-            // ignore
+        }
+        throw lastErr || new Error('Connection lost while uploading video. Please try again.');
+      };
+
+      const initChunkedUpload = async (): Promise<{ uploadId: string; chunkSize: number } | 'fallback_legacy'> => {
+        let initRes: Response;
+        try {
+          initRes = await fetch(apiUrl('/api/together/upload/init'), {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              fileName: file.name || 'video.mp4',
+              mimeType: inferredMime,
+              totalSize: file.size,
+              chunkSize: CHUNK_SIZE,
+              totalChunks,
+            }),
+          });
+        } catch {
+          if (file.size <= 30 * 1024 * 1024) return 'fallback_legacy';
+          throw new Error('Could not reach the upload server. Check your internet connection or publish Rocket.');
+        }
+
+        if (initRes.status === 404) {
+          if (file.size > 30 * 1024 * 1024) {
+            throw new Error('Video is over 30 MB. Publish Rocket to enable chunked uploads, or pick a smaller clip.');
           }
-          reject(new Error(errMsg));
+          return 'fallback_legacy';
+        }
+
+        const initJson = (await initRes.json().catch(() => ({}))) as {
+          uploadId?: string;
+          chunkSize?: number;
+          error?: string;
         };
-        xhr.onerror = () => reject(new Error('Network error while uploading video.'));
-        xhr.send(file);
-      });
+        if (!initRes.ok || !initJson.uploadId) {
+          throw new Error(initJson.error || `Could not start video upload (HTTP ${initRes.status}).`);
+        }
+        return { uploadId: initJson.uploadId, chunkSize: initJson.chunkSize || CHUNK_SIZE };
+      };
+
+      const completeChunkedUpload = async (uploadId: string): Promise<string> => {
+        const completeRes = await fetch(apiUrl('/api/together/upload/complete'), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ uploadId }),
+        });
+        const completeJson = (await completeRes.json().catch(() => ({}))) as { url?: string; error?: string };
+        if (!completeRes.ok || !completeJson.url) {
+          throw new Error(completeJson.error || 'Could not finalize uploaded video.');
+        }
+        onProgress?.(100);
+        return completeJson.url.startsWith('/') ? apiUrl(completeJson.url) : completeJson.url;
+      };
+
+      // Strategy 1: Sequential single-pass stream (opens Android content:// URI once, never calls file.slice())
+      if (streamReader) {
+        try {
+          const pendingParts: Uint8Array[] = [];
+          let pendingLen = 0;
+          let streamDone = false;
+
+          const fillNextChunk = async (targetSize: number): Promise<Uint8Array | null> => {
+            while (pendingLen < targetSize && !streamDone) {
+              const { done, value } = await streamReader!.read();
+              if (done) {
+                streamDone = true;
+                break;
+              }
+              if (value && value.byteLength > 0) {
+                pendingParts.push(value);
+                pendingLen += value.byteLength;
+              }
+            }
+            if (pendingLen === 0) return null;
+            const take = Math.min(pendingLen, targetSize);
+            const combined = concatChunks(pendingParts, pendingLen);
+            pendingParts.length = 0;
+            if (combined.byteLength > take) {
+              const remainder = combined.subarray(take);
+              pendingParts.push(remainder);
+              pendingLen = remainder.byteLength;
+              return combined.slice(0, take);
+            }
+            pendingLen = 0;
+            return combined;
+          };
+
+          // Read the first chunk BEFORE calling /init so NotReadableError fails cleanly with no orphan upload
+          const firstChunk = await fillNextChunk(CHUNK_SIZE);
+          if (!firstChunk || firstChunk.byteLength === 0) {
+            throw new Error('Selected video file is empty.');
+          }
+
+          const init = await initChunkedUpload();
+          if (init === 'fallback_legacy') {
+            void streamReader.cancel().catch(() => undefined);
+            return await uploadLegacy();
+          }
+
+          const effectiveChunkSize = init.chunkSize;
+          let uploadedBytes = 0;
+          let chunkIndex = 0;
+          let currentChunk: Uint8Array | null = firstChunk;
+
+          while (currentChunk && currentChunk.byteLength > 0) {
+            const payload = currentChunk.buffer.slice(
+              currentChunk.byteOffset,
+              currentChunk.byteOffset + currentChunk.byteLength,
+            ) as ArrayBuffer;
+            await uploadChunkBytes(init.uploadId, chunkIndex, payload);
+            uploadedBytes += currentChunk.byteLength;
+            chunkIndex++;
+            onProgress?.(Math.min(98, Math.max(5, Math.round((uploadedBytes / file.size) * 96))));
+            currentChunk = await fillNextChunk(effectiveChunkSize);
+          }
+
+          return await completeChunkedUpload(init.uploadId);
+        } catch (streamErr) {
+          void streamReader.cancel().catch(() => undefined);
+          if (!isNotReadable(streamErr)) {
+            throw streamErr;
+          }
+          // Fall through to FileReader fallback below
+        }
+      }
+
+      // Strategy 2: Single-pass FileReader (for devices where file.stream() throws NotReadableError)
+      if (file.size <= 120 * 1024 * 1024) {
+        try {
+          const allBytes = new Uint8Array(await readFileViaReader(file));
+          if (allBytes.byteLength === 0) {
+            throw new Error('Selected video file is empty.');
+          }
+          const init = await initChunkedUpload();
+          if (init === 'fallback_legacy') {
+            return await uploadLegacy();
+          }
+          const effectiveChunkSize = init.chunkSize;
+          let uploadedBytes = 0;
+          let chunkIndex = 0;
+          for (let offset = 0; offset < allBytes.byteLength; offset += effectiveChunkSize) {
+            const end = Math.min(allBytes.byteLength, offset + effectiveChunkSize);
+            const payload = allBytes.buffer.slice(offset, end) as ArrayBuffer;
+            await uploadChunkBytes(init.uploadId, chunkIndex, payload);
+            uploadedBytes += end - offset;
+            chunkIndex++;
+            onProgress?.(Math.min(98, Math.max(5, Math.round((uploadedBytes / file.size) * 96))));
+          }
+          return await completeChunkedUpload(init.uploadId);
+        } catch (readerErr) {
+          if (!isNotReadable(readerErr)) {
+            throw readerErr;
+          }
+        }
+      }
+
+      // Strategy 3: Direct XHR send(file) for small files (<= 30 MB)
+      if (file.size <= 30 * 1024 * 1024) {
+        try {
+          return await uploadLegacy();
+        } catch {
+          throw friendlyUnreadableError();
+        }
+      }
+
+      throw friendlyUnreadableError();
     },
     [],
   );
@@ -1768,6 +2125,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       serverOffsetMs,
       incomingInvite,
       floatingReactions,
+      roomTypingUsers,
+      gameTypingUsers,
       lastPlaybackActor,
       localScreenStream,
       remoteScreenStream,
@@ -1829,14 +2188,18 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
               for (const uid of data.room.invitedUids) {
                 if (uid === currentUserRef.current.uid) continue;
                 const convId = openOrCreateConversationRef.current(uid);
-                sendDirectMessageRef.current(convId, `Join my Watch Party: ${data.room.title}`, {
-                  watchInvite: {
-                    roomId: data.room.id,
-                    code: data.room.code,
-                    title: data.room.title,
-                    sourceType: data.room.sourceType,
+                sendDirectMessageRef.current(
+                  convId,
+                  `🎬 Join my Watch Party: ${data.room.title}\nRoom Code: ${data.room.code}`,
+                  {
+                    watchInvite: {
+                      roomId: data.room.id,
+                      code: data.room.code,
+                      title: data.room.title,
+                      sourceType: data.room.sourceType,
+                    },
                   },
-                });
+                );
               }
             }
             if (wsAuthedRef.current) {
@@ -1922,9 +2285,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       leaveRoom: () => {
         cleanupAllPeers();
         if (activeRoomIdRef.current) {
+          sendWs({ type: 'room:typing', roomId: activeRoomIdRef.current, isTyping: false });
           sendWs({ type: 'room:leave', roomId: activeRoomIdRef.current });
         }
         setActiveRoom(null);
+        setRoomTypingUsers([]);
       },
       endRoom: () => {
         cleanupAllPeers();
@@ -1932,6 +2297,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           sendWs({ type: 'room:end', roomId: activeRoomIdRef.current });
         }
         setActiveRoom(null);
+        setRoomTypingUsers([]);
       },
       sendPlayback: (action, opts) => {
         if (!activeRoomIdRef.current) return;
@@ -1981,9 +2347,37 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         if (!activeRoomIdRef.current) return;
         sendWs({ type: 'room:queue_remove', roomId: activeRoomIdRef.current, itemId });
       },
-      sendRoomChat: (text) => {
+      sendRoomChat: (text, replyTo) => {
         if (!activeRoomIdRef.current || !text.trim()) return;
-        sendWs({ type: 'room:chat', roomId: activeRoomIdRef.current, text });
+        sendWs({
+          type: 'room:chat',
+          roomId: activeRoomIdRef.current,
+          text,
+          ...(replyTo ? { replyTo } : {}),
+        });
+      },
+      reactToRoomMessage: (messageId, emoji) => {
+        const roomId = activeRoomIdRef.current;
+        const myUid = currentUserRef.current.uid;
+        if (!roomId || !messageId || !emoji || !myUid) return;
+        setActiveRoom((prev) => {
+          if (!prev || prev.id !== roomId) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map((m) => {
+              if (m.id !== messageId) return m;
+              const nextReactions: Record<string, string> = { ...(m.reactions || {}) };
+              if (nextReactions[myUid] === emoji) delete nextReactions[myUid];
+              else nextReactions[myUid] = emoji;
+              return { ...m, reactions: nextReactions };
+            }),
+          };
+        });
+        sendWs({ type: 'room:react_message', roomId, messageId, emoji });
+      },
+      setRoomTyping: (isTyping) => {
+        if (!activeRoomIdRef.current || !wsAuthedRef.current) return;
+        sendWs({ type: 'room:typing', roomId: activeRoomIdRef.current, isTyping });
       },
       sendRoomReaction: (reaction) => {
         if (!activeRoomIdRef.current) return;
@@ -1995,14 +2389,18 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         // Also drop an interactive Watch Party invite card into each invited friend's Rocket DM!
         for (const uid of uids) {
           const convId = openOrCreateConversation(uid);
-          sendDirectMessage(convId, `Join my Watch Party: ${activeRoom.title}`, {
-            watchInvite: {
-              roomId: activeRoom.id,
-              code: activeRoom.code,
-              title: activeRoom.title,
-              sourceType: activeRoom.sourceType,
+          sendDirectMessage(
+            convId,
+            `🎬 Join my Watch Party: ${activeRoom.title}\nRoom Code: ${activeRoom.code}`,
+            {
+              watchInvite: {
+                roomId: activeRoom.id,
+                code: activeRoom.code,
+                title: activeRoom.title,
+                sourceType: activeRoom.sourceType,
+              },
             },
-          });
+          );
         }
         showToast(
           `Invited ${uids.length} ${uids.length === 1 ? 'friend' : 'friends'} & sent chat invites`,
@@ -2038,9 +2436,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       },
       leaveGame: () => {
         if (activeGameIdRef.current) {
+          sendWs({ type: 'game:typing', gameId: activeGameIdRef.current, isTyping: false });
           sendWs({ type: 'game:leave', gameId: activeGameIdRef.current });
         }
         setActiveGame(null);
+        setGameTypingUsers([]);
       },
       deleteGame: (gameId) => {
         const targetId = gameId || activeGameIdRef.current;
@@ -2052,6 +2452,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         sendWs({ type: 'game:delete', gameId: targetId });
         if (targetId === activeGameIdRef.current) {
           setActiveGame(null);
+          setGameTypingUsers([]);
         }
       },
       sendGameMove: (payload) => {
@@ -2062,22 +2463,49 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         if (!activeGameIdRef.current) return;
         sendWs({ type: 'game:rematch', gameId: activeGameIdRef.current });
       },
-      sendGameChat: (text) => {
+      sendGameChat: (text, replyTo) => {
         const clean = text.trim();
         if (!activeGameIdRef.current || !clean) return;
-        sendWs({ type: 'game:chat', gameId: activeGameIdRef.current, text: clean });
+        sendWs({
+          type: 'game:chat',
+          gameId: activeGameIdRef.current,
+          text: clean,
+          ...(replyTo ? { replyTo } : {}),
+        });
+      },
+      reactToGameMessage: (messageId, emoji) => {
+        const gameId = activeGameIdRef.current;
+        const myUid = currentUserRef.current.uid;
+        if (!gameId || !messageId || !emoji || !myUid) return;
+        setActiveGame((prev) => {
+          if (!prev || prev.id !== gameId) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map((m) => {
+              if (m.id !== messageId) return m;
+              const nextReactions: Record<string, string> = { ...(m.reactions || {}) };
+              if (nextReactions[myUid] === emoji) delete nextReactions[myUid];
+              else nextReactions[myUid] = emoji;
+              return { ...m, reactions: nextReactions };
+            }),
+          };
+        });
+        sendWs({ type: 'game:react_message', gameId, messageId, emoji });
+      },
+      setGameTyping: (isTyping) => {
+        if (!activeGameIdRef.current || !wsAuthedRef.current) return;
+        sendWs({ type: 'game:typing', gameId: activeGameIdRef.current, isTyping });
       },
       inviteFriendsToGame: (uids) => {
         const game = activeGameRef.current;
         if (!game || uids.length === 0) return;
         sendWs({ type: 'game:invite', gameId: game.id, targetUids: uids });
-        const url = `${window.location.origin}${window.location.pathname}?game=${game.code}`;
         const label = GAME_CONFIG[game.gameType]?.name || 'a mini-game';
         for (const uid of uids) {
           const convId = openOrCreateConversation(uid);
           sendDirectMessage(
             convId,
-            `🎮 Play ${label} with me in Rocket Together! Code: ${game.code} — ${url}`,
+            `🎮 I invited you to play ${label} in Rocket Together! Room Code: ${game.code}`,
           );
         }
         showToast(
@@ -2694,6 +3122,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       serverOffsetMs,
       incomingInvite,
       floatingReactions,
+      roomTypingUsers,
+      gameTypingUsers,
       lastPlaybackActor,
       localScreenStream,
       remoteScreenStream,

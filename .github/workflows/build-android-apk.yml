@@ -649,16 +649,147 @@ jobs:
             path.join(dir, 'RocketMessagingService.java'),
           `package kowshik.rocket;
 
+          import android.Manifest;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.media.AudioAttributes;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Build;
           import androidx.annotation.NonNull;
+          import androidx.core.app.NotificationCompat;
+          import androidx.core.app.NotificationManagerCompat;
+          import androidx.core.content.ContextCompat;
           import com.capacitorjs.plugins.pushnotifications.PushNotificationsPlugin;
           import com.google.firebase.messaging.FirebaseMessagingService;
           import com.google.firebase.messaging.RemoteMessage;
           import java.util.Map;
 
           public class RocketMessagingService extends FirebaseMessagingService {
+              public static final String CHANNEL_MESSAGES = "messages";
+
+              public static void ensureMessageChannel(Context context) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context == null) return;
+                  try {
+                      NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm == null) return;
+                      NotificationChannel existing = nm.getNotificationChannel(CHANNEL_MESSAGES);
+                      if (existing != null && existing.getImportance() >= NotificationManager.IMPORTANCE_HIGH) {
+                          return;
+                      }
+                      NotificationChannel ch = new NotificationChannel(
+                          CHANNEL_MESSAGES,
+                          "Messages",
+                          NotificationManager.IMPORTANCE_HIGH
+                      );
+                      ch.setDescription("Direct and group chat messages");
+                      ch.enableVibration(true);
+                      ch.setVibrationPattern(new long[]{0, 120, 80, 120});
+                      ch.enableLights(true);
+                      ch.setLightColor(Color.parseColor("#7052FF"));
+                      ch.setShowBadge(true);
+                      ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                      Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                      AudioAttributes attrs = new AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                          .build();
+                      ch.setSound(soundUri, attrs);
+                      nm.createNotificationChannel(ch);
+                  } catch (Throwable ignored) {}
+              }
+
+              public static void clearChatNotification(Context context, String chatId) {
+                  if (context == null || chatId == null || chatId.isEmpty()) return;
+                  try {
+                      NotificationManagerCompat nm = NotificationManagerCompat.from(context);
+                      int notifId = ("chat_" + chatId).hashCode();
+                      nm.cancel("chat_" + chatId, notifId);
+                      nm.cancel("chat_" + chatId, 0);
+                  } catch (Throwable ignored) {}
+              }
+
+              private void showNativeChatNotification(RemoteMessage remoteMessage, Map<String, String> data) {
+                  try {
+                      Context ctx = getApplicationContext();
+                      ensureMessageChannel(ctx);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                              return;
+                          }
+                      }
+                      String chatId = data.get("chatId");
+                      if (chatId == null || chatId.isEmpty()) return;
+                      String isGroup = data.get("isGroup");
+                      String senderUid = data.get("senderUid");
+                      String senderName = data.get("senderName");
+                      String chatTitle = data.get("chatTitle");
+                      String preview = data.get("preview");
+                      boolean hidden = "1".equals(data.get("hidden"));
+
+                      RemoteMessage.Notification n = remoteMessage.getNotification();
+                      String title;
+                      String body;
+                      if (hidden) {
+                          title = "Rocket";
+                          body = "Content hidden";
+                      } else if (n != null && n.getTitle() != null && !n.getTitle().isEmpty()) {
+                          title = n.getTitle();
+                          body = n.getBody() != null ? n.getBody() : (preview != null ? preview : "New message");
+                      } else if ("1".equals(isGroup) && chatTitle != null && !chatTitle.isEmpty()) {
+                          title = chatTitle;
+                          String sn = senderName != null && !senderName.isEmpty() ? senderName + ": " : "";
+                          body = sn + (preview != null && !preview.isEmpty() ? preview : "New group message");
+                      } else {
+                          title = senderName != null && !senderName.isEmpty() ? senderName : "Rocket";
+                          body = preview != null && !preview.isEmpty() ? preview : "New message";
+                      }
+
+                      Intent launch = new Intent(ctx, MainActivity.class);
+                      launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
+                      launch.putExtra("type", "chat");
+                      launch.putExtra("rocketChatId", chatId);
+                      launch.putExtra("rocketIsGroup", isGroup != null ? isGroup : "0");
+                      if (senderUid != null) launch.putExtra("rocketSenderUid", senderUid);
+                      if (senderName != null) launch.putExtra("rocketSenderName", senderName);
+
+                      int notifId = ("chat_" + chatId).hashCode();
+                      PendingIntent pendingIntent = PendingIntent.getActivity(
+                          ctx,
+                          notifId,
+                          launch,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                      );
+
+                      Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                      NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_MESSAGES)
+                          .setSmallIcon(android.R.drawable.sym_action_chat)
+                          .setColor(Color.parseColor("#7052FF"))
+                          .setContentTitle(title)
+                          .setContentText(body)
+                          .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                          .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                          .setPriority(NotificationCompat.PRIORITY_HIGH)
+                          .setVisibility(hidden ? NotificationCompat.VISIBILITY_PRIVATE : NotificationCompat.VISIBILITY_PUBLIC)
+                          .setDefaults(NotificationCompat.DEFAULT_ALL)
+                          .setSound(soundUri)
+                          .setAutoCancel(true)
+                          .setContentIntent(pendingIntent);
+
+                      NotificationManagerCompat.from(ctx).notify("chat_" + chatId, notifId, builder.build());
+                  } catch (Throwable ignored) {}
+              }
+
               @Override
               public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
                   super.onMessageReceived(remoteMessage);
+                  ensureMessageChannel(getApplicationContext());
                   Map<String, String> data = remoteMessage.getData();
                   String type = data != null ? data.get("type") : null;
                   String subtype = data != null ? data.get("subtype") : null;
@@ -688,6 +819,11 @@ jobs:
 
                   if ("call_cancel".equals(type)) {
                       RocketCallAlertManager.stopIfMatching(getApplicationContext(), data.get("callId"));
+                      return;
+                  }
+
+                  if ("chat".equals(type) && !MainActivity.isAppInForeground()) {
+                      showNativeChatNotification(remoteMessage, data);
                       return;
                   }
 
@@ -1593,6 +1729,7 @@ jobs:
               private static volatile MainActivity activeInstance;
               private static volatile boolean appInForeground = false;
               private static volatile String pendingCallActionJson;
+              private static volatile String pendingChatActionJson;
               private ActivityResultLauncher<Intent> screenShareLauncher;
               private volatile boolean launchingScreenPrompt = false;
               private volatile boolean callPipActive = false;
@@ -1611,6 +1748,7 @@ jobs:
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
                   activeInstance = this;
+                  RocketMessagingService.ensureMessageChannel(this);
                   screenShareLauncher = registerForActivityResult(
                       new ActivityResultContracts.StartActivityForResult(),
                       result -> {
@@ -1645,6 +1783,7 @@ jobs:
                       }
                   });
                   handleCallIntent(getIntent());
+                  handleChatIntent(getIntent());
               }
 
               @Override
@@ -1682,6 +1821,7 @@ jobs:
                   super.onNewIntent(intent);
                   setIntent(intent);
                   handleCallIntent(intent);
+                  handleChatIntent(intent);
               }
 
               private void handleCallIntent(Intent intent) {
@@ -1702,6 +1842,40 @@ jobs:
                       intent.getStringExtra("callerPhotoUrl")
                   );
                   intent.removeExtra("rocketCallAction");
+              }
+
+              private void handleChatIntent(Intent intent) {
+                  if (intent == null) return;
+                  String chatId = intent.getStringExtra("rocketChatId");
+                  String isGroup = intent.getStringExtra("rocketIsGroup");
+                  String senderUid = intent.getStringExtra("rocketSenderUid");
+                  String senderName = intent.getStringExtra("rocketSenderName");
+
+                  if (chatId == null || chatId.isEmpty()) {
+                      String type = intent.getStringExtra("type");
+                      if ("chat".equals(type)) {
+                          chatId = intent.getStringExtra("chatId");
+                          isGroup = intent.getStringExtra("isGroup");
+                          senderUid = intent.getStringExtra("senderUid");
+                          senderName = intent.getStringExtra("senderName");
+                      }
+                  }
+                  if (chatId == null || chatId.isEmpty()) return;
+
+                  try {
+                      JSONObject obj = new JSONObject();
+                      obj.put("chatId", chatId);
+                      obj.put("isGroup", "1".equals(isGroup) || "true".equalsIgnoreCase(isGroup));
+                      if (senderUid != null && !senderUid.isEmpty()) obj.put("senderUid", senderUid);
+                      if (senderName != null && !senderName.isEmpty()) obj.put("senderName", senderName);
+                      String json = obj.toString();
+                      pendingChatActionJson = json;
+                      evalJs("window.dispatchEvent(new CustomEvent('rocket-chat-action',{detail:" + json + "}));");
+                  } catch (Throwable ignored) {}
+
+                  intent.removeExtra("rocketChatId");
+                  intent.removeExtra("chatId");
+                  intent.removeExtra("type");
               }
 
               public void dispatchCallActionToWeb(
@@ -1826,6 +2000,18 @@ jobs:
                       String val = pendingCallActionJson;
                       pendingCallActionJson = null;
                       return val;
+                  }
+
+                  @JavascriptInterface
+                  public String consumePendingChatAction() {
+                      String val = pendingChatActionJson;
+                      pendingChatActionJson = null;
+                      return val;
+                  }
+
+                  @JavascriptInterface
+                  public void clearChatNotification(String chatId) {
+                      RocketMessagingService.clearChatNotification(MainActivity.this, chatId);
                   }
 
                   @JavascriptInterface

@@ -180,6 +180,13 @@ export interface WatchQueueItem {
   addedByName: string;
 }
 
+export interface LiveChatReplyPreview {
+  messageId: string;
+  senderUid: string;
+  senderName: string;
+  text: string;
+}
+
 export interface WatchRoomMessage {
   id: string;
   senderUid: string;
@@ -187,6 +194,8 @@ export interface WatchRoomMessage {
   type: 'text' | 'reaction' | 'system';
   text?: string;
   reaction?: string;
+  replyTo?: LiveChatReplyPreview | null;
+  reactions?: Record<string, string>;
   createdAt: number;
 }
 
@@ -252,6 +261,8 @@ export interface GameChatMessage {
   senderName: string;
   type: 'text' | 'system';
   text: string;
+  replyTo?: LiveChatReplyPreview | null;
+  reactions?: Record<string, string>;
   createdAt: number;
 }
 
@@ -273,6 +284,7 @@ export interface GameRoomSummary {
   playerCount: number;
   seatedCount: number;
   scores: [number, number];
+  invitedUids?: string[];
   createdAt: number;
 }
 

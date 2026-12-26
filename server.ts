@@ -10,6 +10,7 @@ import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import express from 'express';
 import ffmpegStatic from 'ffmpeg-static';
+import nodemailer from 'nodemailer';
 import { WebSocket, WebSocketServer } from 'ws';
 
 type WatchSourceType =
@@ -52,6 +53,13 @@ interface QueueItem {
   addedByName: string;
 }
 
+interface LiveChatReplyPreview {
+  messageId: string;
+  senderUid: string;
+  senderName: string;
+  text: string;
+}
+
 interface RoomMessage {
   id: string;
   senderUid: string;
@@ -59,6 +67,8 @@ interface RoomMessage {
   type: 'text' | 'reaction' | 'system';
   text?: string;
   reaction?: string;
+  replyTo?: LiveChatReplyPreview | null;
+  reactions?: Record<string, string>;
   createdAt: number;
 }
 
@@ -94,6 +104,8 @@ interface ConnectedClient {
   isAlive: boolean;
   isForeground: boolean;
   lastForegroundPingAt: number;
+  activeChatId: string | null;
+  activeChatIsGroup: boolean;
 }
 
 type GameType = 'tictactoe' | 'connect4' | 'rps' | 'wordguess';
@@ -113,6 +125,8 @@ interface GameChatMessage {
   senderName: string;
   type: 'text' | 'system';
   text: string;
+  replyTo?: LiveChatReplyPreview | null;
+  reactions?: Record<string, string>;
   createdAt: number;
 }
 
@@ -475,6 +489,10 @@ const PORT = 3000;
 const HOST = '0.0.0.0';
 const MEDIA_DIR = path.resolve(os.tmpdir(), 'rocket-together-media');
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
+const VIDEO_UPLOAD_DIR = path.join(MEDIA_DIR, '.uploads');
+fs.mkdirSync(VIDEO_UPLOAD_DIR, { recursive: true });
+const MAX_LOCAL_VIDEO_BYTES = 200 * 1024 * 1024;
+const PENDING_UPLOAD_TTL_MS = 30 * 60_000;
 const SUBTITLES_DIR = path.resolve(os.tmpdir(), 'rocket-together-subtitles');
 fs.mkdirSync(SUBTITLES_DIR, { recursive: true });
 const CHAT_FILES_DIR = path.resolve(os.tmpdir(), 'rocket-chat-files');
@@ -1064,6 +1082,441 @@ async function getFcmAccessToken(): Promise<string | null> {
   return fcmTokenPromise;
 }
 
+// ==================== EMAIL OTP & UNIFIED USERNAME/GOOGLE AUTH ====================
+const AUTH_INDEX_PATH = path.join(PUSH_DATA_DIR, 'auth-index.json');
+const OTP_SECRET = (process.env.OTP_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+const OTP_TTL_MS = 10 * 60_000;
+const OTP_RESEND_COOLDOWN_MS = 45_000;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_RATE_WINDOW_MS = 15 * 60_000;
+const EMAIL_VERIFY_TOKEN_TTL_MS = 10 * 60_000;
+const SIGNIN_RATE_WINDOW_MS = 5 * 60_000;
+
+interface AuthIndexEntry {
+  uid: string;
+  email: string;
+  usernameLower: string;
+  updatedAt: number;
+}
+
+interface PendingEmailOtp {
+  email: string;
+  codeHash: string;
+  expiresAt: number;
+  attempts: number;
+  lastSentAt: number;
+  sendTimestamps: number[];
+}
+
+const authIndexByUsername = new Map<string, AuthIndexEntry>();
+const pendingEmailOtps = new Map<string, PendingEmailOtp>();
+const otpIpTimestamps = new Map<string, number[]>();
+const signinRateBuckets = new Map<string, number[]>();
+
+let identityAccessToken = '';
+let identityAccessTokenExpiresAt = 0;
+
+function loadAuthIndex() {
+  try {
+    if (!fs.existsSync(AUTH_INDEX_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(AUTH_INDEX_PATH, 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object') return;
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object') continue;
+      const entry = v as Partial<AuthIndexEntry>;
+      const usernameLower = k.trim().toLowerCase();
+      if (
+        /^[a-z0-9_.]{3,24}$/.test(usernameLower) &&
+        typeof entry.uid === 'string' &&
+        typeof entry.email === 'string' &&
+        entry.email.includes('@')
+      ) {
+        authIndexByUsername.set(usernameLower, {
+          uid: entry.uid,
+          email: entry.email.toLowerCase(),
+          usernameLower,
+          updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : Date.now(),
+        });
+      }
+    }
+  } catch {
+    // ignore corrupt cache file
+  }
+}
+loadAuthIndex();
+
+function persistAuthIndex() {
+  const out: Record<string, AuthIndexEntry> = {};
+  for (const [k, v] of authIndexByUsername.entries()) {
+    out[k] = v;
+  }
+  writeJsonAtomic(AUTH_INDEX_PATH, out);
+}
+
+function isValidRealEmail(raw: string): boolean {
+  const clean = raw.trim().toLowerCase();
+  if (clean.length < 5 || clean.length > 254) return false;
+  if (clean.endsWith('@users.rocket.app')) return false;
+  return /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
+    clean,
+  );
+}
+
+function normalizeHandle(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '')
+    .replace(/[^a-z0-9_.]/g, '')
+    .slice(0, 24);
+}
+
+function escapeEmailHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function hashOtpCode(email: string, code: string): string {
+  return crypto.createHmac('sha256', OTP_SECRET).update(`${email}:${code}`).digest('hex');
+}
+
+function safeHexEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+function signEmailVerifyToken(email: string): string {
+  const payload = base64UrlEncode(
+    JSON.stringify({
+      email: email.toLowerCase(),
+      purpose: 'signup',
+      exp: Date.now() + EMAIL_VERIFY_TOKEN_TTL_MS,
+    }),
+  );
+  const sig = crypto.createHmac('sha256', OTP_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyEmailVerifyToken(token: string, expectedEmail: string): boolean {
+  if (!token || typeof token !== 'string') return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', OTP_SECRET).update(payload).digest('base64url');
+  if (!safeHexEqual(sig, expectedSig)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      email?: string;
+      purpose?: string;
+      exp?: number;
+    };
+    return (
+      parsed.purpose === 'signup' &&
+      typeof parsed.exp === 'number' &&
+      Date.now() < parsed.exp &&
+      typeof parsed.email === 'string' &&
+      parsed.email.toLowerCase() === expectedEmail.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getClientIp(req: express.Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function checkRateBucket(map: Map<string, number[]>, key: string, maxCount: number, windowMs: number): boolean {
+  const now = Date.now();
+  const list = (map.get(key) || []).filter((t) => now - t < windowMs);
+  if (list.length >= maxCount) {
+    map.set(key, list);
+    return false;
+  }
+  list.push(now);
+  map.set(key, list);
+  return true;
+}
+
+function isEmailOtpConfigured(): boolean {
+  const smtpUser = (process.env.SMTP_USER || '').trim();
+  const smtpPass = (process.env.SMTP_PASS || '').trim();
+  if (smtpUser && smtpPass) return true;
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  return resendKey.startsWith('re_');
+}
+
+async function sendVerificationOtpEmail(toEmail: string, code: string): Promise<void> {
+  const smtpUser = (process.env.SMTP_USER || '').trim();
+  const smtpPass = (process.env.SMTP_PASS || '').trim();
+  const resendKey = (process.env.RESEND_API_KEY || '').trim();
+  const fromHeader = (process.env.EMAIL_FROM || '').trim();
+  const safeCode = escapeEmailHtml(code);
+  const subject = `${code} is your Rocket verification code`;
+  const text = `Your Rocket email verification code is: ${code}\n\nThis code expires in 10 minutes. If you didn't request this, you can safely ignore this email.`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 440px; margin: 0 auto; padding: 28px; background: #0d111a; color: #f8fafc; border-radius: 18px; border: 1px solid #1e293b;">
+      <div style="font-size: 20px; font-weight: 800; color: #a78bfa; margin-bottom: 12px;">Rocket</div>
+      <div style="font-size: 16px; font-weight: 700; margin-bottom: 8px;">Verify your email address</div>
+      <div style="font-size: 13px; color: #94a3b8; line-height: 1.5; margin-bottom: 20px;">
+        Enter this 6-digit code in Rocket to finish creating your account. It expires in 10 minutes.
+      </div>
+      <div style="font-size: 32px; font-weight: 900; letter-spacing: 8px; text-align: center; padding: 16px; background: #161d2e; border-radius: 12px; color: #ffffff; border: 1px solid #334155;">
+        ${safeCode}
+      </div>
+      <div style="font-size: 11px; color: #64748b; margin-top: 18px;">
+        If you didn't request this code, you can safely ignore this email.
+      </div>
+    </div>
+  `;
+
+  if (smtpUser && smtpPass) {
+    const smtpHost = (process.env.SMTP_HOST || '').trim() || 'smtp.gmail.com';
+    const smtpPort = Number(process.env.SMTP_PORT) || 465;
+    const transporter = nodemailer.createTransport({
+      host: smtpHost,
+      port: smtpPort,
+      secure: smtpPort === 465,
+      auth: {
+        user: smtpUser,
+        pass: smtpPass.replace(/\s+/g, ''),
+      },
+    });
+    await transporter.sendMail({
+      from: fromHeader || `Rocket <${smtpUser}>`,
+      to: toEmail,
+      subject,
+      text,
+      html,
+    });
+    return;
+  }
+
+  if (resendKey.startsWith('re_')) {
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${resendKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromHeader || 'Rocket <onboarding@resend.dev>',
+        to: [toEmail],
+        subject,
+        text,
+        html,
+      }),
+    });
+    if (!resp.ok) {
+      const body = await resp.text().catch(() => '');
+      console.error('[Rocket Auth OTP] Resend error:', resp.status, body.slice(0, 200));
+      throw new Error('Could not send verification email right now. Please try again in a moment.');
+    }
+    return;
+  }
+
+  throw new Error('EMAIL_OTP_NOT_CONFIGURED');
+}
+
+async function getIdentityAccessToken(): Promise<string | null> {
+  if (!FCM_ACCOUNT) return null;
+  if (identityAccessToken && Date.now() < identityAccessTokenExpiresAt - 60_000) {
+    return identityAccessToken;
+  }
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const claimSet = base64UrlEncode(
+      JSON.stringify({
+        iss: FCM_ACCOUNT.clientEmail,
+        scope: 'https://www.googleapis.com/auth/identitytoolkit',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat: nowSec,
+        exp: nowSec + 3600,
+      }),
+    );
+    const unsigned = `${header}.${claimSet}`;
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(unsigned);
+    signer.end();
+    const signature = base64UrlEncode(signer.sign(FCM_ACCOUNT.privateKey));
+    const resp = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: `${unsigned}.${signature}`,
+      }),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { access_token?: string; expires_in?: number };
+    if (!data.access_token) return null;
+    identityAccessToken = data.access_token;
+    identityAccessTokenExpiresAt = Date.now() + (data.expires_in || 3600) * 1000;
+    return identityAccessToken;
+  } catch {
+    return null;
+  }
+}
+
+async function markFirebaseEmailVerified(uid: string): Promise<void> {
+  if (!FCM_ACCOUNT || !uid) return;
+  const accessToken = await getIdentityAccessToken();
+  if (!accessToken) return;
+  try {
+    await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+        FCM_ACCOUNT.projectId,
+      )}/accounts:update`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          localId: uid,
+          emailVerified: true,
+        }),
+      },
+    );
+  } catch {
+    // non-fatal
+  }
+}
+
+async function lookupAuthIndex(usernameLower: string): Promise<AuthIndexEntry | null> {
+  const cached = authIndexByUsername.get(usernameLower);
+  if (cached) return cached;
+  if (!FCM_ACCOUNT) return null;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return null;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/authIndex/${encodeURIComponent(usernameLower)}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      fields?: {
+        uid?: { stringValue?: string };
+        email?: { stringValue?: string };
+      };
+    };
+    const uid = data.fields?.uid?.stringValue?.trim() || '';
+    const email = data.fields?.email?.stringValue?.trim().toLowerCase() || '';
+    if (!uid || !email) return null;
+    const entry: AuthIndexEntry = { uid, email, usernameLower, updatedAt: Date.now() };
+    authIndexByUsername.set(usernameLower, entry);
+    persistAuthIndex();
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+async function isUsernameTakenOnFirestore(usernameLower: string): Promise<boolean> {
+  const existing = authIndexByUsername.get(usernameLower);
+  if (existing) return true;
+  if (!FCM_ACCOUNT) return false;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return false;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/usernames/${encodeURIComponent(usernameLower)}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function persistAuthIndexEntry(entry: AuthIndexEntry, previousUsernameLower?: string): Promise<void> {
+  authIndexByUsername.set(entry.usernameLower, entry);
+  if (previousUsernameLower && previousUsernameLower !== entry.usernameLower) {
+    const prev = authIndexByUsername.get(previousUsernameLower);
+    if (prev && prev.uid === entry.uid) {
+      authIndexByUsername.delete(previousUsernameLower);
+    }
+  }
+  persistAuthIndex();
+
+  if (!FCM_ACCOUNT) return;
+  const accessToken = await getFcmAccessToken();
+  if (!accessToken) return;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FCM_ACCOUNT.projectId,
+    )}/databases/(default)/documents/authIndex/${encodeURIComponent(entry.usernameLower)}`;
+    await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fields: {
+          uid: { stringValue: entry.uid },
+          email: { stringValue: entry.email },
+          usernameLower: { stringValue: entry.usernameLower },
+          updatedAt: { integerValue: String(entry.updatedAt) },
+        },
+      }),
+    });
+    if (previousUsernameLower && previousUsernameLower !== entry.usernameLower) {
+      const prevUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        FCM_ACCOUNT.projectId,
+      )}/databases/(default)/documents/authIndex/${encodeURIComponent(previousUsernameLower)}`;
+      const prevResp = await fetch(prevUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
+      if (prevResp.ok) {
+        const prevDoc = (await prevResp.json()) as { fields?: { uid?: { stringValue?: string } } };
+        if (prevDoc.fields?.uid?.stringValue === entry.uid) {
+          await fetch(prevUrl, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${accessToken}` },
+          });
+        }
+      }
+    }
+  } catch {
+    // non-fatal mirror failure; local index already saved
+  }
+}
+
+async function verifyFirebasePassword(email: string, password: string): Promise<boolean> {
+  if (!FIREBASE_API_KEY) return false;
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(
+        FIREBASE_API_KEY,
+      )}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, returnSecureToken: false }),
+      },
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function hydratePushTokensFromFirestore(
   uid: string,
   force = false,
@@ -1180,6 +1633,7 @@ interface FcmPushPayload {
   priority?: 'HIGH' | 'NORMAL';
   ttlSec?: number;
   dataOnly?: boolean;
+  isPrivate?: boolean;
   data: Record<string, string>;
 }
 
@@ -1214,6 +1668,8 @@ async function sendFcmToUsers(uids: string[], payload: FcmPushPayload): Promise<
                     sound: 'default',
                     color: '#7052FF',
                     default_vibrate_timings: true,
+                    notification_priority: 'PRIORITY_HIGH',
+                    visibility: payload.isPrivate ? 'PRIVATE' : 'PUBLIC',
                     ...(payload.tag ? { tag: payload.tag.slice(0, 64) } : {}),
                   },
                 },
@@ -1300,12 +1756,67 @@ function sanitizeAttachmentFilename(raw: string): string {
 
 const ALLOWED_VIDEO_MIMES: Record<string, string> = {
   'video/mp4': 'mp4',
+  'video/x-m4v': 'mp4',
   'video/webm': 'webm',
   'video/ogg': 'ogg',
   'video/quicktime': 'mov',
   'video/x-matroska': 'mkv',
   'video/mkv': 'mkv',
 };
+
+interface PendingVideoUpload {
+  id: string;
+  uid: string;
+  ext: string;
+  totalSize: number;
+  chunkSize: number;
+  totalChunks: number;
+  receivedChunks: Set<number>;
+  partPath: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const pendingVideoUploads = new Map<string, PendingVideoUpload>();
+
+function resolveVideoExt(contentType: string, rawFileName: string): string | null {
+  const mime = contentType.split(';')[0].trim().toLowerCase();
+  if (ALLOWED_VIDEO_MIMES[mime]) return ALLOWED_VIDEO_MIMES[mime];
+  let decoded = rawFileName;
+  try {
+    decoded = decodeURIComponent(rawFileName);
+  } catch {
+    // keep raw
+  }
+  const match = decoded.toLowerCase().match(/\.(mp4|m4v|webm|ogg|ogv|mov|mkv)$/);
+  if (!match) return null;
+  if (match[1] === 'm4v') return 'mp4';
+  if (match[1] === 'ogv') return 'ogg';
+  return match[1];
+}
+
+function sweepStaleVideoUploads(now = Date.now()) {
+  for (const [id, session] of Array.from(pendingVideoUploads.entries())) {
+    if (now - session.updatedAt > PENDING_UPLOAD_TTL_MS) {
+      pendingVideoUploads.delete(id);
+      fs.unlink(session.partPath, () => undefined);
+    }
+  }
+  try {
+    for (const entry of fs.readdirSync(VIDEO_UPLOAD_DIR)) {
+      const fullPath = path.join(VIDEO_UPLOAD_DIR, entry);
+      if (!entry.endsWith('.part')) continue;
+      const id = entry.slice(0, -5);
+      if (pendingVideoUploads.has(id)) continue;
+      const st = fs.statSync(fullPath);
+      if (now - st.mtimeMs > PENDING_UPLOAD_TTL_MS) {
+        fs.unlink(fullPath, () => undefined);
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
 
 const VALID_SOURCES = new Set<WatchSourceType>([
   'youtube',
@@ -1577,6 +2088,82 @@ function broadcastRoomState(roomId: string) {
   });
 }
 
+const ALLOWED_CHAT_REACTIONS = new Set(['❤️', '👍', '😂', '😮', '😢', '🔥', '🍿', '🤯', '🚀']);
+const LIVE_TYPING_TTL_MS = 6000;
+const roomTypingUsers = new Map<string, Map<string, { name: string; socketId: string; at: number }>>();
+const gameTypingUsers = new Map<string, Map<string, { name: string; socketId: string; at: number }>>();
+
+function getFreshTypingList(
+  map: Map<string, Map<string, { name: string; socketId: string; at: number }>>,
+  id: string,
+): Array<{ uid: string; name: string }> {
+  const entries = map.get(id);
+  if (!entries) return [];
+  const now = Date.now();
+  const out: Array<{ uid: string; name: string }> = [];
+  for (const [uid, info] of entries.entries()) {
+    if (now - info.at > LIVE_TYPING_TTL_MS) {
+      entries.delete(uid);
+      continue;
+    }
+    out.push({ uid, name: info.name });
+  }
+  if (entries.size === 0) map.delete(id);
+  return out;
+}
+
+function broadcastRoomTyping(roomId: string) {
+  broadcastToRoom(roomId, {
+    type: 'room:typing',
+    roomId,
+    users: getFreshTypingList(roomTypingUsers, roomId),
+  });
+}
+
+function setRoomTypingState(roomId: string, uid: string, name: string, socketId: string, isTyping: boolean) {
+  if (isTyping) {
+    let entries = roomTypingUsers.get(roomId);
+    if (!entries) {
+      entries = new Map();
+      roomTypingUsers.set(roomId, entries);
+    }
+    entries.set(uid, { name, socketId, at: Date.now() });
+  } else {
+    const entries = roomTypingUsers.get(roomId);
+    if (!entries || !entries.delete(uid)) return;
+    if (entries.size === 0) roomTypingUsers.delete(roomId);
+  }
+  broadcastRoomTyping(roomId);
+}
+
+function broadcastGameTyping(gameId: string) {
+  const game = games.get(gameId);
+  if (!game) return;
+  const users = getFreshTypingList(gameTypingUsers, gameId);
+  for (const p of game.players) {
+    const c = clients.get(p.socketId);
+    if (c && c.authenticated) {
+      sendJson(c.ws, { type: 'game:typing', gameId, users });
+    }
+  }
+}
+
+function setGameTypingState(gameId: string, uid: string, name: string, socketId: string, isTyping: boolean) {
+  if (isTyping) {
+    let entries = gameTypingUsers.get(gameId);
+    if (!entries) {
+      entries = new Map();
+      gameTypingUsers.set(gameId, entries);
+    }
+    entries.set(uid, { name, socketId, at: Date.now() });
+  } else {
+    const entries = gameTypingUsers.get(gameId);
+    if (!entries || !entries.delete(uid)) return;
+    if (entries.size === 0) gameTypingUsers.delete(gameId);
+  }
+  broadcastGameTyping(gameId);
+}
+
 function appendRoomMessage(room: WatchRoomServerState, msg: RoomMessage) {
   if (room.messages.some((m) => m.id === msg.id)) return;
   room.messages.push(msg);
@@ -1616,6 +2203,7 @@ function removeClientFromCurrentRoom(client: ConnectedClient, options?: { onlyIf
   const prevLen = room.participants.length;
   room.participants = room.participants.filter((p) => p.socketId !== targetSocketId);
   if (room.participants.length === prevLen) return;
+  setRoomTypingState(oldRoomId, client.uid, client.displayName, client.socketId, false);
 
   const now = Date.now();
   room.lastActivityAt = now;
@@ -1719,6 +2307,7 @@ function sweepExpiredRooms() {
   if (removedGame) {
     broadcastGamesList();
   }
+  sweepStaleVideoUploads(now);
 }
 
 // ==================== MINI-GAMES ENGINE (SERVER AUTHORITATIVE) ====================
@@ -1870,6 +2459,7 @@ function getGameRoomSummaries() {
       playerCount: g.players.length,
       seatedCount: g.players.filter((p) => p.seat === 0 || p.seat === 1).length,
       scores: g.scores,
+      invitedUids: g.invitedUids,
       createdAt: g.createdAt,
     }));
 }
@@ -1986,6 +2576,7 @@ function sendGameInvites(game: ServerGameRoom, senderName: string, targetUids: s
       });
     }
   }
+  broadcastGamesList();
 }
 
 function removeClientFromCurrentGame(client: ConnectedClient) {
@@ -1998,6 +2589,7 @@ function removeClientFromCurrentGame(client: ConnectedClient) {
   const prevLen = game.players.length;
   game.players = game.players.filter((p) => p.socketId !== client.socketId);
   if (game.players.length === prevLen) return;
+  setGameTypingState(oldGameId, client.uid, client.displayName, client.socketId, false);
 
   const now = Date.now();
   game.lastActivityAt = now;
@@ -2054,22 +2646,181 @@ async function startServer() {
   });
   app.use(express.json({ limit: '1mb' }));
 
-  // Upload local video for synchronized streaming to all friends in a watch room
+  // Chunked local video upload (bypasses Cloud Run's 32MB single-request limit and handles mobile retries cleanly)
+  app.post('/api/together/upload/init', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : '';
+    const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : '';
+    const totalSize = Number(req.body?.totalSize);
+    const chunkSize = Number(req.body?.chunkSize);
+    const totalChunks = Number(req.body?.totalChunks);
+
+    const ext = resolveVideoExt(mimeType, fileName);
+    if (!ext) {
+      res.status(400).json({ error: 'Unsupported video format. Please upload MP4, WebM, OGG, MOV, or MKV.' });
+      return;
+    }
+    if (!Number.isFinite(totalSize) || totalSize <= 0 || !Number.isInteger(totalSize)) {
+      res.status(400).json({ error: 'Invalid video file size.' });
+      return;
+    }
+    if (totalSize > MAX_LOCAL_VIDEO_BYTES) {
+      res.status(413).json({ error: 'Video exceeds the 200 MB limit. Please pick a smaller video or compress it.' });
+      return;
+    }
+    if (
+      !Number.isInteger(chunkSize) ||
+      chunkSize < 256 * 1024 ||
+      chunkSize > 8 * 1024 * 1024 ||
+      !Number.isInteger(totalChunks) ||
+      totalChunks <= 0 ||
+      totalChunks !== Math.ceil(totalSize / chunkSize)
+    ) {
+      res.status(400).json({ error: 'Invalid chunked upload parameters.' });
+      return;
+    }
+
+    const uploadId = crypto.randomUUID();
+    const partPath = path.resolve(VIDEO_UPLOAD_DIR, `${uploadId}.part`);
+    if (!partPath.startsWith(VIDEO_UPLOAD_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload destination.' });
+      return;
+    }
+
+    try {
+      const fh = await fs.promises.open(partPath, 'w');
+      await fh.close();
+    } catch {
+      res.status(500).json({ error: 'Could not initialize video upload.' });
+      return;
+    }
+
+    const now = Date.now();
+    pendingVideoUploads.set(uploadId, {
+      id: uploadId,
+      uid,
+      ext,
+      totalSize,
+      chunkSize,
+      totalChunks,
+      receivedChunks: new Set<number>(),
+      partPath,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    res.json({ uploadId, chunkSize, maxBytes: MAX_LOCAL_VIDEO_BYTES });
+  });
+
+  app.post(
+    '/api/together/upload/chunk',
+    requireAuth,
+    express.raw({ type: '*/*', limit: '8mb' }),
+    async (req: AuthenticatedRequest, res) => {
+      const uploadId = typeof req.query.uploadId === 'string' ? req.query.uploadId.trim() : '';
+      const index = Number(req.query.index);
+      if (!/^[a-f0-9-]{36}$/.test(uploadId) || !Number.isInteger(index) || index < 0) {
+        res.status(400).json({ error: 'Invalid upload chunk parameters.' });
+        return;
+      }
+      const session = pendingVideoUploads.get(uploadId);
+      if (!session || session.uid !== (req.authUser?.uid || '')) {
+        res.status(404).json({ error: 'Upload session expired. Please try uploading again.' });
+        return;
+      }
+      if (index >= session.totalChunks) {
+        res.status(400).json({ error: 'Chunk index out of range.' });
+        return;
+      }
+      const body = req.body;
+      if (!Buffer.isBuffer(body) || body.length === 0) {
+        res.status(400).json({ error: 'Empty upload chunk.' });
+        return;
+      }
+      const offset = index * session.chunkSize;
+      if (body.length > session.chunkSize || offset + body.length > session.totalSize) {
+        res.status(400).json({ error: 'Upload chunk size mismatch.' });
+        return;
+      }
+
+      try {
+        const fh = await fs.promises.open(session.partPath, 'r+');
+        try {
+          await fh.write(body, 0, body.length, offset);
+        } finally {
+          await fh.close();
+        }
+        session.receivedChunks.add(index);
+        session.updatedAt = Date.now();
+        res.json({
+          ok: true,
+          index,
+          received: session.receivedChunks.size,
+          totalChunks: session.totalChunks,
+        });
+      } catch {
+        res.status(500).json({ error: 'Could not write video chunk.' });
+      }
+    },
+  );
+
+  app.post('/api/together/upload/complete', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uploadId = typeof req.body?.uploadId === 'string' ? req.body.uploadId.trim() : '';
+    if (!/^[a-f0-9-]{36}$/.test(uploadId)) {
+      res.status(400).json({ error: 'Invalid upload ID.' });
+      return;
+    }
+    const session = pendingVideoUploads.get(uploadId);
+    if (!session || session.uid !== (req.authUser?.uid || '')) {
+      res.status(404).json({ error: 'Upload session expired. Please try uploading again.' });
+      return;
+    }
+    if (session.receivedChunks.size !== session.totalChunks) {
+      res.status(400).json({
+        error: `Upload incomplete (${session.receivedChunks.size}/${session.totalChunks} parts received).`,
+      });
+      return;
+    }
+
+    const filename = `${crypto.randomUUID()}.${session.ext}`;
+    const targetPath = path.resolve(MEDIA_DIR, filename);
+    if (!targetPath.startsWith(MEDIA_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload destination.' });
+      return;
+    }
+
+    try {
+      const st = await fs.promises.stat(session.partPath);
+      if (st.size !== session.totalSize) {
+        res.status(400).json({ error: 'Uploaded video size did not match. Please try again.' });
+        return;
+      }
+      await fs.promises.rename(session.partPath, targetPath);
+      pendingVideoUploads.delete(uploadId);
+      res.json({
+        url: `/api/together/media/${filename}`,
+        mediaId: filename,
+        size: st.size,
+      });
+    } catch {
+      pendingVideoUploads.delete(uploadId);
+      fs.unlink(session.partPath, () => undefined);
+      res.status(500).json({ error: 'Could not finalize uploaded video.' });
+    }
+  });
+
+  // Upload local video for synchronized streaming to all friends in a watch room (legacy single-shot fallback)
   app.post(
     '/api/together/upload',
     requireAuth,
     express.raw({
-      type: ['video/mp4', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-matroska', 'video/mkv', 'application/octet-stream'],
+      type: ['video/mp4', 'video/x-m4v', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-matroska', 'video/mkv', 'application/octet-stream'],
       limit: '80mb',
     }),
     (req: AuthenticatedRequest, res) => {
-      const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-      const rawName = String(req.headers['x-file-name'] || '').toLowerCase();
-      let rawExt = ALLOWED_VIDEO_MIMES[contentType] || null;
-      if (!rawExt && contentType === 'application/octet-stream') {
-        const extMatch = rawName.match(/\.(mp4|webm|ogg|mov|mkv)$/);
-        rawExt = extMatch ? extMatch[1] : null;
-      }
+      const contentType = String(req.headers['content-type'] || '');
+      const rawName = String(req.headers['x-file-name'] || '');
+      const rawExt = resolveVideoExt(contentType, rawName);
       if (!rawExt) {
         res.status(400).json({ error: 'Unsupported video format. Please upload MP4, WebM, OGG, MOV, or MKV.' });
         return;
@@ -2101,6 +2852,16 @@ async function startServer() {
       });
     },
   );
+
+  // Return JSON errors (including 413 PayloadTooLargeError) for API routes instead of HTML pages
+  app.use('/api/together/upload', (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const errObj = err as { type?: string; status?: number };
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({ error: 'Video chunk or file is too large. Please try a smaller video (up to 200 MB).' });
+      return;
+    }
+    next(err);
+  });
 
   // HTTP Range-capable video streaming so all friends can seek smoothly
   app.get('/api/together/media/:filename', (req, res) => {
@@ -5439,6 +6200,200 @@ async function startServer() {
   );
 
   // Serve chat attachment safely: inline preview only for safe raster/video/audio, forced attachment download for all other files
+  // ==================== EMAIL OTP & UNIFIED USERNAME/GOOGLE AUTH ====================
+  app.post('/api/auth/otp/send', async (req, res) => {
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const rawUsername = typeof req.body?.username === 'string' ? normalizeHandle(req.body.username) : '';
+
+    if (!isValidRealEmail(rawEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (rawUsername && !/^[a-z0-9_.]{3,24}$/.test(rawUsername)) {
+      res.status(400).json({ error: 'Username must be 3–24 characters using lowercase letters, numbers, _ or .' });
+      return;
+    }
+    if (!isEmailOtpConfigured()) {
+      res.status(503).json({
+        code: 'EMAIL_OTP_NOT_CONFIGURED',
+        error:
+          'Email OTP delivery is not configured yet. Add RESEND_API_KEY or SMTP_USER + SMTP_PASS in Settings → Secrets, then republish.',
+      });
+      return;
+    }
+
+    const ip = getClientIp(req);
+    if (!checkRateBucket(otpIpTimestamps, ip, 12, OTP_RATE_WINDOW_MS)) {
+      res.status(429).json({ error: 'Too many code requests. Please wait a few minutes and try again.' });
+      return;
+    }
+
+    const now = Date.now();
+    const existing = pendingEmailOtps.get(rawEmail);
+    if (existing && now - existing.lastSentAt < OTP_RESEND_COOLDOWN_MS) {
+      const waitSec = Math.ceil((OTP_RESEND_COOLDOWN_MS - (now - existing.lastSentAt)) / 1000);
+      res.status(429).json({ error: `Please wait ${waitSec}s before requesting a new code.`, waitSec });
+      return;
+    }
+    const recentSends = (existing?.sendTimestamps || []).filter((t) => now - t < OTP_RATE_WINDOW_MS);
+    if (recentSends.length >= 5) {
+      res.status(429).json({ error: 'Too many codes sent to this email. Please try again in 15 minutes.' });
+      return;
+    }
+
+    if (rawUsername && (await isUsernameTakenOnFirestore(rawUsername))) {
+      res.status(409).json({ error: `@${rawUsername} is already taken. Try a different username.` });
+      return;
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    try {
+      await sendVerificationOtpEmail(rawEmail, code);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'EMAIL_OTP_NOT_CONFIGURED') {
+        res.status(503).json({
+          code: 'EMAIL_OTP_NOT_CONFIGURED',
+          error:
+            'Email OTP delivery is not configured yet. Add RESEND_API_KEY or SMTP_USER + SMTP_PASS in Settings → Secrets, then republish.',
+        });
+        return;
+      }
+      console.error('[Rocket Auth OTP] Failed to send email:', msg);
+      res.status(502).json({ error: msg || 'Could not send verification email. Please check your email address and try again.' });
+      return;
+    }
+
+    recentSends.push(now);
+    pendingEmailOtps.set(rawEmail, {
+      email: rawEmail,
+      codeHash: hashOtpCode(rawEmail, code),
+      expiresAt: now + OTP_TTL_MS,
+      attempts: 0,
+      lastSentAt: now,
+      sendTimestamps: recentSends,
+    });
+
+    res.json({ ok: true, resendCooldownSec: Math.round(OTP_RESEND_COOLDOWN_MS / 1000) });
+  });
+
+  app.post('/api/auth/otp/verify', (req, res) => {
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const rawCode = typeof req.body?.code === 'string' ? req.body.code.replace(/\D/g, '').slice(0, 6) : '';
+
+    if (!isValidRealEmail(rawEmail) || rawCode.length !== 6) {
+      res.status(400).json({ error: 'Enter the 6-digit verification code sent to your email.' });
+      return;
+    }
+
+    const record = pendingEmailOtps.get(rawEmail);
+    if (!record) {
+      res.status(400).json({ error: 'No active code found for this email. Tap Resend code to get a new one.' });
+      return;
+    }
+    if (Date.now() > record.expiresAt) {
+      pendingEmailOtps.delete(rawEmail);
+      res.status(400).json({ error: 'That code expired. Tap Resend code to get a fresh one.' });
+      return;
+    }
+    if (record.attempts >= OTP_MAX_ATTEMPTS) {
+      pendingEmailOtps.delete(rawEmail);
+      res.status(429).json({ error: 'Too many wrong attempts. Tap Resend code to request a new code.' });
+      return;
+    }
+
+    record.attempts += 1;
+    const expectedHash = hashOtpCode(rawEmail, rawCode);
+    if (!safeHexEqual(record.codeHash, expectedHash)) {
+      const remaining = Math.max(0, OTP_MAX_ATTEMPTS - record.attempts);
+      if (remaining === 0) pendingEmailOtps.delete(rawEmail);
+      res.status(400).json({
+        error:
+          remaining > 0
+            ? `Incorrect code. ${remaining} ${remaining === 1 ? 'attempt' : 'attempts'} left.`
+            : 'Too many wrong attempts. Tap Resend code to request a new code.',
+      });
+      return;
+    }
+
+    // Single-use OTP: consume immediately
+    pendingEmailOtps.delete(rawEmail);
+    const emailVerifyToken = signEmailVerifyToken(rawEmail);
+    res.json({ ok: true, emailVerifyToken });
+  });
+
+  app.post('/api/auth/register-username', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    const email = (req.authUser?.email || '').trim().toLowerCase();
+    const usernameLower = normalizeHandle(typeof req.body?.username === 'string' ? req.body.username : '');
+    const previousUsernameLower = normalizeHandle(
+      typeof req.body?.previousUsername === 'string' ? req.body.previousUsername : '',
+    );
+    const emailVerifyToken = typeof req.body?.emailVerifyToken === 'string' ? req.body.emailVerifyToken : '';
+
+    if (!uid || !email || !isValidRealEmail(email)) {
+      res.status(400).json({ error: 'A real signed-in email is required.' });
+      return;
+    }
+    if (!/^[a-z0-9_.]{3,24}$/.test(usernameLower)) {
+      res.status(400).json({ error: 'Invalid username format.' });
+      return;
+    }
+
+    const existing = await lookupAuthIndex(usernameLower);
+    if (existing && existing.uid !== uid) {
+      res.status(409).json({ error: `@${usernameLower} is already linked to another account.` });
+      return;
+    }
+
+    await persistAuthIndexEntry(
+      { uid, email, usernameLower, updatedAt: Date.now() },
+      previousUsernameLower || undefined,
+    );
+
+    let emailVerified = false;
+    if (emailVerifyToken && verifyEmailVerifyToken(emailVerifyToken, email)) {
+      await markFirebaseEmailVerified(uid);
+      emailVerified = true;
+    }
+
+    res.json({ ok: true, emailVerified });
+  });
+
+  app.post('/api/auth/signin-username', async (req, res) => {
+    const usernameLower = normalizeHandle(typeof req.body?.username === 'string' ? req.body.username : '');
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!/^[a-z0-9_.]{3,24}$/.test(usernameLower) || !password) {
+      res.status(400).json({ error: 'Enter both your username and password.' });
+      return;
+    }
+
+    const ip = getClientIp(req);
+    if (
+      !checkRateBucket(signinRateBuckets, `ip:${ip}`, 20, SIGNIN_RATE_WINDOW_MS) ||
+      !checkRateBucket(signinRateBuckets, `u:${usernameLower}`, 10, SIGNIN_RATE_WINDOW_MS)
+    ) {
+      res.status(429).json({ error: 'Too many sign-in attempts. Please wait a few minutes and try again.' });
+      return;
+    }
+
+    const entry = await lookupAuthIndex(usernameLower);
+    if (entry?.email && (await verifyFirebasePassword(entry.email, password))) {
+      res.json({ ok: true, email: entry.email });
+      return;
+    }
+
+    // Legacy fallback for pre-email accounts created as <username>@users.rocket.app
+    const legacyEmail = `${usernameLower}@users.rocket.app`;
+    if (await verifyFirebasePassword(legacyEmail, password)) {
+      res.json({ ok: true, email: legacyEmail });
+      return;
+    }
+
+    res.status(401).json({ error: 'Invalid username or password. Double-check your details or sign in with Google.' });
+  });
+
   // Push notification registration & message alert relay
   app.get('/api/push/status', requireAuth, async (req: AuthenticatedRequest, res) => {
     const uid = req.authUser?.uid || '';
@@ -5536,10 +6491,17 @@ async function startServer() {
       return;
     }
 
-    // Only skip recipients that are actively in the foreground right now
+    // Only skip recipients that are actively viewing this exact chat in the foreground right now.
+    // Recipients on Home/Together/Profile/other chats still receive the push (handled cleanly in-app
+    // without duplicate shade banners when foreground, or as a heads-up notification when closed/locked).
     const pushTargets = recipientIds.filter(
       (targetUid: string) =>
-        !getAuthenticatedClientsByUid(targetUid).some((c) => isClientActivelyForeground(c)),
+        !getAuthenticatedClientsByUid(targetUid).some(
+          (c) =>
+            isClientActivelyForeground(c) &&
+            c.activeChatId === chatId &&
+            c.activeChatIsGroup === isGroup,
+        ),
     );
     if (pushTargets.length === 0 || !FCM_ACCOUNT) {
       res.json({ ok: true, sent: 0, enabled: Boolean(FCM_ACCOUNT) });
@@ -5565,6 +6527,8 @@ async function startServer() {
           isGroup: isGroup ? '1' : '0',
           senderUid: uid,
           senderName,
+          chatTitle,
+          preview,
         },
       });
     }
@@ -5576,6 +6540,7 @@ async function startServer() {
         tag: `chat_${chatId}`,
         priority: 'HIGH',
         ttlSec: 86_400,
+        isPrivate: true,
         data: {
           type: 'chat',
           chatId,
@@ -5951,6 +6916,8 @@ export class ErrorOverlay {}
       isAlive: true,
       isForeground: true,
       lastForegroundPingAt: Date.now(),
+      activeChatId: null,
+      activeChatIsGroup: false,
     };
     clients.set(socketId, client);
 
@@ -5962,9 +6929,8 @@ export class ErrorOverlay {}
 
     ws.on('pong', () => {
       client.isAlive = true;
-      if (client.isForeground) {
-        client.lastForegroundPingAt = Date.now();
-      }
+      // Do NOT refresh lastForegroundPingAt on low-level WS pongs: backgrounded/locked
+      // Android WebViews keep answering pings, which previously caused closed-app FCM drops.
     });
 
     ws.on('message', async (raw) => {
@@ -6054,6 +7020,18 @@ export class ErrorOverlay {}
       if (type === 'app:visibility') {
         client.isForeground = Boolean(data.visible);
         client.lastForegroundPingAt = client.isForeground ? Date.now() : 0;
+        if (client.isForeground) {
+          if (typeof data.activeChatId === 'string' && data.activeChatId.trim()) {
+            client.activeChatId = data.activeChatId.trim().slice(0, 180);
+            client.activeChatIsGroup = Boolean(data.activeChatIsGroup);
+          } else if ('activeChatId' in data) {
+            client.activeChatId = null;
+            client.activeChatIsGroup = false;
+          }
+        } else {
+          client.activeChatId = null;
+          client.activeChatIsGroup = false;
+        }
         return;
       }
 
@@ -6606,19 +7584,70 @@ export class ErrorOverlay {}
         const room = rooms.get(roomId);
         if (!room || !room.participants.some((p) => p.socketId === client.socketId)) return;
 
+        let replyTo: LiveChatReplyPreview | null = null;
+        if (data.replyTo && typeof data.replyTo === 'object') {
+          const rawId = typeof (data.replyTo as { messageId?: unknown }).messageId === 'string'
+            ? (data.replyTo as { messageId: string }).messageId
+            : '';
+          const target = rawId ? room.messages.find((m) => m.id === rawId && m.type === 'text') : undefined;
+          if (target) {
+            replyTo = {
+              messageId: target.id,
+              senderUid: target.senderUid,
+              senderName: target.senderName,
+              text: (target.text || '').slice(0, 140),
+            };
+          }
+        }
+
         const now = Date.now();
         room.lastActivityAt = now;
+        setRoomTypingState(roomId, client.uid, client.displayName, client.socketId, false);
         const msg: RoomMessage = {
           id: `msg-${now}-${crypto.randomBytes(3).toString('hex')}`,
           senderUid: client.uid,
           senderName: client.displayName,
           type: 'text',
           text,
+          ...(replyTo ? { replyTo } : {}),
+          reactions: {},
           createdAt: now,
         };
         appendRoomMessage(room, msg);
         schedulePersistRooms();
         broadcastToRoom(roomId, { type: 'room:message', roomId, message: msg });
+        return;
+      }
+
+      if (type === 'room:react_message') {
+        const roomId = typeof data.roomId === 'string' ? data.roomId : client.roomId;
+        const messageId = typeof data.messageId === 'string' ? data.messageId : '';
+        const emoji = typeof data.emoji === 'string' ? data.emoji.trim() : '';
+        if (!roomId || !messageId || !ALLOWED_CHAT_REACTIONS.has(emoji)) return;
+        const room = rooms.get(roomId);
+        if (!room || !room.participants.some((p) => p.socketId === client.socketId)) return;
+        const target = room.messages.find((m) => m.id === messageId && m.type === 'text');
+        if (!target) return;
+
+        const nextReactions: Record<string, string> = { ...(target.reactions || {}) };
+        if (nextReactions[client.uid] === emoji) {
+          delete nextReactions[client.uid];
+        } else {
+          nextReactions[client.uid] = emoji;
+        }
+        target.reactions = nextReactions;
+        room.lastActivityAt = Date.now();
+        schedulePersistRooms();
+        broadcastToRoom(roomId, { type: 'room:message_updated', roomId, message: target });
+        return;
+      }
+
+      if (type === 'room:typing') {
+        const roomId = typeof data.roomId === 'string' ? data.roomId : client.roomId;
+        if (!roomId) return;
+        const room = rooms.get(roomId);
+        if (!room || !room.participants.some((p) => p.socketId === client.socketId)) return;
+        setRoomTypingState(roomId, client.uid, client.displayName, client.socketId, Boolean(data.isTyping));
         return;
       }
 
@@ -7117,16 +8146,73 @@ export class ErrorOverlay {}
         const game = games.get(gameId);
         if (!game) return;
         if (!game.players.some((p) => p.socketId === client.socketId)) return;
-        game.lastActivityAt = Date.now();
+
+        let replyTo: LiveChatReplyPreview | null = null;
+        if (data.replyTo && typeof data.replyTo === 'object') {
+          const rawId = typeof (data.replyTo as { messageId?: unknown }).messageId === 'string'
+            ? (data.replyTo as { messageId: string }).messageId
+            : '';
+          const target = rawId ? game.messages.find((m) => m.id === rawId && m.type === 'text') : undefined;
+          if (target) {
+            replyTo = {
+              messageId: target.id,
+              senderUid: target.senderUid,
+              senderName: target.senderName,
+              text: (target.text || '').slice(0, 140),
+            };
+          }
+        }
+
+        const now = Date.now();
+        game.lastActivityAt = now;
+        setGameTypingState(gameId, client.uid, client.displayName, client.socketId, false);
         appendGameMessage(game, {
-          id: `gmsg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          id: `gmsg-${now}-${crypto.randomBytes(3).toString('hex')}`,
           senderUid: client.uid,
           senderName: client.displayName,
           type: 'text',
           text,
-          createdAt: Date.now(),
+          ...(replyTo ? { replyTo } : {}),
+          reactions: {},
+          createdAt: now,
         });
         broadcastGameState(gameId);
+        return;
+      }
+
+      if (type === 'game:react_message') {
+        const gameId = typeof data.gameId === 'string' ? data.gameId : client.gameId;
+        const messageId = typeof data.messageId === 'string' ? data.messageId : '';
+        const emoji = typeof data.emoji === 'string' ? data.emoji.trim() : '';
+        if (!gameId || !messageId || !ALLOWED_CHAT_REACTIONS.has(emoji)) return;
+        const game = games.get(gameId);
+        if (!game || !game.players.some((p) => p.socketId === client.socketId)) return;
+        const target = game.messages.find((m) => m.id === messageId && m.type === 'text');
+        if (!target) return;
+
+        const nextReactions: Record<string, string> = { ...(target.reactions || {}) };
+        if (nextReactions[client.uid] === emoji) {
+          delete nextReactions[client.uid];
+        } else {
+          nextReactions[client.uid] = emoji;
+        }
+        target.reactions = nextReactions;
+        game.lastActivityAt = Date.now();
+        for (const p of game.players) {
+          const c = clients.get(p.socketId);
+          if (c && c.authenticated) {
+            sendJson(c.ws, { type: 'game:message_updated', gameId, message: target });
+          }
+        }
+        return;
+      }
+
+      if (type === 'game:typing') {
+        const gameId = typeof data.gameId === 'string' ? data.gameId : client.gameId;
+        if (!gameId) return;
+        const game = games.get(gameId);
+        if (!game || !game.players.some((p) => p.socketId === client.socketId)) return;
+        setGameTypingState(gameId, client.uid, client.displayName, client.socketId, Boolean(data.isTyping));
         return;
       }
 

@@ -14,6 +14,7 @@ import { UserProfileScreen } from './screens/UserProfileScreen';
 import { AuthScreen } from './screens/AuthScreen';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { CallOverlay } from './components/CallOverlay';
+import { MessageNotificationBanner } from './components/MessageNotificationBanner';
 import { OfflineIndicator } from './components/PWAUI';
 import { RocketBrand } from './components/ui';
 
@@ -23,7 +24,10 @@ function RocketShell() {
     currentUser,
     signedIn,
     toastMessage,
+    messageNotification,
     showToast,
+    triggerMessageNotification,
+    dismissMessageNotification,
     incomingRequestIds,
     totalUnreadChats,
     openOrCreateConversation,
@@ -58,13 +62,21 @@ function RocketShell() {
   const backHandlerImplRef = useRef<() => boolean>(() => false);
 
   useEffect(() => {
+    const openChatFromNotification = ({ chatId, isGroup }: { chatId: string; isGroup: boolean }) => {
+      const exitFs = (window as unknown as { __rocketExitPlayerFullscreen?: () => boolean })
+        .__rocketExitPlayerFullscreen;
+      if (typeof exitFs === 'function') exitFs();
+      dismissMessageNotification();
+      setShowFriends(false);
+      setViewingUserUid(null);
+      setPendingChat({ id: chatId, isGroup });
+      setActiveTab('chats');
+    };
     setPushHandlers({
       getActiveChat: () => activeChatRef.current,
-      onOpenChat: ({ chatId, isGroup }) => {
-        setShowFriends(false);
-        setViewingUserUid(null);
-        setPendingChat({ id: chatId, isGroup });
-        setActiveTab('chats');
+      onOpenChat: openChatFromNotification,
+      onIncomingMessagePush: (payload) => {
+        triggerMessageNotification(payload);
       },
       onOpenIncomingCall: (payload) => {
         openIncomingCallFromPush(payload);
@@ -74,7 +86,7 @@ function RocketShell() {
       },
     });
     return () => setPushHandlers(null);
-  }, [openIncomingCallFromPush, showToast]);
+  }, [dismissMessageNotification, openIncomingCallFromPush, showToast, triggerMessageNotification]);
 
   useEffect(() => {
     if (!signedIn || !currentUser.uid) return;
@@ -364,8 +376,27 @@ function RocketShell() {
           />
         )}
 
+        {/* Interactive In-App Message Notification Banner */}
+        {messageNotification ? (
+          <MessageNotificationBanner
+            notification={messageNotification}
+            onOpen={(n) => {
+              const exitFs = (
+                window as unknown as { __rocketExitPlayerFullscreen?: () => boolean }
+              ).__rocketExitPlayerFullscreen;
+              if (typeof exitFs === 'function') exitFs();
+              dismissMessageNotification();
+              setShowFriends(false);
+              setViewingUserUid(null);
+              setPendingChat({ id: n.chatId, isGroup: n.isGroup });
+              setActiveTab('chats');
+            }}
+            onDismiss={dismissMessageNotification}
+          />
+        ) : null}
+
         {/* Toast Notification */}
-        {toastMessage ? (
+        {toastMessage && !messageNotification ? (
           <div
             className="fixed left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-full text-xs font-bold text-white shadow-xl border border-white/15 bg-[#182033]"
             style={{ top: 'calc(1rem + env(safe-area-inset-top, 0px))' }}

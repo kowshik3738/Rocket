@@ -25,6 +25,7 @@ import {
   Tv,
   UserPlus,
   Users,
+  X,
   Youtube,
 } from 'lucide-react';
 import {
@@ -46,6 +47,7 @@ import {
   GAME_CONFIG,
   GameType,
   isValidSafeUrl,
+  LiveChatReplyPreview,
   normalizeSafeUrl,
   TOGETHER_QUICK_PICKS,
   WATCH_SOURCE_CONFIG,
@@ -58,6 +60,7 @@ import {
   TicTacToeBoard,
   WordGuessBoard,
 } from '../components/GameBoards';
+import { LiveChatBubble, LiveTypingIndicator } from '../components/LiveChatBubble';
 import { canCaptureScreen } from '../native-screen-share';
 import { TogetherPlayer } from '../components/TogetherPlayer';
 import { ModalShell, RocketAvatar } from '../components/ui';
@@ -118,6 +121,9 @@ export function TogetherScreen() {
     playQueueItem,
     removeQueueItem,
     sendRoomChat,
+    reactToRoomMessage,
+    setRoomTyping,
+    roomTypingUsers,
     sendRoomReaction,
     inviteFriendsToRoom,
     startScreenShare,
@@ -133,6 +139,9 @@ export function TogetherScreen() {
     sendGameMove,
     requestRematch,
     sendGameChat,
+    reactToGameMessage,
+    setGameTyping,
+    gameTypingUsers,
     inviteFriendsToGame,
   } = useTogether();
 
@@ -149,14 +158,27 @@ export function TogetherScreen() {
 
   // Active Game Room State
   const [gameChatInput, setGameChatInput] = useState('');
+  const [gameReplyTo, setGameReplyTo] = useState<LiveChatReplyPreview | null>(null);
+  const [gameReactionPickerId, setGameReactionPickerId] = useState<string | null>(null);
+  const [gameHighlightedMsgId, setGameHighlightedMsgId] = useState<string | null>(null);
   const [gameInviteModalOpen, setGameInviteModalOpen] = useState(false);
   const [inGameInviteSelection, setInGameInviteSelection] = useState<string[]>([]);
   const [deleteConfirmGame, setDeleteConfirmGame] = useState<{ id: string; title: string } | null>(null);
   const gameChatEndRef = useRef<HTMLDivElement>(null);
+  const gameChatInputRef = useRef<HTMLInputElement>(null);
+  const gameTypingTimerRef = useRef<number | null>(null);
+  const gameLastTypingSentRef = useRef<number>(0);
 
   useEffect(() => {
     gameChatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeGame?.messages.length]);
+  }, [activeGame?.messages.length, gameTypingUsers.length]);
+
+  useEffect(() => {
+    if (!activeGame) {
+      setGameReplyTo(null);
+      setGameReactionPickerId(null);
+    }
+  }, [activeGame?.id]);
 
   const openCreateGameModal = (type: GameType) => {
     setSelectedGameType(type);
@@ -215,6 +237,9 @@ export function TogetherScreen() {
   // Inside-room tabs & modals
   const [roomPanel, setRoomPanel] = useState<'chat' | 'queue' | 'switch'>('chat');
   const [chatInput, setChatInput] = useState('');
+  const [roomReplyTo, setRoomReplyTo] = useState<LiveChatReplyPreview | null>(null);
+  const [roomReactionPickerId, setRoomReactionPickerId] = useState<string | null>(null);
+  const [roomHighlightedMsgId, setRoomHighlightedMsgId] = useState<string | null>(null);
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
   const [inviteSelection, setInviteSelection] = useState<string[]>([]);
   const [queueUrl, setQueueUrl] = useState('');
@@ -225,10 +250,45 @@ export function TogetherScreen() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const switchFileRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const roomChatInputRef = useRef<HTMLInputElement>(null);
+  const roomTypingTimerRef = useRef<number | null>(null);
+  const roomLastTypingSentRef = useRef<number>(0);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeRoom?.messages.length]);
+  }, [activeRoom?.messages.length, roomTypingUsers.length]);
+
+  useEffect(() => {
+    if (!activeRoom) {
+      setRoomReplyTo(null);
+      setRoomReactionPickerId(null);
+    }
+  }, [activeRoom?.id]);
+
+  const jumpToLiveMessage = (messageId: string, scope: 'room' | 'game') => {
+    const el = document.querySelector(`[data-live-msg-id="${CSS.escape(messageId)}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    if (scope === 'room') {
+      setRoomHighlightedMsgId(messageId);
+      window.setTimeout(() => {
+        setRoomHighlightedMsgId((prev) => (prev === messageId ? null : prev));
+      }, 1500);
+    } else {
+      setGameHighlightedMsgId(messageId);
+      window.setTimeout(() => {
+        setGameHighlightedMsgId((prev) => (prev === messageId ? null : prev));
+      }, 1500);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (roomTypingTimerRef.current !== null) window.clearTimeout(roomTypingTimerRef.current);
+      if (gameTypingTimerRef.current !== null) window.clearTimeout(gameTypingTimerRef.current);
+    };
+  }, []);
 
   const openCreateModal = (source: WatchSourceType) => {
     const conf = WATCH_SOURCE_CONFIG[source];
@@ -319,13 +379,11 @@ export function TogetherScreen() {
 
   const handleCopyInvite = () => {
     if (!activeRoom) return;
-    const url = `${window.location.origin}${window.location.pathname}?room=${activeRoom.code}`;
-    const text = `Join my Rocket Watch Party "${activeRoom.title}" (Code: ${activeRoom.code}) — ${url}`;
+    const text = `Join my Watch Party "${activeRoom.title}" in Rocket Together! Room Code: ${activeRoom.code}`;
     if (navigator.clipboard) {
-      void navigator.clipboard.writeText(url).catch(() => undefined);
+      void navigator.clipboard.writeText(text).catch(() => undefined);
     }
-    showToast(`Invite link copied! Code: ${activeRoom.code}`);
-    void text;
+    showToast(`Invite code copied: ${activeRoom.code}`);
   };
 
   const inferSourceFromUrl = (rawUrl: string): WatchSourceType | null => {
@@ -345,8 +403,39 @@ export function TogetherScreen() {
     const handleSendChat = (e: React.FormEvent) => {
       e.preventDefault();
       if (!chatInput.trim()) return;
-      sendRoomChat(chatInput);
+      if (roomTypingTimerRef.current !== null) {
+        window.clearTimeout(roomTypingTimerRef.current);
+        roomTypingTimerRef.current = null;
+      }
+      setRoomTyping(false);
+      roomLastTypingSentRef.current = 0;
+      sendRoomChat(chatInput, roomReplyTo);
       setChatInput('');
+      setRoomReplyTo(null);
+    };
+
+    const handleRoomChatInputChange = (nextVal: string) => {
+      const val = nextVal.slice(0, 500);
+      setChatInput(val);
+      if (roomTypingTimerRef.current !== null) {
+        window.clearTimeout(roomTypingTimerRef.current);
+        roomTypingTimerRef.current = null;
+      }
+      if (!val.trim()) {
+        setRoomTyping(false);
+        roomLastTypingSentRef.current = 0;
+        return;
+      }
+      const now = Date.now();
+      if (now - roomLastTypingSentRef.current > 2400) {
+        roomLastTypingSentRef.current = now;
+        setRoomTyping(true);
+      }
+      roomTypingTimerRef.current = window.setTimeout(() => {
+        setRoomTyping(false);
+        roomLastTypingSentRef.current = 0;
+        roomTypingTimerRef.current = null;
+      }, 2800);
     };
 
     const handleAddQueue = (e: React.FormEvent) => {
@@ -642,31 +731,35 @@ export function TogetherScreen() {
                       <span>reacted {m.reaction}</span>
                     </div>
                   ) : (
-                    <div className="flex items-start gap-2">
-                      <RocketAvatar uid={m.senderUid} name={m.senderName} size={26} />
-                      <div
-                        className="rounded-2xl px-3 py-1.5 text-sm"
-                        style={{
-                          backgroundColor: 'var(--rk-surface-secondary)',
-                          color: 'var(--rk-text)',
-                        }}
-                      >
-                        <span
-                          className="font-bold text-xs mr-1.5"
-                          style={{ color: 'var(--rk-accent)' }}
-                        >
-                          {m.senderName.split(' ')[0]}
-                        </span>
-                        <span>{m.text}</span>
-                      </div>
-                    </div>
+                    <LiveChatBubble
+                      id={m.id}
+                      senderUid={m.senderUid}
+                      senderName={m.senderName}
+                      text={m.text || ''}
+                      replyTo={m.replyTo}
+                      reactions={m.reactions}
+                      currentUserUid={currentUser.uid}
+                      isMe={m.senderUid === currentUser.uid}
+                      highlighted={roomHighlightedMsgId === m.id}
+                      pickerOpen={roomReactionPickerId === m.id}
+                      onTogglePicker={() =>
+                        setRoomReactionPickerId((prev) => (prev === m.id ? null : m.id))
+                      }
+                      onReply={(reply) => {
+                        setRoomReplyTo(reply);
+                        roomChatInputRef.current?.focus();
+                      }}
+                      onReact={(messageId, emoji) => reactToRoomMessage(messageId, emoji)}
+                      onJumpToReply={(messageId) => jumpToLiveMessage(messageId, 'room')}
+                    />
                   )}
                 </div>
               ))}
+              <LiveTypingIndicator users={roomTypingUsers} />
               <div ref={chatEndRef} />
             </div>
 
-            {/* Quick Reactions + Chat Input */}
+            {/* Quick Reactions + Reply Preview + Chat Input */}
             <div
               className="px-3 pt-2 border-t space-y-2 shrink-0"
               style={{
@@ -689,11 +782,40 @@ export function TogetherScreen() {
                 ))}
               </div>
 
+              {roomReplyTo ? (
+                <div
+                  className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl border-l-2"
+                  style={{
+                    backgroundColor: 'var(--rk-surface-secondary)',
+                    borderColor: 'var(--rk-accent)',
+                  }}
+                >
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold" style={{ color: 'var(--rk-accent)' }}>
+                      Replying to {roomReplyTo.senderName.split(' ')[0]}
+                    </div>
+                    <div className="text-xs truncate" style={{ color: 'var(--rk-text-secondary)' }}>
+                      {roomReplyTo.text}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRoomReplyTo(null)}
+                    aria-label="Cancel reply"
+                    className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 cursor-pointer hover:bg-white/10"
+                    style={{ color: 'var(--rk-text-muted)' }}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              ) : null}
+
               <form onSubmit={handleSendChat} className="flex items-center gap-2">
                 <input
+                  ref={roomChatInputRef}
                   type="text"
                   value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value.slice(0, 500))}
+                  onChange={(e) => handleRoomChatInputChange(e.target.value)}
                   placeholder="Chat with everyone watching..."
                   className="flex-1 rounded-full px-4 py-2 text-sm border outline-none"
                   style={{
@@ -1053,18 +1175,49 @@ export function TogetherScreen() {
     const isFinished = activeGame.status === 'finished';
 
     const handleCopyGameInvite = () => {
-      const url = `${window.location.origin}${window.location.pathname}?game=${activeGame.code}`;
+      const text = `I invited you to play ${gConf.name} in Rocket Together! Room Code: ${activeGame.code}`;
       if (navigator.clipboard) {
-        void navigator.clipboard.writeText(url).catch(() => undefined);
+        void navigator.clipboard.writeText(text).catch(() => undefined);
       }
-      showToast(`Game invite link copied! Code: ${activeGame.code}`);
+      showToast(`Invite code copied: ${activeGame.code}`);
     };
 
     const handleSendGameChat = (e: React.FormEvent) => {
       e.preventDefault();
       if (!gameChatInput.trim()) return;
-      sendGameChat(gameChatInput);
+      if (gameTypingTimerRef.current !== null) {
+        window.clearTimeout(gameTypingTimerRef.current);
+        gameTypingTimerRef.current = null;
+      }
+      setGameTyping(false);
+      gameLastTypingSentRef.current = 0;
+      sendGameChat(gameChatInput, gameReplyTo);
       setGameChatInput('');
+      setGameReplyTo(null);
+    };
+
+    const handleGameChatInputChange = (nextVal: string) => {
+      const val = nextVal.slice(0, 300);
+      setGameChatInput(val);
+      if (gameTypingTimerRef.current !== null) {
+        window.clearTimeout(gameTypingTimerRef.current);
+        gameTypingTimerRef.current = null;
+      }
+      if (!val.trim()) {
+        setGameTyping(false);
+        gameLastTypingSentRef.current = 0;
+        return;
+      }
+      const now = Date.now();
+      if (now - gameLastTypingSentRef.current > 2400) {
+        gameLastTypingSentRef.current = now;
+        setGameTyping(true);
+      }
+      gameTypingTimerRef.current = window.setTimeout(() => {
+        setGameTyping(false);
+        gameLastTypingSentRef.current = 0;
+        gameTypingTimerRef.current = null;
+      }, 2800);
     };
 
     return (
@@ -1246,31 +1399,80 @@ export function TogetherScreen() {
             >
               <MessageCircle size={12} /> Match Chat
             </div>
-            <div className="max-h-[160px] overflow-y-auto p-3 space-y-1.5">
+            <div className="max-h-[220px] overflow-y-auto p-3 space-y-2">
               {activeGame.messages.map((m) => (
                 <div key={m.id} className="text-xs">
                   {m.type === 'system' ? (
-                    <span style={{ color: 'var(--rk-text-muted)' }}>
+                    <div className="text-center text-[11px] py-0.5" style={{ color: 'var(--rk-text-muted)' }}>
                       <strong style={{ color: 'var(--rk-text-secondary)' }}>{m.senderName}</strong> {m.text}
-                    </span>
+                    </div>
                   ) : (
-                    <span style={{ color: 'var(--rk-text)' }}>
-                      <strong style={{ color: gConf.accent }}>{m.senderName}:</strong> {m.text}
-                    </span>
+                    <LiveChatBubble
+                      id={m.id}
+                      senderUid={m.senderUid}
+                      senderName={m.senderName}
+                      text={m.text}
+                      replyTo={m.replyTo}
+                      reactions={m.reactions}
+                      currentUserUid={currentUser.uid}
+                      isMe={m.senderUid === currentUser.uid}
+                      accentColor={gConf.accent}
+                      compact
+                      highlighted={gameHighlightedMsgId === m.id}
+                      pickerOpen={gameReactionPickerId === m.id}
+                      onTogglePicker={() =>
+                        setGameReactionPickerId((prev) => (prev === m.id ? null : m.id))
+                      }
+                      onReply={(reply) => {
+                        setGameReplyTo(reply);
+                        gameChatInputRef.current?.focus();
+                      }}
+                      onReact={(messageId, emoji) => reactToGameMessage(messageId, emoji)}
+                      onJumpToReply={(messageId) => jumpToLiveMessage(messageId, 'game')}
+                    />
                   )}
                 </div>
               ))}
+              <LiveTypingIndicator users={gameTypingUsers} accentColor={gConf.accent} />
               <div ref={gameChatEndRef} />
             </div>
+            {gameReplyTo ? (
+              <div
+                className="mx-2 mb-1 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border-l-2"
+                style={{
+                  backgroundColor: 'var(--rk-surface-secondary)',
+                  borderColor: gConf.accent,
+                }}
+              >
+                <div className="min-w-0">
+                  <div className="text-[10px] font-bold" style={{ color: gConf.accent }}>
+                    Replying to {gameReplyTo.senderName.split(' ')[0]}
+                  </div>
+                  <div className="text-[11px] truncate" style={{ color: 'var(--rk-text-secondary)' }}>
+                    {gameReplyTo.text}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGameReplyTo(null)}
+                  aria-label="Cancel reply"
+                  className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 cursor-pointer hover:bg-white/10"
+                  style={{ color: 'var(--rk-text-muted)' }}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ) : null}
             <form
               onSubmit={handleSendGameChat}
               className="flex items-center gap-2 p-2 border-t"
               style={{ borderColor: 'var(--rk-border-subtle)' }}
             >
               <input
+                ref={gameChatInputRef}
                 type="text"
                 value={gameChatInput}
-                onChange={(e) => setGameChatInput(e.target.value)}
+                onChange={(e) => handleGameChatInputChange(e.target.value)}
                 placeholder="Say gg or send a message..."
                 className="flex-1 bg-transparent px-2 text-xs outline-none"
                 style={{ color: 'var(--rk-text)' }}
@@ -1435,6 +1637,23 @@ export function TogetherScreen() {
   }
 
   // ==================== TOGETHER LOBBY ====================
+  const isInvitedToRoom = (r: (typeof rooms)[number]) =>
+    r.hostUid !== currentUser.uid &&
+    Array.isArray(r.invitedUids) &&
+    r.invitedUids.includes(currentUser.uid);
+  const isInvitedToGame = (g: (typeof games)[number]) =>
+    g.hostUid !== currentUser.uid &&
+    Array.isArray(g.invitedUids) &&
+    g.invitedUids.includes(currentUser.uid);
+  const sortedRooms = rooms
+    .slice()
+    .sort((a, b) => Number(isInvitedToRoom(b)) - Number(isInvitedToRoom(a)) || b.createdAt - a.createdAt);
+  const sortedGames = games
+    .slice()
+    .sort((a, b) => Number(isInvitedToGame(b)) - Number(isInvitedToGame(a)) || b.createdAt - a.createdAt);
+  const invitedRoomsCount = sortedRooms.filter(isInvitedToRoom).length;
+  const invitedGamesCount = sortedGames.filter(isInvitedToGame).length;
+
   return (
     <div className="pb-28" style={{ paddingBottom: 'calc(7rem + env(safe-area-inset-bottom, 0px))' }}>
       <header
@@ -1480,6 +1699,14 @@ export function TogetherScreen() {
             }}
           >
             <Film size={14} /> Watch Parties
+            {invitedRoomsCount > 0 ? (
+              <span
+                className="px-1.5 py-0.5 rounded-full text-[10px] font-black text-white"
+                style={{ backgroundColor: 'var(--rk-accent)' }}
+              >
+                {invitedRoomsCount}
+              </span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -1491,7 +1718,14 @@ export function TogetherScreen() {
             }}
           >
             <Gamepad2 size={14} /> Games
-            {games.length > 0 ? (
+            {invitedGamesCount > 0 ? (
+              <span
+                className="px-1.5 py-0.5 rounded-full text-[10px] font-black text-white"
+                style={{ backgroundColor: 'var(--rk-accent)' }}
+              >
+                {invitedGamesCount} invited
+              </span>
+            ) : games.length > 0 ? (
               <span
                 className="px-1.5 py-0.5 rounded-full text-[10px] font-black text-white"
                 style={{ backgroundColor: '#10B981' }}
@@ -1614,20 +1848,21 @@ export function TogetherScreen() {
             </div>
           ) : (
             <div className="space-y-3">
-              {rooms.map((room) => {
+              {sortedRooms.map((room) => {
                 const conf = WATCH_SOURCE_CONFIG[room.sourceType] || WATCH_SOURCE_CONFIG.youtube;
                 const isHost = room.hostUid === currentUser.uid;
+                const isInvited = isInvitedToRoom(room);
                 return (
                   <div
                     key={room.id}
                     className="rounded-2xl border p-4 space-y-3"
                     style={{
                       backgroundColor: 'var(--rk-surface)',
-                      borderColor: 'var(--rk-border-subtle)',
+                      borderColor: isInvited ? 'rgba(112, 82, 255, 0.55)' : 'var(--rk-border-subtle)',
                     }}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span
                           className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold"
                           style={{
@@ -1647,6 +1882,14 @@ export function TogetherScreen() {
                         >
                           {room.code}
                         </span>
+                        {isInvited ? (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold text-white"
+                            style={{ backgroundColor: 'var(--rk-accent)' }}
+                          >
+                            <UserPlus size={10} /> Invited
+                          </span>
+                        ) : null}
                       </div>
 
                       <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold text-[#10B981]">
@@ -1668,8 +1911,17 @@ export function TogetherScreen() {
                       <div className="flex items-center gap-2.5">
                         <RocketAvatar uid={room.hostUid} name={room.hostName} size={32} />
                         <div className="text-xs">
-                          <div style={{ color: 'var(--rk-text-secondary)' }}>
-                            {isHost ? 'Hosted by You' : `Hosted by ${room.hostName}`}
+                          <div
+                            style={{
+                              color: isInvited ? 'var(--rk-accent)' : 'var(--rk-text-secondary)',
+                              fontWeight: isInvited ? 700 : 400,
+                            }}
+                          >
+                            {isHost
+                              ? 'Hosted by You'
+                              : isInvited
+                                ? `Invited by ${room.hostName}`
+                                : `Hosted by ${room.hostName}`}
                           </div>
                           <div style={{ color: 'var(--rk-text-muted)' }}>
                             {room.participantCount === 0
@@ -1835,9 +2087,10 @@ export function TogetherScreen() {
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {games.map((g) => {
+                  {sortedGames.map((g) => {
                     const gConf = GAME_CONFIG[g.gameType];
                     const isHost = g.hostUid === currentUser.uid;
+                    const isInvited = isInvitedToGame(g);
                     const isFull = g.seatedCount >= 2;
                     const spectators = Math.max(0, g.playerCount - g.seatedCount);
                     const statusColor =
@@ -1859,11 +2112,11 @@ export function TogetherScreen() {
                         className="rounded-2xl border p-4 space-y-3"
                         style={{
                           backgroundColor: 'var(--rk-surface)',
-                          borderColor: 'var(--rk-border-subtle)',
+                          borderColor: isInvited ? 'rgba(112, 82, 255, 0.55)' : 'var(--rk-border-subtle)',
                         }}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span
                               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold"
                               style={{
@@ -1883,6 +2136,14 @@ export function TogetherScreen() {
                             >
                               {g.code}
                             </span>
+                            {isInvited ? (
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold text-white"
+                                style={{ backgroundColor: 'var(--rk-accent)' }}
+                              >
+                                <UserPlus size={10} /> Invited
+                              </span>
+                            ) : null}
                           </div>
 
                           <span
@@ -1922,8 +2183,17 @@ export function TogetherScreen() {
                           <div className="flex items-center gap-2.5">
                             <RocketAvatar uid={g.hostUid} name={g.hostName} size={32} />
                             <div className="text-xs">
-                              <div style={{ color: 'var(--rk-text-secondary)' }}>
-                                {isHost ? 'Created by You' : `Host: ${g.hostName}`}
+                              <div
+                                style={{
+                                  color: isInvited ? 'var(--rk-accent)' : 'var(--rk-text-secondary)',
+                                  fontWeight: isInvited ? 700 : 400,
+                                }}
+                              >
+                                {isHost
+                                  ? 'Created by You'
+                                  : isInvited
+                                    ? `Invited by ${g.hostName}`
+                                    : `Host: ${g.hostName}`}
                               </div>
                               <div style={{ color: 'var(--rk-text-muted)' }}>
                                 {g.seatedCount}/2 players{spectators > 0 ? ` · ${spectators} watching` : ''}
@@ -2052,7 +2322,7 @@ export function TogetherScreen() {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="video/mp4,video/webm,video/ogg,video/quicktime,video/x-matroska,.mkv"
+                accept="video/*,.mkv"
                 onChange={(e) => {
                   const file = e.target.files?.[0] || null;
                   setLocalFile(file);
@@ -2065,7 +2335,10 @@ export function TogetherScreen() {
               />
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => {
+                  if (fileInputRef.current) fileInputRef.current.value = '';
+                  fileInputRef.current?.click();
+                }}
                 className="w-full flex items-center gap-2.5 rounded-xl px-3.5 py-3 text-sm border cursor-pointer"
                 style={{
                   backgroundColor: 'var(--rk-surface-secondary)',
@@ -2077,7 +2350,7 @@ export function TogetherScreen() {
                 <span className="truncate">
                   {localFile
                     ? `${localFile.name} (${(localFile.size / (1024 * 1024)).toFixed(1)} MB)`
-                    : 'Choose MP4 / MKV / WebM / MOV video (up to 80MB)'}
+                    : 'Choose MP4 / MKV / WebM / MOV video (up to 200MB)'}
                 </span>
               </button>
               {uploadProgress !== null ? (
