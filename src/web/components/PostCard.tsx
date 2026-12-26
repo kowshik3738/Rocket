@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Bookmark, Heart, MessageCircle, Send, Trash2 } from 'lucide-react';
 import { resolveMediaUrl } from '../config';
 import { useRocket } from '../store';
-import { formatRelativeTime, Post } from '../types';
+import { formatRelativeTime, isVideoPostUrl, Post } from '../types';
 import { ModalShell, RocketAvatar } from './ui';
 
 export function PostCard({
@@ -106,19 +106,36 @@ export function PostCard({
         ) : null}
 
         {post.imageUrl ? (
-          <div
-            className="rounded-2xl overflow-hidden border mb-3"
-            style={{
-              borderColor: 'var(--rk-border-subtle)',
-              backgroundColor: 'var(--rk-surface)',
-            }}
-          >
-            <img
-              src={resolveMediaUrl(post.imageUrl)}
-              alt="Post attachment"
-              className="w-full max-h-[420px] object-cover"
-            />
-          </div>
+          isVideoPostUrl(post.imageUrl) ? (
+            <div
+              className="rounded-2xl overflow-hidden border mb-3 bg-black"
+              style={{
+                borderColor: 'var(--rk-border-subtle)',
+              }}
+            >
+              <video
+                src={resolveMediaUrl(post.imageUrl)}
+                controls
+                playsInline
+                preload="metadata"
+                className="w-full max-h-[460px] object-contain bg-black"
+              />
+            </div>
+          ) : (
+            <div
+              className="rounded-2xl overflow-hidden border mb-3"
+              style={{
+                borderColor: 'var(--rk-border-subtle)',
+                backgroundColor: 'var(--rk-surface)',
+              }}
+            >
+              <img
+                src={resolveMediaUrl(post.imageUrl)}
+                alt="Post attachment"
+                className="w-full max-h-[420px] object-cover"
+              />
+            </div>
+          )
         ) : null}
 
         <div className="flex items-center justify-between pt-1">

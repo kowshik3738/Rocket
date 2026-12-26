@@ -9,6 +9,7 @@ import {
   Lock,
   MessageCircle,
   MessageSquareText,
+  Play,
   Star,
   UserMinus,
   UserPlus,
@@ -16,7 +17,7 @@ import {
 } from 'lucide-react';
 import { resolveMediaUrl } from '../config';
 import { useRocket } from '../store';
-import { formatLastSeen } from '../types';
+import { formatLastSeen, isVideoPostUrl } from '../types';
 import { PostCard } from '../components/PostCard';
 import { InteractiveProfileAvatar } from '../components/ProfileMediaModals';
 
@@ -415,7 +416,7 @@ export function UserProfileScreen({
             No posts yet
           </div>
           <p className="text-xs max-w-xs mx-auto" style={{ color: 'var(--rk-text-secondary)' }}>
-            When {user.displayName.split(' ')[0]} shares photos or thoughts, they will appear here.
+            When {user.displayName.split(' ')[0]} shares photos, videos, or thoughts, they will appear here.
           </p>
         </div>
       ) : viewMode === 'grid' ? (
@@ -426,13 +427,28 @@ export function UserProfileScreen({
                 key={post.postId}
                 type="button"
                 onClick={() => setPhotoViewerUrl(post.imageUrl)}
-                className="aspect-square overflow-hidden cursor-pointer"
+                className="aspect-square overflow-hidden cursor-pointer relative bg-black"
               >
-                <img
-                  src={resolveMediaUrl(post.imageUrl)}
-                  alt={post.text || 'Post'}
-                  className="w-full h-full object-cover"
-                />
+                {isVideoPostUrl(post.imageUrl) ? (
+                  <>
+                    <video
+                      src={resolveMediaUrl(post.imageUrl)}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      className="w-full h-full object-cover"
+                    />
+                    <span className="absolute top-2 right-2 w-6 h-6 rounded-full bg-black/65 text-white flex items-center justify-center backdrop-blur-sm">
+                      <Play size={12} fill="currentColor" className="ml-0.5" />
+                    </span>
+                  </>
+                ) : (
+                  <img
+                    src={resolveMediaUrl(post.imageUrl)}
+                    alt={post.text || 'Post'}
+                    className="w-full h-full object-cover"
+                  />
+                )}
               </button>
             ) : (
               <button
@@ -472,11 +488,22 @@ export function UserProfileScreen({
           >
             ✕
           </button>
-          <img
-            src={photoViewerUrl}
-            alt="Full view"
-            className="max-w-full max-h-[85vh] object-contain rounded-xl"
-          />
+          {isVideoPostUrl(photoViewerUrl) ? (
+            <video
+              src={resolveMediaUrl(photoViewerUrl)}
+              controls
+              autoPlay
+              playsInline
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[85vh] rounded-xl bg-black"
+            />
+          ) : (
+            <img
+              src={resolveMediaUrl(photoViewerUrl)}
+              alt="Full view"
+              className="max-w-full max-h-[85vh] object-contain rounded-xl"
+            />
+          )}
         </div>
       ) : null}
     </div>

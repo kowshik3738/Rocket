@@ -1743,6 +1743,96 @@ function classifyChatAttachment(mimeType: string): 'image' | 'video' | 'audio' |
   return 'file';
 }
 
+function getCloudinaryConfig(): { cloudName: string; apiKey: string; apiSecret: string } | null {
+  const cloudName = (process.env.CLOUDINARY_CLOUD_NAME || '').trim();
+  const apiKey = (process.env.CLOUDINARY_API_KEY || '').trim();
+  const apiSecret = (process.env.CLOUDINARY_API_SECRET || '').trim();
+  if (!cloudName || !apiKey || !apiSecret) return null;
+  if (!/^[a-zA-Z0-9_-]{2,64}$/.test(cloudName)) return null;
+  return { cloudName, apiKey, apiSecret };
+}
+
+function classifyCloudinaryResourceType(
+  mimeType: string,
+  originalName: string,
+  kind: 'image' | 'video' | 'audio' | 'file',
+): 'image' | 'video' | 'raw' {
+  const m = mimeType.toLowerCase();
+  const n = originalName.toLowerCase();
+  if (kind === 'image' || m === 'image/heic' || m === 'image/heif' || /\.(jpe?g|png|webp|gif|avif|heic|heif)$/i.test(n)) {
+    return 'image';
+  }
+  if (
+    kind === 'video' ||
+    kind === 'audio' ||
+    m.startsWith('video/') ||
+    m.startsWith('audio/') ||
+    /\.(mp4|mov|webm|mkv|m4v|ogv|ogg|3gp|mp3|wav|m4a|aac|flac)$/i.test(n)
+  ) {
+    // Cloudinary stores audio/voice notes under the 'video' resource type, matching Firestore rules.
+    return 'video';
+  }
+  return 'raw';
+}
+
+async function uploadBufferToCloudinary(
+  buffer: Buffer,
+  options: {
+    originalName: string;
+    mimeType: string;
+    kind: 'image' | 'video' | 'audio' | 'file';
+  },
+): Promise<{ secureUrl: string; downloadUrl: string; publicId: string; resourceType: 'image' | 'video' | 'raw' }> {
+  const cfg = getCloudinaryConfig();
+  if (!cfg) {
+    throw new Error('Cloudinary credentials are not configured.');
+  }
+  const resourceType = classifyCloudinaryResourceType(options.mimeType, options.originalName, options.kind);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const folder = 'rocket';
+  const signBase = `folder=${folder}&timestamp=${timestamp}${cfg.apiSecret}`;
+  const signature = crypto.createHash('sha1').update(signBase).digest('hex');
+
+  const form = new FormData();
+  const safeBytes = new Uint8Array(buffer.byteLength);
+  safeBytes.set(buffer);
+  const blob = new Blob([safeBytes], { type: options.mimeType || 'application/octet-stream' });
+  form.append('file', blob, options.originalName || 'media');
+  form.append('api_key', cfg.apiKey);
+  form.append('timestamp', String(timestamp));
+  form.append('folder', folder);
+  form.append('signature', signature);
+
+  const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cfg.cloudName)}/${resourceType}/upload`;
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    body: form,
+    signal: AbortSignal.timeout(240_000),
+  });
+  const rawText = await resp.text();
+  let parsed: { secure_url?: string; public_id?: string; error?: { message?: string } } = {};
+  try {
+    parsed = JSON.parse(rawText) as typeof parsed;
+  } catch {
+    // non-JSON response handled below
+  }
+  if (!resp.ok || !parsed.secure_url) {
+    const errMsg = parsed.error?.message || `Cloudinary upload failed (HTTP ${resp.status}).`;
+    throw new Error(errMsg);
+  }
+  const secureUrl = parsed.secure_url;
+  const downloadUrl =
+    resourceType === 'raw'
+      ? secureUrl
+      : secureUrl.replace('/upload/', '/upload/fl_attachment/');
+  return {
+    secureUrl,
+    downloadUrl,
+    publicId: parsed.public_id || '',
+    resourceType,
+  };
+}
+
 function sanitizeAttachmentFilename(raw: string): string {
   let decoded = raw;
   try {
@@ -2929,12 +3019,58 @@ async function startServer() {
     fs.createReadStream(filePath).pipe(res);
   });
 
-  app.get('/api/together/health', (_req, res) => {
+  let cloudinaryStatusCache: {
+    verified: boolean;
+    error?: string;
+    checkedAt: number;
+  } | null = null;
+
+  const verifyCloudinaryOnce = async () => {
+    const cld = getCloudinaryConfig();
+    if (!cld) return null;
+    if (cloudinaryStatusCache) return cloudinaryStatusCache;
+    try {
+      const auth = Buffer.from(`${cld.apiKey}:${cld.apiSecret}`).toString('base64');
+      const resp = await fetch(
+        `https://api.cloudinary.com/v1_1/${encodeURIComponent(cld.cloudName)}/usage`,
+        {
+          headers: { Authorization: `Basic ${auth}` },
+          signal: AbortSignal.timeout(8000),
+        },
+      );
+      if (resp.ok) {
+        cloudinaryStatusCache = { verified: true, checkedAt: Date.now() };
+      } else {
+        const data = (await resp.json().catch(() => ({}))) as { error?: { message?: string } };
+        cloudinaryStatusCache = {
+          verified: false,
+          error: data.error?.message || `HTTP ${resp.status}`,
+          checkedAt: Date.now(),
+        };
+      }
+    } catch (err) {
+      cloudinaryStatusCache = {
+        verified: false,
+        error: err instanceof Error ? err.message : 'Network error',
+        checkedAt: Date.now(),
+      };
+    }
+    return cloudinaryStatusCache;
+  };
+  void verifyCloudinaryOnce();
+
+  app.get('/api/together/health', async (_req, res) => {
+    const cld = getCloudinaryConfig();
+    const cldCheck = cld ? await verifyCloudinaryOnce() : null;
     res.json({
       ok: true,
       activeRooms: rooms.size,
       projectIdConfigured: Boolean(FIREBASE_PROJECT_ID),
       fcmEnabled: Boolean(FCM_ACCOUNT),
+      cloudinaryEnabled: Boolean(cld),
+      cloudinaryCloudName: cld?.cloudName || null,
+      cloudinaryVerified: cldCheck ? cldCheck.verified : false,
+      cloudinaryError: cldCheck && !cldCheck.verified ? cldCheck.error || null : null,
       serverTime: Date.now(),
     });
   });
@@ -6148,7 +6284,7 @@ async function startServer() {
     '/api/chats/upload',
     requireAuth,
     express.raw({ type: '*/*', limit: '50mb' }),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const body = req.body;
       if (!Buffer.isBuffer(body) || body.length === 0) {
         res.status(400).json({ error: 'Empty file upload.' });
@@ -6163,8 +6299,45 @@ async function startServer() {
         .toLowerCase();
       const mimeType = rawMime || 'application/octet-stream';
       const kind = classifyChatAttachment(mimeType);
-
       const id = crypto.randomUUID();
+
+      // Upload permanently to Cloudinary when configured (25 GB free tier, CDN video/image streaming)
+      if (getCloudinaryConfig()) {
+        try {
+          const uploaded = await uploadBufferToCloudinary(body, {
+            originalName,
+            mimeType,
+            kind,
+          });
+          const resolvedKind: 'image' | 'video' | 'audio' | 'file' =
+            kind !== 'file'
+              ? kind
+              : uploaded.resourceType === 'image'
+                ? 'image'
+                : uploaded.resourceType === 'video'
+                  ? 'video'
+                  : 'file';
+          res.json({
+            id,
+            name: originalName,
+            mimeType,
+            size: body.length,
+            kind: resolvedKind,
+            provider: 'cloudinary',
+            url: uploaded.secureUrl,
+            downloadUrl: uploaded.downloadUrl,
+          });
+          return;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Cloudinary upload failed.';
+          res.status(502).json({
+            error: `Cloud upload failed: ${message}`,
+          });
+          return;
+        }
+      }
+
+      // Fallback before Cloudinary secrets are configured
       const targetPath = path.resolve(CHAT_FILES_DIR, `${id}.bin`);
       if (!targetPath.startsWith(CHAT_FILES_DIR + path.sep)) {
         res.status(400).json({ error: 'Invalid upload destination.' });
@@ -6192,6 +6365,7 @@ async function startServer() {
           mimeType,
           size: body.length,
           kind,
+          provider: 'local',
           url: `/api/chats/files/${id}`,
           downloadUrl: `/api/chats/files/${id}?download=1`,
         });

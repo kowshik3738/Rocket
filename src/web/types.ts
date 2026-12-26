@@ -46,6 +46,22 @@ export interface Post {
   comments: PostComment[];
 }
 
+export function isVideoPostUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (/[#&]rocket_video(?:[&#]|$)/i.test(trimmed)) return true;
+  if (/\/video\/upload\//i.test(trimmed)) return true;
+  const cleanPath = trimmed.split('#')[0].split('?')[0].toLowerCase();
+  return /\.(mp4|mov|webm|mkv|m4v|ogv|ogg|3gp)$/i.test(cleanPath);
+}
+
+export function tagVideoPostUrl(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed || isVideoPostUrl(trimmed)) return trimmed;
+  return trimmed.includes('#') ? `${trimmed}&rocket_video` : `${trimmed}#rocket_video`;
+}
+
 export interface Story {
   id: string;
   authorUid: string;

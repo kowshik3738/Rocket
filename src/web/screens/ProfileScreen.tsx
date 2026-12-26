@@ -11,6 +11,7 @@ import {
   LogOut,
   MessageSquareText,
   Moon,
+  Play,
   RefreshCw,
   Settings,
   Star,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { resolveMediaUrl } from '../config';
 import { useRocket } from '../store';
+import { isVideoPostUrl } from '../types';
 import {
   checkPushDiagnostics,
   initPushNotifications,
@@ -274,10 +276,10 @@ export function ProfileScreen({
               <Camera size={28} style={{ color: 'var(--rk-text)' }} />
             </div>
             <div className="font-bold text-base" style={{ color: 'var(--rk-text)' }}>
-              Share Photos & Thoughts
+              Share Photos, Videos & Thoughts
             </div>
             <p className="text-xs max-w-xs mx-auto" style={{ color: 'var(--rk-text-secondary)' }}>
-              When you share photos and thoughts, they will appear here on your profile.
+              When you share photos, videos, and thoughts, they will appear here on your profile.
             </p>
             <button
               type="button"
@@ -296,13 +298,28 @@ export function ProfileScreen({
                   key={post.postId}
                   type="button"
                   onClick={() => setPhotoViewerUrl(post.imageUrl)}
-                  className="aspect-square overflow-hidden cursor-pointer"
+                  className="aspect-square overflow-hidden cursor-pointer relative bg-black"
                 >
-                  <img
-                    src={resolveMediaUrl(post.imageUrl)}
-                    alt={post.text || 'Post'}
-                    className="w-full h-full object-cover"
-                  />
+                  {isVideoPostUrl(post.imageUrl) ? (
+                    <>
+                      <video
+                        src={resolveMediaUrl(post.imageUrl)}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        className="w-full h-full object-cover"
+                      />
+                      <span className="absolute top-2 right-2 w-6 h-6 rounded-full bg-black/65 text-white flex items-center justify-center backdrop-blur-sm">
+                        <Play size={12} fill="currentColor" className="ml-0.5" />
+                      </span>
+                    </>
+                  ) : (
+                    <img
+                      src={resolveMediaUrl(post.imageUrl)}
+                      alt={post.text || 'Post'}
+                      className="w-full h-full object-cover"
+                    />
+                  )}
                 </button>
               ) : (
                 <button
@@ -364,11 +381,22 @@ export function ProfileScreen({
           >
             ✕
           </button>
-          <img
-            src={photoViewerUrl}
-            alt="Full view"
-            className="max-w-full max-h-[85vh] object-contain rounded-xl"
-          />
+          {isVideoPostUrl(photoViewerUrl) ? (
+            <video
+              src={resolveMediaUrl(photoViewerUrl)}
+              controls
+              autoPlay
+              playsInline
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[85vh] rounded-xl bg-black"
+            />
+          ) : (
+            <img
+              src={resolveMediaUrl(photoViewerUrl)}
+              alt="Full view"
+              className="max-w-full max-h-[85vh] object-contain rounded-xl"
+            />
+          )}
         </div>
       ) : null}
 

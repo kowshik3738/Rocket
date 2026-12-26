@@ -15,6 +15,26 @@ const MAX_IMAGE_DIMENSION = 1600;
 const JPEG_QUALITY = 0.82;
 const SKIP_COMPRESS_BYTES = 180 * 1024; // Small files stay untouched
 
+function isUnreadableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; message?: string };
+  return (
+    e.name === 'NotReadableError' ||
+    e.name === 'SecurityError' ||
+    /notreadable|permission|could not be read/i.test(e.message || '')
+  );
+}
+
+function concatUint8Parts(parts: Uint8Array[], total: number): ArrayBuffer {
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
+  return out.buffer;
+}
+
 function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
   const commaIdx = dataUrl.indexOf(',');
   const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
@@ -26,8 +46,55 @@ function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
   return bytes.buffer;
 }
 
-async function fileToArrayBuffer(file: Blob): Promise<ArrayBuffer> {
+async function readStreamToBuffer(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes: number,
+): Promise<ArrayBuffer> {
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          void reader.cancel().catch(() => undefined);
+          const mb = Math.round(maxBytes / (1024 * 1024));
+          throw new Error(`File is too large (max ${mb} MB). Try a shorter video or smaller photo.`);
+        }
+        parts.push(value);
+      }
+    }
+    return concatUint8Parts(parts, total);
+  } catch (err) {
+    void reader.cancel().catch(() => undefined);
+    throw err;
+  }
+}
+
+async function blobToArrayBuffer(
+  file: Blob,
+  maxBytes: number,
+  preopenedReader?: ReadableStreamDefaultReader<Uint8Array> | null,
+): Promise<ArrayBuffer> {
   let lastError: unknown = null;
+
+  if (preopenedReader) {
+    try {
+      return await readStreamToBuffer(preopenedReader, maxBytes);
+    } catch (err) {
+      if (err instanceof Error && /File is too large/i.test(err.message)) throw err;
+      lastError = err;
+    }
+  } else if (typeof file.stream === 'function') {
+    try {
+      return await readStreamToBuffer(file.stream().getReader(), maxBytes);
+    } catch (err) {
+      if (err instanceof Error && /File is too large/i.test(err.message)) throw err;
+      lastError = err;
+    }
+  }
 
   if (typeof file.arrayBuffer === 'function') {
     try {
@@ -52,26 +119,37 @@ async function fileToArrayBuffer(file: Blob): Promise<ArrayBuffer> {
   }
 
   try {
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') resolve(reader.result);
-        else reject(new Error('Could not read file data.'));
-      };
-      reader.onerror = () => reject(reader.error || new Error('Could not read selected file.'));
-      reader.readAsDataURL(file);
-    });
-    return dataUrlToArrayBuffer(dataUrl);
+    const objUrl = URL.createObjectURL(file);
+    try {
+      const res = await fetch(objUrl);
+      if (res.ok) {
+        return await res.arrayBuffer();
+      }
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
   } catch (err) {
     lastError = err;
   }
 
-  const msg = lastError instanceof Error ? lastError.message : '';
-  if (/notreadable|permission|could not be read/i.test(msg)) {
-    throw new Error(
-      'Could not read the selected file from your phone. Please pick it again from your Gallery or Files app.',
-    );
+  // Only try DataURL for smaller files to avoid mobile browser OOM on large videos
+  if (file.size > 0 && file.size <= 15 * 1024 * 1024) {
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') resolve(reader.result);
+          else reject(new Error('Could not read file data.'));
+        };
+        reader.onerror = () => reject(reader.error || new Error('Could not read selected file.'));
+        reader.readAsDataURL(file);
+      });
+      return dataUrlToArrayBuffer(dataUrl);
+    } catch (err) {
+      lastError = err;
+    }
   }
+
   throw lastError instanceof Error ? lastError : new Error('Could not read selected file.');
 }
 
@@ -149,7 +227,7 @@ function inferMimeFromFile(file: File): string {
   if (lower.endsWith('.webp')) return 'image/webp';
   if (lower.endsWith('.gif')) return 'image/gif';
   if (lower.endsWith('.heic') || lower.endsWith('.heif')) return 'image/heic';
-  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) return 'video/mp4';
   if (lower.endsWith('.webm')) return 'video/webm';
   if (lower.endsWith('.mov')) return 'video/quicktime';
   if (lower.endsWith('.mkv')) return 'video/x-matroska';
@@ -157,9 +235,11 @@ function inferMimeFromFile(file: File): string {
 }
 
 /**
- * Reliable cross-platform upload helper using eager in-memory byte reads + XMLHttpRequest
- * so Android Capacitor WebView never hits NotReadableError on expiring Photo Picker URIs
- * or "TypeError: Failed to fetch" on raw File bodies.
+ * Reliable cross-platform upload helper:
+ * 1. Opens file.stream().getReader() synchronously BEFORE any await so Android WebView
+ *    scoped Photo Picker URIs never expire mid-pick.
+ * 2. Falls back through arrayBuffer, FileReader, ObjectURL fetch, and finally direct XHR
+ *    streaming if Android blocks JS buffer reads with NotReadableError.
  */
 export async function uploadMediaFile(
   file: File,
@@ -173,48 +253,94 @@ export async function uploadMediaFile(
   const fileName = file.name || 'media';
   const fileMime = inferMimeFromFile(file);
 
-  // CRITICAL: Start reading bytes from the File synchronously BEFORE any await!
-  // On Android WebView, awaiting auth tokens or compression first can cause the
-  // scoped Photo Picker content:// URI to expire and throw NotReadableError.
-  const rawBufferPromise = fileToArrayBuffer(file);
-
-  if (file.size === 0) {
-    rawBufferPromise.catch(() => undefined);
-    throw new Error('Selected file is empty.');
-  }
-
-  // Wait for raw bytes right away so the temporary URI is no longer needed
-  const rawBytes = await rawBufferPromise;
-  if (rawBytes.byteLength === 0) {
-    throw new Error('Selected file is empty.');
-  }
-
-  const token = await getIdTokenOrNull();
-  if (!token) {
-    throw new Error('Please sign in to upload media.');
-  }
-
-  const inMemoryBlob = new Blob([rawBytes], { type: fileMime });
-  const prepared =
-    opts?.compressImage !== false && fileMime.startsWith('image/')
-      ? await maybeCompressImage(inMemoryBlob, fileMime, fileName)
-      : { blob: inMemoryBlob, mimeType: fileMime, name: fileName };
-
-  if (prepared.blob.size > maxBytes) {
+  if (file.size > maxBytes) {
     const mb = Math.round(maxBytes / (1024 * 1024));
     throw new Error(`File is too large (max ${mb} MB). Try a shorter video or smaller photo.`);
   }
 
-  const bytes = prepared.blob === inMemoryBlob ? rawBytes : await fileToArrayBuffer(prepared.blob);
+  // CRITICAL: Grab stream & start reading synchronously BEFORE any await!
+  let preopenedReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  try {
+    if (typeof file.stream === 'function') {
+      preopenedReader = file.stream().getReader();
+    }
+  } catch {
+    preopenedReader = null;
+  }
+
+  const rawBufferPromise = blobToArrayBuffer(file, maxBytes, preopenedReader);
+  const tokenPromise = getIdTokenOrNull();
+
+  let rawBytes: ArrayBuffer | null = null;
+  let readErr: unknown = null;
+  try {
+    rawBytes = await rawBufferPromise;
+  } catch (err) {
+    readErr = err;
+    if (err instanceof Error && /File is too large/i.test(err.message)) {
+      throw err;
+    }
+  }
+
+  const token = await tokenPromise;
+  if (!token) {
+    throw new Error('Please sign in to upload media.');
+  }
+
+  if (rawBytes !== null && rawBytes.byteLength === 0) {
+    throw new Error('Selected file is empty.');
+  }
+
+  let uploadBody: ArrayBuffer | Blob = file;
+  let uploadMime = fileMime;
+  let uploadName = fileName;
+  let usedDirectFileFallback = false;
+
+  if (rawBytes !== null) {
+    const inMemoryBlob = new Blob([rawBytes], { type: fileMime });
+    const prepared =
+      opts?.compressImage !== false && fileMime.startsWith('image/')
+        ? await maybeCompressImage(inMemoryBlob, fileMime, fileName)
+        : { blob: inMemoryBlob, mimeType: fileMime, name: fileName };
+
+    if (prepared.blob.size > maxBytes) {
+      const mb = Math.round(maxBytes / (1024 * 1024));
+      throw new Error(`File is too large (max ${mb} MB). Try a shorter video or smaller photo.`);
+    }
+
+    if (prepared.blob === inMemoryBlob) {
+      uploadBody = rawBytes;
+    } else {
+      try {
+        uploadBody = await blobToArrayBuffer(prepared.blob, maxBytes);
+      } catch {
+        uploadBody = prepared.blob;
+      }
+    }
+    uploadMime = prepared.mimeType;
+    uploadName = prepared.name;
+  } else {
+    // JS reading hit NotReadableError/SecurityError — let Chromium's native XHR layer stream the File directly.
+    if (file.size === 0) {
+      if (isUnreadableError(readErr)) {
+        throw new Error(
+          'Could not read the selected file from your phone. Please pick it again from your Gallery or Files app.',
+        );
+      }
+      throw readErr instanceof Error ? readErr : new Error('Selected file is empty.');
+    }
+    usedDirectFileFallback = true;
+  }
+
   const endpoint = apiUrl('/api/chats/upload');
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', endpoint);
-    xhr.timeout = 120_000;
+    xhr.timeout = 300_000;
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-    xhr.setRequestHeader('Content-Type', prepared.mimeType || 'application/octet-stream');
-    xhr.setRequestHeader('X-File-Name', encodeURIComponent(prepared.name || 'media'));
+    xhr.setRequestHeader('Content-Type', uploadMime || 'application/octet-stream');
+    xhr.setRequestHeader('X-File-Name', encodeURIComponent(uploadName || 'media'));
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && opts?.onProgress) {
@@ -263,6 +389,14 @@ export async function uploadMediaFile(
     };
 
     xhr.onerror = () => {
+      if (usedDirectFileFallback && isUnreadableError(readErr)) {
+        reject(
+          new Error(
+            'Could not read that file from your phone (permission expired or cloud-only file). Pick one saved on your device and try again.',
+          ),
+        );
+        return;
+      }
       reject(
         new Error(
           'Could not reach the Rocket upload server. Check your internet connection and that https://rockett.ai.studio is published.',
@@ -274,6 +408,6 @@ export async function uploadMediaFile(
       reject(new Error('Upload timed out. Try again on a faster connection.'));
     };
 
-    xhr.send(bytes);
+    xhr.send(uploadBody);
   });
 }

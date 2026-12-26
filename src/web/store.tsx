@@ -67,6 +67,7 @@ import {
   formatCallLogMessageText,
   formatPlaybackTime,
   GroupChat,
+  isVideoPostUrl,
   parseCallLogMessageText,
   Post,
   PostComment,
@@ -75,6 +76,7 @@ import {
   StoryTheme,
   StoryTier,
   StoryViewer,
+  tagVideoPostUrl,
   UserProfile,
   WatchInviteMeta,
   WatchRoom,
@@ -481,7 +483,7 @@ interface RocketContextValue {
   }) => Promise<void>;
   signOut: () => Promise<void>;
   updateProfile: (displayName: string, username: string, bio: string) => Promise<void>;
-  createPost: (text: string, imageUrl: string | null) => void;
+  createPost: (text: string, mediaUrl: string | null, mediaType?: 'image' | 'video') => void;
   deletePost: (postId: string) => void;
   toggleLikePost: (postId: string) => void;
   addComment: (postId: string, text: string) => void;
@@ -591,8 +593,12 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
   const markedSeenIdsRef = useRef<Set<string>>(new Set());
   const checkedConvTimestampRef = useRef<Record<string, number>>({});
   const seenAlertTimestampRef = useRef<Record<string, number>>({});
-  const alertBootstrappedRef = useRef(false);
-  const initialChatSnapshotsRef = useRef<{ a: boolean; b: boolean; g: boolean }>({
+  const chatAlertHydratedRef = useRef<{ a: boolean; b: boolean; g: boolean }>({
+    a: false,
+    b: false,
+    g: false,
+  });
+  const chatAlertServerHydratedRef = useRef<{ a: boolean; b: boolean; g: boolean }>({
     a: false,
     b: false,
     g: false,
@@ -817,8 +823,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     checkedConvTimestampRef.current = {};
     seenAlertTimestampRef.current = {};
     recentNotifKeysRef.current.clear();
-    alertBootstrappedRef.current = false;
-    initialChatSnapshotsRef.current = { a: false, b: false, g: false };
+    chatAlertHydratedRef.current = { a: false, b: false, g: false };
+    chatAlertServerHydratedRef.current = { a: false, b: false, g: false };
     userCreatedAtRef.current = null;
     userPhotoUrlRawRef.current = null;
     userUsernameLowerRef.current = '';
@@ -1224,17 +1230,80 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
       ),
     );
 
+    // Track baseline hydration per listener so old/offline messages never trigger a "Now" popup on app open.
+    chatAlertHydratedRef.current = { a: false, b: false, g: false };
+    chatAlertServerHydratedRef.current = { a: false, b: false, g: false };
+    const handleChatSnapshotAlerts = (
+      source: 'a' | 'b' | 'g',
+      isFromCache: boolean,
+      items: Array<{
+        id: string;
+        isGroup: boolean;
+        lastMessage: string;
+        lastMessageAt: number;
+        lastSenderUid: string;
+        chatTitle?: string;
+      }>,
+    ) => {
+      const wasHydrated = chatAlertHydratedRef.current[source];
+      const wasServerHydrated = chatAlertServerHydratedRef.current[source];
+      const isBaseline = !wasHydrated || (!isFromCache && !wasServerHydrated);
+
+      for (const item of items) {
+        if (!item.lastMessageAt) continue;
+        const prevAlertTs = seenAlertTimestampRef.current[item.id] || 0;
+        if (!isBaseline && item.lastMessageAt > prevAlertTs) {
+          const isOpen =
+            activeChatTargetRef.current?.id === item.id &&
+            activeChatTargetRef.current.isGroup === item.isGroup &&
+            document.visibilityState === 'visible';
+          const isLastCallLog =
+            !item.isGroup &&
+            Boolean(item.lastMessage && parseCallLogMessageText(item.lastMessage));
+          if (!isOpen && !isLastCallLog && item.lastSenderUid && item.lastSenderUid !== uid) {
+            const sender = usersRef.current[item.lastSenderUid];
+            triggerMessageNotification({
+              chatId: item.id,
+              isGroup: item.isGroup,
+              senderUid: item.lastSenderUid,
+              senderName:
+                sender?.displayName || sender?.username || (item.isGroup ? '' : 'New message'),
+              senderPhotoUrl: sender?.photoUrl || null,
+              chatTitle: item.chatTitle,
+              preview:
+                item.lastMessage || (item.isGroup ? 'New group message' : 'Sent a message'),
+            });
+          }
+        }
+        if (item.lastMessageAt > prevAlertTs) {
+          seenAlertTimestampRef.current[item.id] = item.lastMessageAt;
+        }
+      }
+
+      chatAlertHydratedRef.current[source] = true;
+      if (!isFromCache) {
+        chatAlertServerHydratedRef.current[source] = true;
+      }
+    };
+
     // 1-on-1 Conversations (original schema uses participantA and participantB)
     unsubs.push(
       onSnapshot(
         query(collection(db, 'conversations'), where('participantA', '==', uid), limit(100)),
         (snap) => {
           const map: Record<string, RawConversationDoc> = {};
+          const alertItems: Array<{
+            id: string;
+            isGroup: boolean;
+            lastMessage: string;
+            lastMessageAt: number;
+            lastSenderUid: string;
+          }> = [];
           snap.forEach((docSnap) => {
             const d = docSnap.data();
             const pA = String(d.participantA || '');
             const pB = String(d.participantB || '');
-            map[docSnap.id] = {
+            const item: RawConversationDoc = {
               id: docSnap.id,
               participantA: pA,
               participantB: pB,
@@ -1243,12 +1312,16 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               lastMessageAt: tsToMillis(d.lastMessageAt) || tsToMillis(d.createdAt),
               lastSenderUid: typeof d.lastMessageSenderId === 'string' ? d.lastMessageSenderId : '',
             };
+            map[docSnap.id] = item;
+            alertItems.push({
+              id: item.id,
+              isGroup: false,
+              lastMessage: item.lastMessage,
+              lastMessageAt: item.lastMessageAt,
+              lastSenderUid: item.lastSenderUid,
+            });
           });
-          initialChatSnapshotsRef.current.a = true;
-          if (initialChatSnapshotsRef.current.b && initialChatSnapshotsRef.current.g) {
-            // Ensure even users starting with 0 chats alert on their very first incoming message
-            alertBootstrappedRef.current = true;
-          }
+          handleChatSnapshotAlerts('a', snap.metadata.fromCache, alertItems);
           setConvsAsA(map);
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'conversations'),
@@ -1260,11 +1333,18 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         query(collection(db, 'conversations'), where('participantB', '==', uid), limit(100)),
         (snap) => {
           const map: Record<string, RawConversationDoc> = {};
+          const alertItems: Array<{
+            id: string;
+            isGroup: boolean;
+            lastMessage: string;
+            lastMessageAt: number;
+            lastSenderUid: string;
+          }> = [];
           snap.forEach((docSnap) => {
             const d = docSnap.data();
             const pA = String(d.participantA || '');
             const pB = String(d.participantB || '');
-            map[docSnap.id] = {
+            const item: RawConversationDoc = {
               id: docSnap.id,
               participantA: pA,
               participantB: pB,
@@ -1273,11 +1353,16 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               lastMessageAt: tsToMillis(d.lastMessageAt) || tsToMillis(d.createdAt),
               lastSenderUid: typeof d.lastMessageSenderId === 'string' ? d.lastMessageSenderId : '',
             };
+            map[docSnap.id] = item;
+            alertItems.push({
+              id: item.id,
+              isGroup: false,
+              lastMessage: item.lastMessage,
+              lastMessageAt: item.lastMessageAt,
+              lastSenderUid: item.lastSenderUid,
+            });
           });
-          initialChatSnapshotsRef.current.b = true;
-          if (initialChatSnapshotsRef.current.a && initialChatSnapshotsRef.current.g) {
-            alertBootstrappedRef.current = true;
-          }
+          handleChatSnapshotAlerts('b', snap.metadata.fromCache, alertItems);
           setConvsAsB(map);
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'conversations'),
@@ -1290,10 +1375,18 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         query(collection(db, 'groups'), where('memberIds', 'array-contains', uid), limit(50)),
         (snap) => {
           const list: RawGroupDoc[] = [];
+          const alertItems: Array<{
+            id: string;
+            isGroup: boolean;
+            lastMessage: string;
+            lastMessageAt: number;
+            lastSenderUid: string;
+            chatTitle?: string;
+          }> = [];
           snap.forEach((docSnap) => {
             const d = docSnap.data();
             const adminIds = Array.isArray(d.adminIds) ? (d.adminIds as string[]) : [];
-            list.push({
+            const item: RawGroupDoc = {
               id: docSnap.id,
               name: String(d.name || 'Orbit Group'),
               description: '',
@@ -1303,13 +1396,19 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
               lastMessage: typeof d.lastMessage === 'string' ? d.lastMessage : '',
               lastMessageAt: tsToMillis(d.lastMessageAt) || tsToMillis(d.updatedAt) || tsToMillis(d.createdAt),
               lastSenderUid: typeof d.lastMessageSenderId === 'string' ? d.lastMessageSenderId : '',
+            };
+            list.push(item);
+            alertItems.push({
+              id: item.id,
+              isGroup: true,
+              lastMessage: item.lastMessage,
+              lastMessageAt: item.lastMessageAt,
+              lastSenderUid: item.lastSenderUid,
+              chatTitle: item.name,
             });
           });
           list.sort((a, b) => b.lastMessageAt - a.lastMessageAt);
-          initialChatSnapshotsRef.current.g = true;
-          if (initialChatSnapshotsRef.current.a && initialChatSnapshotsRef.current.b) {
-            alertBootstrappedRef.current = true;
-          }
+          handleChatSnapshotAlerts('g', snap.metadata.fromCache, alertItems);
           setRawGroups(list);
         },
         (error) => handleFirestoreError(error, OperationType.LIST, 'groups'),
@@ -1319,7 +1418,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [authReady, signedInUid, firebaseUser?.email]);
+  }, [authReady, signedInUid, firebaseUser?.email, triggerMessageNotification]);
 
   // Derived friend relationships
   const friendIds = useMemo(() => {
@@ -1680,12 +1779,11 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authReady, signedInUid, activeChatId, activeChatIsGroup, showToast, updateLocalPrefs]);
 
-  // 3b. Background delivery receipts (double grey ticks ✓✓), exact unread counts & live alerts for closed chats
+  // 3b. Background delivery receipts (double grey ticks ✓✓) and exact unread counts for closed chats
   useEffect(() => {
     if (!authReady || !signedInUid) return;
     const allConvs = { ...convsAsA, ...convsAsB };
     const entries = Object.values(allConvs);
-    const isInitialBootstrap = !alertBootstrappedRef.current;
 
     for (const c of entries) {
       if (!c.lastMessageAt) continue;
@@ -1693,30 +1791,6 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         activeChatTargetRef.current?.id === c.id &&
         !activeChatTargetRef.current.isGroup &&
         document.visibilityState === 'visible';
-
-      const prevAlertTs = seenAlertTimestampRef.current[c.id] || 0;
-      const isLastCallLog = Boolean(c.lastMessage && parseCallLogMessageText(c.lastMessage));
-      if (
-        !isInitialBootstrap &&
-        !isOpen &&
-        !isLastCallLog &&
-        c.lastSenderUid &&
-        c.lastSenderUid !== signedInUid &&
-        c.lastMessageAt > prevAlertTs
-      ) {
-        const sender = usersRef.current[c.lastSenderUid];
-        triggerMessageNotification({
-          chatId: c.id,
-          isGroup: false,
-          senderUid: c.lastSenderUid,
-          senderName: sender?.displayName || sender?.username || 'New message',
-          senderPhotoUrl: sender?.photoUrl || null,
-          preview: c.lastMessage || 'Sent a message',
-        });
-      }
-      if (c.lastMessageAt > prevAlertTs) {
-        seenAlertTimestampRef.current[c.id] = c.lastMessageAt;
-      }
 
       if (checkedConvTimestampRef.current[c.id] === c.lastMessageAt) continue;
       checkedConvTimestampRef.current[c.id] = c.lastMessageAt;
@@ -1777,47 +1851,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         })
         .catch(() => undefined);
     }
-
-    for (const g of rawGroups) {
-      if (!g.lastMessageAt) continue;
-      const isOpen =
-        activeChatTargetRef.current?.id === g.id &&
-        activeChatTargetRef.current.isGroup &&
-        document.visibilityState === 'visible';
-      const prevAlertTs = seenAlertTimestampRef.current[g.id] || 0;
-      if (
-        !isInitialBootstrap &&
-        !isOpen &&
-        g.lastSenderUid &&
-        g.lastSenderUid !== signedInUid &&
-        g.lastMessageAt > prevAlertTs
-      ) {
-        const sender = g.lastSenderUid ? usersRef.current[g.lastSenderUid] : undefined;
-        triggerMessageNotification({
-          chatId: g.id,
-          isGroup: true,
-          senderUid: g.lastSenderUid,
-          senderName: sender?.displayName || sender?.username || '',
-          senderPhotoUrl: sender?.photoUrl || null,
-          chatTitle: g.name,
-          preview: g.lastMessage || 'New group message',
-        });
-      }
-      if (g.lastMessageAt > prevAlertTs) {
-        seenAlertTimestampRef.current[g.id] = g.lastMessageAt;
-      }
-    }
-
-    if (
-      entries.length > 0 ||
-      rawGroups.length > 0 ||
-      (initialChatSnapshotsRef.current.a &&
-        initialChatSnapshotsRef.current.b &&
-        initialChatSnapshotsRef.current.g)
-    ) {
-      alertBootstrappedRef.current = true;
-    }
-  }, [authReady, signedInUid, convsAsA, convsAsB, rawGroups, triggerMessageNotification]);
+  }, [authReady, signedInUid, convsAsA, convsAsB]);
 
   // Heartbeat current user presence while visible; flip offline immediately when hidden/closing
   useEffect(() => {
@@ -2460,22 +2494,26 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         }
       },
 
-      createPost: (text, imageUrl) => {
+      createPost: (text, imageUrl, mediaType) => {
         if (!signedInUid) return;
         const cleanText = text.trim().slice(0, 1000);
-        const httpsImage = toHttpsUrl(imageUrl);
-        if (!cleanText && !httpsImage) {
-          if (imageUrl) showToast('Post images need an HTTPS URL.');
+        const httpsMedia = toHttpsUrl(imageUrl);
+        if (!cleanText && !httpsMedia) {
+          if (imageUrl) showToast('Post media needs an HTTPS URL.');
           return;
         }
+        const storedMediaUrl =
+          httpsMedia && (mediaType === 'video' || isVideoPostUrl(httpsMedia))
+            ? tagVideoPostUrl(httpsMedia)
+            : httpsMedia;
         const postId = makeDocId('post');
         const payload: Record<string, unknown> = {
           authorUid: signedInUid,
           text: cleanText,
           createdAt: serverTimestamp(),
         };
-        if (httpsImage) {
-          payload.imageUrl = httpsImage;
+        if (storedMediaUrl) {
+          payload.imageUrl = storedMediaUrl;
         }
         void setDoc(doc(db, 'posts', postId), payload)
           .then(() => showToast('Published to your orbit'))
