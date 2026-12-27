@@ -3,15 +3,20 @@ import {
   ArrowLeft,
   Eye,
   EyeOff,
+  Film,
   Globe,
+  HardDrive,
   Lock,
   LogOut,
   Mail,
+  MessageCircle,
   ShieldCheck,
   Sparkles,
   UserPlus,
+  Users,
 } from 'lucide-react';
 import { useRocket } from '../store';
+import { requestPasswordReset } from '../admin-api';
 import { apiUrl } from '../config';
 import { AccountPrivacy } from '../types';
 import { RocketBrand } from '../components/ui';
@@ -64,6 +69,8 @@ export function AuthScreen() {
   const [error, setError] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
   const [showPasswordProviderHelp, setShowPasswordProviderHelp] = useState(false);
+  const [forgotMode, setForgotMode] = useState(false);
+  const [forgotIdentifier, setForgotIdentifier] = useState('');
 
   // Sync Google profile defaults whenever a brand-new Google user lands on onboarding
   useEffect(() => {
@@ -575,6 +582,125 @@ export function AuthScreen() {
     );
   }
 
+  // ==================== FORGOT PASSWORD SCREEN ====================
+  if (forgotMode) {
+    const handleSendForgotReset = async (e: React.FormEvent) => {
+      e.preventDefault();
+      const value = forgotIdentifier.trim();
+      if (!value) {
+        setError('Enter your registered email address or username.');
+        return;
+      }
+      setBusy(true);
+      setError('');
+      setInfoMsg('');
+      try {
+        const res = await requestPasswordReset(value);
+        if (res.ok) {
+          setInfoMsg(
+            res.message ||
+              'If an account matches that email or username, we sent a password reset link. Check your inbox and spam folder.',
+          );
+        } else {
+          setError(res.error || 'Could not send password reset link.');
+        }
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    return (
+      <div
+        className="min-h-screen flex flex-col justify-center px-6 py-10 max-w-md mx-auto"
+        style={{
+          backgroundColor: 'var(--rk-bg)',
+          paddingTop: 'calc(2.5rem + env(safe-area-inset-top, 0px))',
+          paddingBottom: 'calc(2.5rem + env(safe-area-inset-bottom, 0px))',
+        }}
+      >
+        <div className="mb-6 flex flex-col items-center text-center gap-2.5">
+          <div
+            className="w-12 h-12 rounded-2xl flex items-center justify-center"
+            style={{ backgroundColor: 'var(--rk-accent-subtle)' }}
+          >
+            <Mail size={24} style={{ color: 'var(--rk-accent)' }} />
+          </div>
+          <h1 className="text-2xl font-extrabold tracking-tight" style={{ color: 'var(--rk-text)' }}>
+            Reset your password
+          </h1>
+          <p className="text-xs max-w-xs leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+            Enter your email address or <strong>@username</strong> and we&apos;ll send a password reset link to your registered email.
+          </p>
+        </div>
+
+        <form
+          onSubmit={handleSendForgotReset}
+          className="rounded-3xl border p-6 space-y-4"
+          style={{
+            backgroundColor: 'var(--rk-surface)',
+            borderColor: 'var(--rk-border)',
+          }}
+        >
+          <div className="space-y-1.5">
+            <label className="text-[11px] font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
+              Email or Username
+            </label>
+            <input
+              type="text"
+              value={forgotIdentifier}
+              onChange={(e) => setForgotIdentifier(e.target.value)}
+              placeholder="you@gmail.com or @username"
+              required
+              autoFocus
+              autoComplete="username"
+              className="w-full rounded-xl px-4 py-3 text-sm border outline-none"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border)',
+                color: 'var(--rk-text)',
+              }}
+            />
+          </div>
+
+          {infoMsg ? (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-300 leading-relaxed">
+              {infoMsg}
+            </div>
+          ) : null}
+
+          {error ? (
+            <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-300">
+              {error}
+            </div>
+          ) : null}
+
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full py-3.5 rounded-full text-sm font-bold text-white cursor-pointer disabled:opacity-50"
+            style={{ backgroundColor: 'var(--rk-accent)' }}
+          >
+            {busy ? 'Sending reset link...' : 'Send Reset Link'}
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setForgotMode(false);
+              setError('');
+              setInfoMsg('');
+            }}
+            className="w-full py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            style={{ color: 'var(--rk-text-secondary)' }}
+          >
+            <ArrowLeft size={13} /> Back to Sign In
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   // ==================== SIGN IN & CREATE ACCOUNT (STEP 1) ====================
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -643,31 +769,95 @@ export function AuthScreen() {
     }
   };
 
+  const featureHighlights = [
+    {
+      icon: Users,
+      title: 'Private-first social orbit',
+      desc: 'Share posts, photos, and stories with real friends. Choose a public profile or require approval for every request.',
+    },
+    {
+      icon: MessageCircle,
+      title: 'Live chat & HD calls',
+      desc: 'Real-time direct and group messaging, reactions, and encrypted one-on-one audio and video calls.',
+    },
+    {
+      icon: Film,
+      title: 'Together Party watch rooms',
+      desc: 'Watch YouTube or stream videos you select from your Google Drive in real-time sync with friends.',
+    },
+    {
+      icon: ShieldCheck,
+      title: 'Built for privacy & control',
+      desc: 'Email verification, password recovery, optional App Lock, and read-only Google Drive access kept in memory only.',
+    },
+  ];
+
   return (
     <div
-      className="min-h-screen flex flex-col justify-center px-6 py-10 max-w-md mx-auto"
+      className="min-h-screen w-full"
       style={{
         backgroundColor: 'var(--rk-bg)',
-        paddingTop: 'calc(2.5rem + env(safe-area-inset-top, 0px))',
-        paddingBottom: 'calc(2.5rem + env(safe-area-inset-bottom, 0px))',
+        paddingTop: 'env(safe-area-inset-top, 0px)',
+        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
       }}
     >
-      <div className="mb-7 flex flex-col items-center text-center gap-2.5">
-        <RocketBrand showSpark />
-        <h1 className="text-3xl font-black tracking-tight mt-1" style={{ color: 'var(--rk-text)' }}>
-          Your people. Your orbit.
-        </h1>
-        <p className="text-xs max-w-[290px]" style={{ color: 'var(--rk-text-secondary)' }}>
-          Sign in or verify your email to create your account, add real friends, chat live, and watch together.
-        </p>
-      </div>
-
-      <div
-        className="rounded-3xl border p-5 space-y-4"
+      {/* Top public navigation bar */}
+      <header
+        className="w-full border-b"
         style={{
-          backgroundColor: 'var(--rk-surface)',
-          borderColor: 'var(--rk-border)',
+          borderColor: 'var(--rk-border-subtle)',
+          backgroundColor: 'var(--rk-bg)',
         }}
+      >
+        <div className="max-w-5xl mx-auto px-5 py-3.5 flex items-center justify-between gap-4">
+          <RocketBrand showSpark />
+          <nav aria-label="Public links" className="flex items-center gap-4 text-xs font-semibold">
+            <a
+              href="#about-rocket"
+              className="hidden sm:inline transition-opacity hover:opacity-100 opacity-80"
+              style={{ color: 'var(--rk-text-secondary)' }}
+            >
+              Features
+            </a>
+            <a
+              href="/privacy"
+              className="transition-opacity hover:opacity-100 opacity-85"
+              style={{ color: 'var(--rk-text-secondary)' }}
+            >
+              Privacy Policy
+            </a>
+            <a
+              href="/terms"
+              className="transition-opacity hover:opacity-100 opacity-85"
+              style={{ color: 'var(--rk-text-secondary)' }}
+            >
+              Terms
+            </a>
+          </nav>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-5 py-8 lg:py-14 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start">
+        {/* Sign In / Create Account Column (first on mobile for effortless returning login, right on desktop) */}
+        <section
+          aria-label="Sign in or create an account"
+          className="order-1 lg:order-2 lg:col-span-5 w-full max-w-md mx-auto lg:max-w-none"
+        >
+          <div className="mb-5 lg:hidden flex flex-col items-center text-center gap-2">
+            <h1 className="text-3xl font-black tracking-tight" style={{ color: 'var(--rk-text)' }}>
+              Your people. Your orbit.
+            </h1>
+            <p className="text-xs max-w-[300px] leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+              A quieter place to share moments, chat live, call in HD, and watch videos together with friends.
+            </p>
+          </div>
+
+          <div
+            className="rounded-3xl border p-5 space-y-4"
+            style={{
+              backgroundColor: 'var(--rk-surface)',
+              borderColor: 'var(--rk-border)',
+            }}
       >
         {/* Mode Tabs */}
         <div
@@ -805,9 +995,26 @@ export function AuthScreen() {
           )}
 
           <div className="space-y-1">
-            <label className="text-[11px] font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
-              Password
-            </label>
+            <div className="flex items-center justify-between">
+              <label className="text-[11px] font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
+                Password
+              </label>
+              {tab === 'signin' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForgotIdentifier(identifier.trim());
+                    setForgotMode(true);
+                    setError('');
+                    setInfoMsg('');
+                  }}
+                  className="text-[11px] font-bold cursor-pointer hover:underline"
+                  style={{ color: 'var(--rk-accent)' }}
+                >
+                  Forgot password?
+                </button>
+              ) : null}
+            </div>
             <div
               className="flex items-center rounded-xl px-4 py-3 border gap-2"
               style={{
@@ -949,9 +1156,135 @@ export function AuthScreen() {
         </button>
       </div>
 
-      <p className="text-center text-[11px] mt-5" style={{ color: 'var(--rk-text-muted)' }}>
-        Powered by real multi-user accounts &amp; live cloud sync
-      </p>
+          <p className="text-center text-[11px] mt-4 leading-relaxed" style={{ color: 'var(--rk-text-muted)' }}>
+            By continuing, you agree to Rocket&apos;s{' '}
+            <a href="/terms" className="underline hover:opacity-100" style={{ color: 'var(--rk-text-secondary)' }}>
+              Terms of Service
+            </a>{' '}
+            and{' '}
+            <a href="/privacy" className="underline hover:opacity-100" style={{ color: 'var(--rk-text-secondary)' }}>
+              Privacy Policy
+            </a>
+            .
+          </p>
+        </section>
+
+        {/* Public App Information Column (accessible to all visitors without signing in) */}
+        <section
+          id="about-rocket"
+          className="order-2 lg:order-1 lg:col-span-7 space-y-7 pt-2 lg:pt-4"
+        >
+          <div className="space-y-3">
+            <h1
+              className="hidden lg:block text-4xl xl:text-5xl font-black tracking-tight leading-[1.08]"
+              style={{ color: 'var(--rk-text)' }}
+            >
+              Your people. Your orbit.
+            </h1>
+            <h2
+              className="lg:hidden text-xl font-extrabold tracking-tight"
+              style={{ color: 'var(--rk-text)' }}
+            >
+              What is Rocket?
+            </h2>
+            <p
+              className="text-sm lg:text-base leading-relaxed max-w-xl"
+              style={{ color: 'var(--rk-text-secondary)' }}
+            >
+              Rocket is a social app designed for real friends—not noisy feeds. Share posts and
+              stories, talk through live chat and encrypted audio/video calls, and host synchronized{' '}
+              <strong style={{ color: 'var(--rk-text)' }}>Together Party</strong> watch rooms from
+              web or Android.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            {featureHighlights.map(({ icon: Icon, title, desc }) => (
+              <div
+                key={title}
+                className="rounded-2xl border p-4 space-y-1.5"
+                style={{
+                  backgroundColor: 'var(--rk-surface)',
+                  borderColor: 'var(--rk-border-subtle)',
+                }}
+              >
+                <div className="flex items-center gap-2">
+                  <div
+                    className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
+                    style={{ backgroundColor: 'var(--rk-accent-subtle)' }}
+                  >
+                    <Icon size={16} style={{ color: 'var(--rk-accent)' }} />
+                  </div>
+                  <h3 className="text-sm font-bold" style={{ color: 'var(--rk-text)' }}>
+                    {title}
+                  </h3>
+                </div>
+                <p className="text-xs leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+                  {desc}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          {/* Transparent Google Sign-In & Drive Data Usage notice */}
+          <div
+            className="rounded-2xl border p-4 space-y-2"
+            style={{
+              backgroundColor: 'var(--rk-surface-secondary)',
+              borderColor: 'var(--rk-border-subtle)',
+            }}
+          >
+            <div className="flex items-center gap-2">
+              <HardDrive size={15} style={{ color: 'var(--rk-accent)' }} />
+              <h3 className="text-xs font-bold uppercase tracking-wide" style={{ color: 'var(--rk-text)' }}>
+                How Rocket Uses Google Sign-In &amp; Google Drive
+              </h3>
+            </div>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+              Google Sign-In is used solely to verify your identity and sync your name, email, and
+              avatar. If you choose to stream a movie in Together Party, Rocket requests{' '}
+              <strong style={{ color: 'var(--rk-text)' }}>read-only</strong> Google Drive access to
+              play only the video file you select. OAuth tokens remain strictly in memory during
+              your active session and are never saved to disk or sold to third parties.
+            </p>
+            <div className="flex flex-wrap items-center gap-4 pt-1 text-xs font-semibold">
+              <a href="/privacy" className="underline" style={{ color: 'var(--rk-accent)' }}>
+                Read our Privacy Policy
+              </a>
+              <a href="/terms" className="underline" style={{ color: 'var(--rk-text-secondary)' }}>
+                Terms of Service
+              </a>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer
+        className="w-full border-t mt-8"
+        style={{ borderColor: 'var(--rk-border-subtle)' }}
+      >
+        <div
+          className="max-w-5xl mx-auto px-5 py-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs"
+          style={{ color: 'var(--rk-text-muted)' }}
+        >
+          <div>© 2026 Rocket App. All rights reserved.</div>
+          <div className="flex flex-wrap items-center justify-center gap-4">
+            <a href="/privacy" className="hover:underline" style={{ color: 'var(--rk-text-secondary)' }}>
+              Privacy Policy
+            </a>
+            <a href="/terms" className="hover:underline" style={{ color: 'var(--rk-text-secondary)' }}>
+              Terms of Service
+            </a>
+            <a
+              href="mailto:rocketapp.contact@gmail.com"
+              className="hover:underline"
+              style={{ color: 'var(--rk-text-secondary)' }}
+            >
+              rocketapp.contact@gmail.com
+            </a>
+          </div>
+        </div>
+      </footer>
     </div>
   );
 }

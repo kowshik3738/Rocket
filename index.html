@@ -10,6 +10,9 @@
     />
     <meta property="og:title" content="Rocket — Your people. Your orbit." />
     <meta property="og:description" content="A quieter place to share what matters, chat with friends, and watch together in real time." />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://rockett.ai.studio/" />
+    <link rel="canonical" href="https://rockett.ai.studio/" />
     <meta name="theme-color" content="#080A11" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -21,6 +24,26 @@
   </head>
   <body class="bg-[#080A11] text-[#F8FAFC] antialiased selection:bg-[#7052FF]/40">
     <div id="root"></div>
+    <noscript>
+      <main style="max-width:760px;margin:0 auto;padding:40px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#E2E8F0;line-height:1.6;">
+        <h1 style="color:#FFFFFF;">Rocket — Your people. Your orbit.</h1>
+        <p>Rocket is a private-first social app built for close friends. Share posts and stories, send real-time direct and group messages, place encrypted audio and video calls, and watch videos in sync with Together Party.</p>
+        <h2 style="color:#C4B5FD;">Key Features</h2>
+        <ul>
+          <li><strong>Social Orbit:</strong> Share updates, photos, and stories with public or approval-only private accounts.</li>
+          <li><strong>Live Chat &amp; HD Calls:</strong> Real-time messaging with read receipts, reactions, and encrypted audio/video calls.</li>
+          <li><strong>Together Party:</strong> Synchronized watch parties supporting YouTube and read-only streaming of videos you explicitly choose from your Google Drive.</li>
+          <li><strong>Privacy &amp; Safety:</strong> Optional App Lock, account privacy controls, email verification, and password reset.</li>
+        </ul>
+        <h2 style="color:#C4B5FD;">Google Drive Transparency</h2>
+        <p>Rocket requests read-only Google Drive access (<code>https://www.googleapis.com/auth/drive.readonly</code>) solely to stream videos you choose inside Together Party. Access tokens are used strictly in memory during active sessions and are never stored on disk or in any database.</p>
+        <p>
+          <a href="/privacy" style="color:#93C5FD;">Privacy Policy</a> ·
+          <a href="/terms" style="color:#93C5FD;">Terms of Service</a> ·
+          <a href="mailto:rocketapp.contact@gmail.com" style="color:#93C5FD;">rocketapp.contact@gmail.com</a>
+        </p>
+      </main>
+    </noscript>
     <script type="module" src="/src/web/main.tsx"></script>
   </body>
 </html>

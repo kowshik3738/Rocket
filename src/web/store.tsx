@@ -1441,32 +1441,34 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
     [outgoingRequests],
   );
 
-  // 2b. Posts feed scoped strictly to self + accepted friends (required by original rules)
+  // 2b. Posts feed scoped per author (self + accepted friends).
+  // Querying one author at a time avoids Firestore's per-query rule-lookup limits
+  // and ensures a single blocked, unfriended, or deleted friend never breaks the whole feed.
   useEffect(() => {
-    if (!authReady || !signedInUid) return;
+    if (!authReady || !signedInUid || auth.currentUser?.uid !== signedInUid) return;
     const uid = signedInUid;
-    const authors = friendIdsKey ? [uid, ...friendIdsKey.split(',').filter(Boolean)] : [uid];
-    const chunks: string[][] = [];
-    for (let i = 0; i < authors.length; i += 10) {
-      chunks.push(authors.slice(i, i + 10));
-    }
+    const friendList = friendIdsKey
+      ? Array.from(new Set(friendIdsKey.split(',').filter((id) => id && id !== uid))).slice(0, 50)
+      : [];
+    const authors = [uid, ...friendList];
 
     const unsubs: Array<() => void> = [];
-    const chunkResults = new Map<number, RawPostDoc[]>();
+    const authorResults = new Map<string, RawPostDoc[]>();
 
     const syncMerged = () => {
       const next: Record<string, RawPostDoc> = {};
-      for (const arr of chunkResults.values()) {
+      for (const arr of authorResults.values()) {
         for (const p of arr) next[p.postId] = p;
       }
       setRawPostsMap(next);
     };
 
-    chunks.forEach((chunk, idx) => {
+    authors.forEach((authorUid) => {
+      const isSelf = authorUid === uid;
       const postsQuery = query(
         collection(db, 'posts'),
-        where('authorUid', 'in', chunk),
-        limit(50),
+        where('authorUid', '==', authorUid),
+        limit(isSelf ? 50 : 30),
       );
       unsubs.push(
         onSnapshot(
@@ -1483,7 +1485,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
                 createdAt: tsToMillis(d.createdAt),
               });
             });
-            chunkResults.set(idx, list);
+            authorResults.set(authorUid, list);
             syncMerged();
 
             for (const p of list) {
@@ -1523,7 +1525,20 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
                 .catch(() => undefined);
             }
           },
-          (error) => handleFirestoreError(error, OperationType.LIST, 'posts'),
+          (error) => {
+            // If a friend's posts are blocked/unavailable (e.g. block, unfriend, or deleted account),
+            // clear only that friend's entries instead of crashing the whole feed.
+            if (!isSelf) {
+              authorResults.delete(authorUid);
+              syncMerged();
+              console.warn(`[Rocket Posts] Skipped posts for ${authorUid}:`, error?.message || error);
+              return;
+            }
+            if (auth.currentUser?.uid !== uid) {
+              return;
+            }
+            handleFirestoreError(error, OperationType.LIST, 'posts');
+          },
         ),
       );
     });

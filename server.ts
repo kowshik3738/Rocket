@@ -233,7 +233,7 @@ interface DirectCallServerState {
 }
 
 const directCalls = new Map<string, DirectCallServerState>();
-const VALID_DIRECT_CALL_SIGNALS = new Set(['offer', 'answer', 'candidate']);
+const VALID_DIRECT_CALL_SIGNALS = new Set(['offer', 'answer', 'candidate', 'media-state']);
 
 function getAuthenticatedClientsByUid(uid: string): ConnectedClient[] {
   const list: ConnectedClient[] = [];
@@ -6929,6 +6929,76 @@ async function startServer() {
     res.status(401).json({ error: 'Invalid username or password. Double-check your details or sign in with Google.' });
   });
 
+  app.post('/api/auth/forgot-password', async (req, res) => {
+    const rawIdentifier =
+      typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
+    if (!rawIdentifier || rawIdentifier.length > 254) {
+      res.status(400).json({ error: 'Enter your registered email address or username.' });
+      return;
+    }
+
+    const ip = getClientIp(req);
+    const normalizedId = rawIdentifier.toLowerCase();
+    if (
+      !checkRateBucket(signinRateBuckets, `fp_ip:${ip}`, 8, SIGNIN_RATE_WINDOW_MS) ||
+      !checkRateBucket(signinRateBuckets, `fp_id:${normalizedId}`, 4, SIGNIN_RATE_WINDOW_MS)
+    ) {
+      res.status(429).json({
+        error: 'Too many password reset requests. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+
+    const neutralResponse = {
+      ok: true,
+      message:
+        'If an account matches that email or username, we sent a password reset link. Check your inbox and spam folder.',
+    };
+
+    if (!FIREBASE_API_KEY) {
+      res.status(503).json({ error: 'Password reset service is temporarily unavailable.' });
+      return;
+    }
+
+    let targetEmail = '';
+    if (normalizedId.includes('@')) {
+      if (isValidRealEmail(normalizedId)) {
+        targetEmail = normalizedId;
+      }
+    } else {
+      const handle = normalizeHandle(normalizedId);
+      if (/^[a-z0-9_.]{3,24}$/.test(handle)) {
+        const entry = await lookupAuthIndex(handle);
+        if (entry?.email && isValidRealEmail(entry.email)) {
+          targetEmail = entry.email.trim().toLowerCase();
+        }
+      }
+    }
+
+    if (!targetEmail) {
+      res.json(neutralResponse);
+      return;
+    }
+
+    try {
+      await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            requestType: 'PASSWORD_RESET',
+            email: targetEmail,
+          }),
+        },
+      );
+    } catch {
+      // Return neutral response so we never leak account existence or internal errors
+    }
+
+    res.json(neutralResponse);
+  });
+
   // Push notification registration & message alert relay
   app.get('/api/push/status', requireAuth, async (req: AuthenticatedRequest, res) => {
     const uid = req.authUser?.uid || '';
@@ -7250,6 +7320,146 @@ async function startServer() {
       });
     } catch {
       res.status(502).json({ error: 'Could not reach Firebase to send password reset email.' });
+    }
+  });
+
+  app.post('/api/admin/users/update-email', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (!isAdminAuthUser(req.authUser)) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const targetUid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    const nextEmail =
+      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!targetUid || !/^[a-zA-Z0-9:_-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ error: 'Valid target user ID is required.' });
+      return;
+    }
+    if (!nextEmail || !isValidRealEmail(nextEmail)) {
+      res.status(400).json({ error: 'Please enter a valid real email address (e.g. name@gmail.com).' });
+      return;
+    }
+    if (isAdminEmailString(nextEmail)) {
+      res.status(400).json({ error: 'That email is reserved for the admin account.' });
+      return;
+    }
+    if (targetUid === req.authUser?.uid) {
+      res.status(400).json({ error: 'You cannot change your own admin email from this panel.' });
+      return;
+    }
+    if (!FCM_ACCOUNT) {
+      res.status(503).json({ error: 'Server Firebase Admin credentials are not configured.' });
+      return;
+    }
+    const targetUser = await lookupFirebaseAuthUserByUid(targetUid);
+    if (!targetUser) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    if (isAdminEmailString(targetUser.email)) {
+      res.status(400).json({ error: 'Admin accounts cannot be modified here.' });
+      return;
+    }
+    const accessToken = await getIdentityAccessToken();
+    if (!accessToken) {
+      res.status(503).json({ error: 'Could not obtain Firebase Admin access token.' });
+      return;
+    }
+
+    try {
+      // Prevent hijacking or colliding with an email already belonging to another user
+      const checkResp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+          FCM_ACCOUNT.projectId,
+        )}/accounts:lookup`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ email: [nextEmail] }),
+        },
+      );
+      if (checkResp.ok) {
+        const checkData = (await checkResp.json().catch(() => ({}))) as {
+          users?: Array<{ localId?: string }>;
+        };
+        const conflict = (checkData.users || []).find((u) => u.localId && u.localId !== targetUid);
+        if (conflict) {
+          res.status(409).json({
+            error: 'That email address is already linked to another Rocket account.',
+          });
+          return;
+        }
+      }
+
+      const resp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+          FCM_ACCOUNT.projectId,
+        )}/accounts:update`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            localId: targetUid,
+            email: nextEmail,
+            emailVerified: true,
+          }),
+        },
+      );
+      const body = (await resp.json().catch(() => ({}))) as { error?: { message?: string } };
+      if (!resp.ok) {
+        const rawErr = body.error?.message || 'Failed to update user email.';
+        if (rawErr.includes('EMAIL_EXISTS')) {
+          res.status(409).json({
+            error: 'That email address is already linked to another Rocket account.',
+          });
+          return;
+        }
+        res.status(400).json({ error: rawErr });
+        return;
+      }
+
+      // Sync username -> email index and appLockStates metadata so username login and Forgot Password work immediately
+      const existingLock =
+        (await fetchAppLockStateFromFirestore(targetUid)) || appLockStates.get(targetUid);
+      let usernameLower = normalizeHandle(existingLock?.username || '');
+      if (!usernameLower) {
+        const profiles = await fetchFirestoreUsersProfileMap();
+        const prof = profiles.get(targetUid);
+        usernameLower = normalizeHandle(prof?.username || '');
+      }
+      const now = Date.now();
+      if (usernameLower && /^[a-z0-9_.]{3,24}$/.test(usernameLower)) {
+        await persistAuthIndexEntry({
+          uid: targetUid,
+          email: nextEmail,
+          usernameLower,
+          updatedAt: now,
+        });
+      }
+      if (existingLock) {
+        await persistAppLockStateRecord({
+          ...existingLock,
+          email: nextEmail,
+          username: usernameLower || existingLock.username,
+          updatedAt: now,
+        });
+      }
+
+      res.json({
+        ok: true,
+        uid: targetUid,
+        email: nextEmail,
+        username: usernameLower,
+        message: `Email updated to ${nextEmail}. They can now sign in with Google or reset their password.`,
+      });
+    } catch {
+      res.status(502).json({ error: 'Could not reach Firebase Auth to update email.' });
     }
   });
 
@@ -7790,43 +8000,170 @@ async function startServer() {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Privacy Policy - Rocket</title>
+  <title>Privacy Policy — Rocket</title>
+  <meta name="description" content="Rocket Privacy Policy explaining how we collect, use, store, protect, and delete your data, including Google Sign-In and Google Drive read-only access for Together Party.">
+  <link rel="canonical" href="https://rockett.ai.studio/privacy">
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #080A11; color: #E2E8F0; line-height: 1.6; margin: 0; padding: 32px 20px; }
-    .container { max-width: 760px; margin: 0 auto; background: #0E121E; padding: 32px; border-radius: 18px; border: 1px solid #1E2538; }
-    h1 { color: #FFFFFF; font-size: 26px; margin-top: 0; }
-    h2 { color: #A78BFA; font-size: 18px; margin-top: 24px; }
-    p, li { color: #CBD5E1; font-size: 14px; }
-    a { color: #818CF8; }
-    .badge { display: inline-block; background: #7052FF22; color: #A78BFA; border: 1px solid #7052FF55; padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: bold; margin-bottom: 12px; }
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif; background: #080A11; color: #E2E8F0; line-height: 1.65; margin: 0; padding: 0; }
+    .topbar { border-bottom: 1px solid #1E2538; background: #0B0F1A; }
+    .topbar-inner { max-width: 860px; margin: 0 auto; padding: 16px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .brand { color: #FFFFFF; font-weight: 800; font-size: 17px; text-decoration: none; letter-spacing: -0.02em; display: inline-flex; align-items: center; gap: 8px; }
+    .brand-dot { width: 10px; height: 10px; border-radius: 999px; background: #7052FF; display: inline-block; }
+    nav { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; }
+    nav a { color: #94A3B8; text-decoration: none; font-weight: 600; }
+    nav a:hover, nav a.active { color: #FFFFFF; }
+    .wrap { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+    .container { background: #0E121E; padding: 36px 32px; border-radius: 20px; border: 1px solid #1E2538; }
+    h1 { color: #FFFFFF; font-size: 28px; margin: 8px 0 6px; letter-spacing: -0.02em; }
+    .meta { color: #94A3B8; font-size: 13px; margin: 0 0 24px; }
+    h2 { color: #C4B5FD; font-size: 18px; margin: 28px 0 10px; padding-top: 14px; border-top: 1px solid #1B2234; }
+    h3 { color: #F1F5F9; font-size: 15px; margin: 16px 0 6px; }
+    p, li { color: #CBD5E1; font-size: 14.5px; }
+    ul { padding-left: 20px; margin: 8px 0 14px; }
+    li { margin-bottom: 6px; }
+    a { color: #93C5FD; }
+    code { background: #161C2E; border: 1px solid #252E47; padding: 2px 6px; border-radius: 6px; font-size: 12.5px; color: #E2E8F0; word-break: break-all; }
+    .badge { display: inline-block; background: rgba(112, 82, 255, 0.16); color: #C4B5FD; border: 1px solid rgba(112, 82, 255, 0.4); padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; }
+    .callout { background: #121728; border: 1px solid #283252; border-left: 3px solid #7052FF; border-radius: 10px; padding: 14px 16px; margin: 14px 0; }
+    .callout p { margin: 0; color: #E2E8F0; }
+    .footer { max-width: 860px; margin: 0 auto; padding: 0 20px 40px; text-align: center; color: #64748B; font-size: 12.5px; }
+    .footer a { color: #94A3B8; text-decoration: none; margin: 0 8px; }
+    .footer a:hover { color: #FFFFFF; }
+    @media (max-width: 600px) { .container { padding: 24px 18px; } h1 { font-size: 24px; } }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="badge">Rocket App</div>
-    <h1>Privacy Policy</h1>
-    <p>Last updated: December 2026</p>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/"><span class="brand-dot"></span>Rocket</a>
+      <nav aria-label="Site navigation">
+        <a href="/">Home</a>
+        <a href="/privacy" class="active">Privacy Policy</a>
+        <a href="/terms">Terms of Service</a>
+      </nav>
+    </div>
+  </header>
 
-    <h2>1. Overview</h2>
-    <p>Rocket ("we", "our", or "the app") provides real-time chat, media sharing, and synchronized watch parties ("Together Party"). We respect your privacy and are committed to protecting your personal data.</p>
+  <main class="wrap">
+    <article class="container">
+      <div class="badge">Rocket App · Privacy &amp; Data Protection</div>
+      <h1>Privacy Policy</h1>
+      <p class="meta">Effective Date: December 26, 2026 &nbsp;·&nbsp; Last Updated: December 26, 2026 &nbsp;·&nbsp; Website: <a href="https://rockett.ai.studio">https://rockett.ai.studio</a></p>
 
-    <h2>2. Google Drive Access & Usage</h2>
-    <p>When you use Rocket's Together Party feature to stream videos from Google Drive:</p>
-    <ul>
-      <li>Rocket requests <strong>read-only access</strong> (<code>https://www.googleapis.com/auth/drive.readonly</code>) solely to read video file metadata and stream the video you explicitly choose.</li>
-      <li>Google OAuth access tokens are handled strictly in-memory during active sessions and are <strong>never stored on persistent disk, database, or Firestore</strong>.</li>
-      <li>We do not modify, delete, download, or share your Drive files with any third party. Your private Drive contents remain entirely yours.</li>
-    </ul>
+      <p>Welcome to <strong>Rocket</strong> ("Rocket", "we", "our", or "us"). Rocket is a social communication platform that lets users share posts and stories, exchange direct and group messages, place real-time audio and video calls, and watch videos together in synchronized watch parties ("Together Party"). This Privacy Policy explains clearly what information we collect, how we use and protect it, how we handle Google user data, and the choices and rights you have over your personal information.</p>
 
-    <h2>3. Information We Collect</h2>
-    <p>Rocket only collects minimal account details required for application functionality: display name, username, authentication email, and profile avatar. Messages and media uploads are securely transmitted using encrypted channels.</p>
+      <h2>1. Information We Collect</h2>
+      <p>We collect only the information necessary to operate, secure, and improve Rocket:</p>
+      <h3>a. Account &amp; Profile Information</h3>
+      <ul>
+        <li>Display name, chosen username (handle), email address, email verification status, and account privacy setting (public or private).</li>
+        <li>Profile photo (either uploaded by you or provided by Google Sign-In when you choose to sign in with Google).</li>
+        <li>Authentication credentials managed securely through Firebase Authentication (passwords are never stored in plain text).</li>
+      </ul>
+      <h3>b. User-Generated Content &amp; Social Graph</h3>
+      <ul>
+        <li>Posts, captions, stories, comments, likes, bookmarks, and media files (images or videos) you intentionally upload and share.</li>
+        <li>Friend lists, friend requests, follow relationships, and blocked-user lists.</li>
+        <li>Direct messages, group chat messages, reactions, shared attachments, and Together Party room chat messages.</li>
+      </ul>
+      <h3>c. Real-Time Calling &amp; Watch Party Metadata</h3>
+      <ul>
+        <li>Temporary call signaling data (WebRTC session descriptions, ICE candidates, call status, and mute/camera-off indicators) used solely to connect audio and video calls and keep watch parties synchronized between participants.</li>
+        <li>Audio and video media streams in calls are transmitted directly between devices or via encrypted transport and are <strong>not recorded</strong> by Rocket.</li>
+      </ul>
+      <h3>d. Security, Support &amp; Technical Information</h3>
+      <ul>
+        <li>Optional App Lock settings (stored as salted hashes / account lock flags) if you enable App Lock on your device.</li>
+        <li>Push notification device tokens (so you can receive message and call notifications when enabled).</li>
+        <li>Limited security and anti-abuse logs such as IP-based rate-limit counters (for login, OTP verification, and password reset requests), account suspension/lock status, and essential error diagnostics.</li>
+      </ul>
 
-    <h2>4. Data Sharing & Security</h2>
-    <p>We do not sell, rent, or monetize your personal information or media. Data stored in Rocket is safeguarded using industry-standard Firebase security rules and encrypted transport.</p>
+      <h2>2. How We Use Your Information</h2>
+      <p>We use the information described above strictly to:</p>
+      <ul>
+        <li>Create, authenticate, and manage your Rocket account (including sending email verification codes and password reset links you request).</li>
+        <li>Deliver core app features: social feed, stories, friend connections, real-time messaging, audio/video calling, notifications, and Together Party watch sessions.</li>
+        <li>Stream video files you explicitly select from your Google Drive inside a Together Party room.</li>
+        <li>Protect users and enforce safety by preventing spam, abuse, unauthorized access, and account hijacking.</li>
+        <li>Respond to support, privacy, and data-deletion requests sent to <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a>.</li>
+      </ul>
+      <p>We <strong>do not</strong> sell your personal data, display third-party behavioral ads, or use your private messages or Google Drive files to train artificial intelligence or machine learning models.</p>
 
-    <h2>5. Contact Us</h2>
-    <p>If you have any questions or requests regarding your data, contact us at: <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a>.</p>
-  </div>
+      <h2>3. Google API Services &amp; Google User Data (Limited Use)</h2>
+      <p>Rocket integrates with Google Sign-In and the Google Drive API only when you choose to use those features:</p>
+      <ul>
+        <li><strong>Google Sign-In scopes (<code>openid</code>, <code>email</code>, <code>profile</code>):</strong> Used strictly to verify your identity, create or sign into your Rocket account, and populate your initial display name, verified email address, and profile avatar.</li>
+        <li><strong>Google Drive read-only scope (<code>https://www.googleapis.com/auth/drive.readonly</code>):</strong> Requested only when you connect Google Drive inside Rocket's <strong>Together Party</strong> feature to browse or stream a video file you explicitly choose.</li>
+      </ul>
+      <h3>How Google Drive Data Is Handled</h3>
+      <ul>
+        <li><strong>Read-only access:</strong> Rocket can only read file metadata and stream content for the video you select. Rocket cannot edit, move, upload, share, or delete any file in your Google Drive.</li>
+        <li><strong>In-memory OAuth tokens only:</strong> Google Drive OAuth access tokens are handled solely in temporary server/session memory while an active stream is running and are <strong>never written to disk, Cloud Firestore, or any persistent database</strong>.</li>
+        <li><strong>No unauthorized sharing or retention:</strong> We do not download copies of your Drive files for permanent storage, do not share Drive contents with third parties, and discard streaming tokens when the watch session ends or expires.</li>
+        <li><strong>Revoking Google access:</strong> You may revoke Rocket's access to your Google account at any time by visiting your <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Google Account Third-Party Permissions</a> page.</li>
+      </ul>
+      <div class="callout">
+        <p><strong>Google API Limited Use Disclosure:</strong> Rocket's use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+      </div>
+
+      <h2>4. Data Sharing &amp; Third-Party Service Providers</h2>
+      <p>We do not sell, rent, or trade your personal information. We share limited data only with trusted infrastructure providers required to run Rocket:</p>
+      <ul>
+        <li><strong>Google Firebase (Authentication, Cloud Firestore, Cloud Messaging):</strong> Provides account authentication, encrypted cloud database storage, and push notification delivery.</li>
+        <li><strong>Google Drive API &amp; YouTube:</strong> Used only when you actively choose to stream a Drive video or play an embedded YouTube video in Together Party. Their respective privacy policies govern content hosted on their platforms.</li>
+        <li><strong>Email Delivery Infrastructure:</strong> Used strictly to deliver one-time verification codes (OTP) and password reset links requested by you or your account administrator.</li>
+        <li><strong>Legal &amp; Safety Obligations:</strong> We may disclose information if required by applicable law, court order, or when reasonably necessary to prevent harm, fraud, or security threats.</li>
+      </ul>
+
+      <h2>5. Data Storage, Security &amp; Encryption</h2>
+      <ul>
+        <li>All communications between Rocket apps, web browsers, and backend servers are encrypted in transit using HTTPS/TLS.</li>
+        <li>Real-time audio and video calls use encrypted WebRTC transport.</li>
+        <li>Database access is protected by Firebase Security Rules and server-side authentication verification so users can only read and modify data they are authorized to access.</li>
+        <li>Administrative controls (such as password reset dispatch, suspicious-account locking, and permanent account deletion) are strictly restricted to verified authorized administrators.</li>
+      </ul>
+
+      <h2>6. Data Retention &amp; Deletion</h2>
+      <ul>
+        <li><strong>Active accounts:</strong> We retain your profile, posts, messages, and friendships for as long as your account remains active so the app functions properly.</li>
+        <li><strong>Google Drive session tokens:</strong> Retained only in memory during the active streaming session and discarded immediately when you disconnect, leave the party, or the token expires.</li>
+        <li><strong>Rate-limit &amp; temporary OTP records:</strong> Automatically expire after a short window (minutes to hours).</li>
+        <li><strong>Account &amp; data deletion:</strong> You may request permanent deletion of your account and associated personal data at any time by emailing <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a> from your registered email address (or via an administrator). Verified deletion requests permanently remove your authentication record, profile data, and index entries within 30 days, except where limited retention is required by law.</li>
+      </ul>
+
+      <h2>7. Your Privacy Rights &amp; Controls</h2>
+      <p>Depending on where you live, you have the right to:</p>
+      <ul>
+        <li><strong>Access &amp; update:</strong> View and edit your profile name, username, avatar, and privacy mode (Public or Private) inside the app.</li>
+        <li><strong>Control connections:</strong> Approve or decline friend requests and block other users at any time.</li>
+        <li><strong>Delete data:</strong> Delete posts, stories, or request permanent account deletion.</li>
+        <li><strong>Revoke permissions:</strong> Disconnect Google Drive or revoke Google Sign-In permissions anytime from your Google Account settings or disable camera, microphone, and notification permissions in your device settings.</li>
+      </ul>
+
+      <h2>8. Cookies &amp; Local Browser Storage</h2>
+      <p>Rocket uses essential browser/device storage (such as Firebase authentication persistence, theme preferences, audio sensitivity settings, and optional local App Lock preferences) strictly to keep the app working smoothly. We do not use third-party advertising cookies or cross-site tracking pixels.</p>
+
+      <h2>9. Children's Privacy</h2>
+      <p>Rocket is not directed to children under the age of 13 (or the minimum age required by local law). We do not knowingly collect personal information from children. If you believe a child has provided us with personal data, please contact <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a> and we will promptly investigate and delete the account.</p>
+
+      <h2>10. Changes to This Privacy Policy</h2>
+      <p>We may update this Privacy Policy periodically as Rocket adds new features or as legal requirements evolve. When we make updates, we will revise the "Last Updated" date at the top of this page. Continued use of Rocket after changes are posted indicates your acceptance of the updated policy.</p>
+
+      <h2>11. Contact Us</h2>
+      <p>If you have any questions, privacy concerns, Google data inquiries, or deletion requests, please contact the Rocket team at:</p>
+      <p><strong>Email:</strong> <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a><br>
+      <strong>App URL:</strong> <a href="https://rockett.ai.studio">https://rockett.ai.studio</a></p>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <a href="/">Home</a> ·
+    <a href="/privacy">Privacy Policy</a> ·
+    <a href="/terms">Terms of Service</a> ·
+    <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a>
+    <p style="margin-top:10px;">© 2026 Rocket App. All rights reserved.</p>
+  </footer>
 </body>
 </html>`);
   });
@@ -7839,38 +8176,95 @@ async function startServer() {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Terms of Service - Rocket</title>
+  <title>Terms of Service — Rocket</title>
+  <meta name="description" content="Terms of Service governing your use of Rocket, including accounts, content guidelines, real-time calls, and Google Drive Together Party integration.">
+  <link rel="canonical" href="https://rockett.ai.studio/terms">
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #080A11; color: #E2E8F0; line-height: 1.6; margin: 0; padding: 32px 20px; }
-    .container { max-width: 760px; margin: 0 auto; background: #0E121E; padding: 32px; border-radius: 18px; border: 1px solid #1E2538; }
-    h1 { color: #FFFFFF; font-size: 26px; margin-top: 0; }
-    h2 { color: #A78BFA; font-size: 18px; margin-top: 24px; }
-    p, li { color: #CBD5E1; font-size: 14px; }
-    a { color: #818CF8; }
-    .badge { display: inline-block; background: #7052FF22; color: #A78BFA; border: 1px solid #7052FF55; padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: bold; margin-bottom: 12px; }
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif; background: #080A11; color: #E2E8F0; line-height: 1.65; margin: 0; padding: 0; }
+    .topbar { border-bottom: 1px solid #1E2538; background: #0B0F1A; }
+    .topbar-inner { max-width: 860px; margin: 0 auto; padding: 16px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .brand { color: #FFFFFF; font-weight: 800; font-size: 17px; text-decoration: none; letter-spacing: -0.02em; display: inline-flex; align-items: center; gap: 8px; }
+    .brand-dot { width: 10px; height: 10px; border-radius: 999px; background: #7052FF; display: inline-block; }
+    nav { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; }
+    nav a { color: #94A3B8; text-decoration: none; font-weight: 600; }
+    nav a:hover, nav a.active { color: #FFFFFF; }
+    .wrap { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+    .container { background: #0E121E; padding: 36px 32px; border-radius: 20px; border: 1px solid #1E2538; }
+    h1 { color: #FFFFFF; font-size: 28px; margin: 8px 0 6px; letter-spacing: -0.02em; }
+    .meta { color: #94A3B8; font-size: 13px; margin: 0 0 24px; }
+    h2 { color: #C4B5FD; font-size: 18px; margin: 28px 0 10px; padding-top: 14px; border-top: 1px solid #1B2234; }
+    p, li { color: #CBD5E1; font-size: 14.5px; }
+    ul { padding-left: 20px; margin: 8px 0 14px; }
+    li { margin-bottom: 6px; }
+    a { color: #93C5FD; }
+    .badge { display: inline-block; background: rgba(112, 82, 255, 0.16); color: #C4B5FD; border: 1px solid rgba(112, 82, 255, 0.4); padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; }
+    .footer { max-width: 860px; margin: 0 auto; padding: 0 20px 40px; text-align: center; color: #64748B; font-size: 12.5px; }
+    .footer a { color: #94A3B8; text-decoration: none; margin: 0 8px; }
+    .footer a:hover { color: #FFFFFF; }
+    @media (max-width: 600px) { .container { padding: 24px 18px; } h1 { font-size: 24px; } }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="badge">Rocket App</div>
-    <h1>Terms of Service</h1>
-    <p>Last updated: December 2026</p>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/"><span class="brand-dot"></span>Rocket</a>
+      <nav aria-label="Site navigation">
+        <a href="/">Home</a>
+        <a href="/privacy">Privacy Policy</a>
+        <a href="/terms" class="active">Terms of Service</a>
+      </nav>
+    </div>
+  </header>
 
-    <h2>1. Acceptance of Terms</h2>
-    <p>By creating an account or using Rocket, you agree to these Terms of Service. If you do not agree, do not use the application.</p>
+  <main class="wrap">
+    <article class="container">
+      <div class="badge">Rocket App · Terms &amp; Conditions</div>
+      <h1>Terms of Service</h1>
+      <p class="meta">Effective Date: December 26, 2026 &nbsp;·&nbsp; Last Updated: December 26, 2026 &nbsp;·&nbsp; Website: <a href="https://rockett.ai.studio">https://rockett.ai.studio</a></p>
 
-    <h2>2. User Conduct & Content</h2>
-    <p>You agree not to upload, transmit, or share illegal content, malicious software, or material that infringes third-party intellectual property rights.</p>
+      <h2>1. Acceptance of Terms</h2>
+      <p>By creating an account or accessing Rocket at <a href="https://rockett.ai.studio">https://rockett.ai.studio</a> or through the Rocket mobile app, you agree to these Terms of Service and our <a href="/privacy">Privacy Policy</a>. If you do not agree, please do not use Rocket.</p>
 
-    <h2>3. Third-Party Integrations</h2>
-    <p>Rocket provides integration with third-party services such as Google Drive and YouTube. Your use of these services is subject to their respective terms and privacy policies.</p>
+      <h2>2. Eligibility &amp; Accounts</h2>
+      <ul>
+        <li>You must be at least 13 years old (or the minimum legal age in your country) to use Rocket.</li>
+        <li>You are responsible for maintaining the confidentiality of your account credentials and for all activity under your account.</li>
+        <li>You agree to provide accurate registration information, including a valid email address for account verification and password recovery.</li>
+      </ul>
 
-    <h2>4. Termination</h2>
-    <p>We reserve the right to suspend or terminate accounts that violate these terms or compromise the safety of other users.</p>
+      <h2>3. User Conduct &amp; Content</h2>
+      <p>You retain ownership of the content you post and share on Rocket. By using the service, you agree not to:</p>
+      <ul>
+        <li>Upload, stream, or share illegal content, malware, spam, or material that violates another party's copyright or intellectual property rights.</li>
+        <li>Harass, impersonate, threaten, or compromise the privacy or safety of other users.</li>
+        <li>Attempt to bypass security controls, scrape private user data, or disrupt Rocket's servers or real-time calling infrastructure.</li>
+      </ul>
 
-    <h2>5. Contact</h2>
-    <p>For inquiries regarding these terms, reach us at: <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a>.</p>
-  </div>
+      <h2>4. Third-Party Services &amp; Google Drive</h2>
+      <p>Rocket offers optional integrations with third-party services including Google Sign-In, Google Drive (read-only streaming inside Together Party), and YouTube. Your use of those services is governed by their respective terms and privacy policies. Rocket only streams videos you are authorized to access and explicitly select.</p>
+
+      <h2>5. Account Suspension &amp; Termination</h2>
+      <p>We reserve the right to temporarily lock or permanently terminate accounts that violate these Terms, exhibit suspicious activity, or jeopardize the safety of other users. If you believe your account was locked in error, please contact <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a>.</p>
+
+      <h2>6. Availability &amp; Disclaimer</h2>
+      <p>Rocket is provided on an "as is" and "as available" basis. While we strive to keep messaging, calling, and watch parties reliable and secure, we cannot guarantee uninterrupted service at all times.</p>
+
+      <h2>7. Changes to These Terms</h2>
+      <p>We may update these Terms from time to time. Updated terms take effect when posted on this page with an updated "Last Updated" date.</p>
+
+      <h2>8. Contact Us</h2>
+      <p>For questions regarding these Terms of Service or account inquiries, reach us at <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a>.</p>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <a href="/">Home</a> ·
+    <a href="/privacy">Privacy Policy</a> ·
+    <a href="/terms">Terms of Service</a> ·
+    <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a>
+    <p style="margin-top:10px;">© 2026 Rocket App. All rights reserved.</p>
+  </footer>
 </body>
 </html>`);
   });

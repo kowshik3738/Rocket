@@ -75,6 +75,57 @@ export async function adminSendPasswordReset(uid: string): Promise<{
   }
 }
 
+export async function adminUpdateUserEmail(
+  uid: string,
+  email: string,
+): Promise<{ ok: boolean; email?: string; message?: string; error?: string }> {
+  try {
+    const token = await getIdTokenOrNull();
+    if (!token) return { ok: false, error: 'Not signed in.' };
+    const resp = await fetch(apiUrl('/api/admin/users/update-email'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ uid, email: email.trim().toLowerCase() }),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      email?: string;
+      message?: string;
+      error?: string;
+    };
+    if (!resp.ok) {
+      return { ok: false, error: data.error || 'Could not update email address.' };
+    }
+    return { ok: true, email: data.email, message: data.message };
+  } catch {
+    return { ok: false, error: 'Network error. Please try again.' };
+  }
+}
+
+export async function requestPasswordReset(
+  identifier: string,
+): Promise<{ ok: boolean; message?: string; error?: string }> {
+  try {
+    const resp = await fetch(apiUrl('/api/auth/forgot-password'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: identifier.trim() }),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      message?: string;
+      error?: string;
+    };
+    if (!resp.ok) {
+      return { ok: false, error: data.error || 'Could not request password reset.' };
+    }
+    return { ok: true, message: data.message };
+  } catch {
+    return { ok: false, error: 'Network error. Please try again.' };
+  }
+}
+
 export async function adminSetUserLocked(
   uid: string,
   locked: boolean,

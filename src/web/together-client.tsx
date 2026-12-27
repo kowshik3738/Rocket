@@ -31,6 +31,7 @@ import {
   subscribeFirestoreCandidates,
   subscribeIncomingFirestoreCalls,
   transitionFirestoreCallPhase,
+  updateFirestoreCallMediaState,
   type FirestoreIncomingCall,
 } from './firestore-calls';
 import { notifyServerOfCall, type PushIncomingCallPayload } from './push';
@@ -129,6 +130,9 @@ interface TogetherContextValue {
   remoteCallStream: MediaStream | null;
   isCallMicMuted: boolean;
   isCallCameraOff: boolean;
+  isRemoteCameraOff: boolean;
+  callAudioBoost: 'normal' | 'high' | 'max';
+  cycleCallAudioBoost: () => void;
   callFacingMode: 'user' | 'environment';
   isCallMinimized: boolean;
   isIncomingSilenced: boolean;
@@ -164,41 +168,135 @@ const RTC_CONFIG: RTCConfiguration = {
   ],
 };
 
+export type CallAudioBoostLevel = 'normal' | 'high' | 'max';
+
+const CALL_AUDIO_BOOST_KEY = 'rocket_call_audio_boost';
+
+function readInitialCallAudioBoost(): CallAudioBoostLevel {
+  if (typeof window === 'undefined') return 'max';
+  try {
+    const raw = window.localStorage.getItem(CALL_AUDIO_BOOST_KEY);
+    if (raw === 'normal' || raw === 'high' || raw === 'max') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 'max';
+}
+
+function tuneSdpForCallQuality(sdp: string | undefined): string | undefined {
+  if (!sdp) return sdp;
+  const lines = sdp.split('\r\n');
+  let opusPayload: string | null = null;
+  for (const line of lines) {
+    const m = /^a=rtpmap:(\d+)\s+opus\/48000/i.exec(line);
+    if (m) {
+      opusPayload = m[1];
+      break;
+    }
+  }
+  if (!opusPayload) return sdp;
+  const fmtpPrefix = `a=fmtp:${opusPayload} `;
+  let updated = false;
+  const out = lines.map((line) => {
+    if (line.startsWith(fmtpPrefix)) {
+      updated = true;
+      let params = line.slice(fmtpPrefix.length);
+      params = params.replace(/;?\s*usedtx=\d+/gi, '');
+      params = params.replace(/;?\s*maxaveragebitrate=\d+/gi, '');
+      params = `${params};usedtx=0;maxaveragebitrate=64000`.replace(/^;/, '');
+      return `${fmtpPrefix}${params}`;
+    }
+    return line;
+  });
+  if (!updated) {
+    const idx = out.findIndex((l) => l.startsWith(`a=rtpmap:${opusPayload} `));
+    if (idx !== -1) {
+      out.splice(idx + 1, 0, `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000`);
+    }
+  }
+  return out.join('\r\n');
+}
+
+function boostPeerConnectionQuality(pc: RTCPeerConnection | null): void {
+  if (!pc) return;
+  try {
+    for (const sender of pc.getSenders()) {
+      if (!sender.track || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
+        continue;
+      }
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      if (sender.track.kind === 'video') {
+        params.degradationPreference = 'maintain-resolution';
+        params.encodings[0].maxBitrate = 2_500_000;
+        params.encodings[0].maxFramerate = 30;
+        params.encodings[0].scaleResolutionDownBy = 1;
+      } else if (sender.track.kind === 'audio') {
+        params.encodings[0].maxBitrate = 64_000;
+      }
+      void sender.setParameters(params).catch(() => undefined);
+    }
+  } catch {
+    // ignore unsupported sender parameter fields on older WebViews
+  }
+}
+
 async function acquireCallMediaStream(
   kind: DirectCallKind,
+  audioBoost: CallAudioBoostLevel,
   onFallbackAudioOnly?: () => void,
 ): Promise<MediaStream> {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error('MediaDevices unavailable');
   }
+  // Keep echo cancellation ON to prevent speaker feedback, disable aggressive noise suppression
+  // in high/max sensitivity modes so distant/surrounding sounds are captured clearly.
+  const audioConstraints: MediaTrackConstraints = {
+    echoCancellation: true,
+    noiseSuppression: audioBoost === 'normal',
+    autoGainControl: true,
+    channelCount: { ideal: 1 },
+    sampleRate: { ideal: 48000 },
+  };
+  const hdVideoConstraints: MediaTrackConstraints = {
+    facingMode: { ideal: 'user' },
+    width: { ideal: 1280, min: 640 },
+    height: { ideal: 720, min: 480 },
+    frameRate: { ideal: 30, min: 15 },
+  };
   try {
     return await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-      video:
-        kind === 'video'
-          ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
-          : false,
+      audio: audioConstraints,
+      video: kind === 'video' ? hdVideoConstraints : false,
     });
   } catch {
     try {
       return await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: kind === 'video',
+        audio: audioConstraints,
+        video:
+          kind === 'video'
+            ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
+            : false,
       });
-    } catch (err) {
-      if (kind === 'video') {
-        const audioOnly = await navigator.mediaDevices.getUserMedia({
+    } catch {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
           audio: true,
-          video: false,
+          video: kind === 'video',
         });
-        onFallbackAudioOnly?.();
-        return audioOnly;
+      } catch (err) {
+        if (kind === 'video') {
+          const audioOnly = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: false,
+          });
+          onFallbackAudioOnly?.();
+          return audioOnly;
+        }
+        throw err;
       }
-      throw err;
     }
   }
 }
@@ -224,6 +322,12 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
   const [remoteCallStream, setRemoteCallStream] = useState<MediaStream | null>(null);
   const [isCallMicMuted, setIsCallMicMuted] = useState(false);
   const [isCallCameraOff, setIsCallCameraOff] = useState(false);
+  const isCallCameraOffRef = useRef(false);
+  isCallCameraOffRef.current = isCallCameraOff;
+  const [isRemoteCameraOff, setIsRemoteCameraOff] = useState(false);
+  const [callAudioBoost, setCallAudioBoost] = useState<CallAudioBoostLevel>(() => readInitialCallAudioBoost());
+  const callAudioBoostRef = useRef<CallAudioBoostLevel>(callAudioBoost);
+  callAudioBoostRef.current = callAudioBoost;
   const [callFacingMode, setCallFacingMode] = useState<'user' | 'environment'>('user');
   const callFacingModeRef = useRef<'user' | 'environment'>('user');
   callFacingModeRef.current = callFacingMode;
@@ -373,6 +477,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
     setRemoteCallStream(null);
     setIsCallMicMuted(false);
     setIsCallCameraOff(false);
+    setIsRemoteCameraOff(false);
     setCallFacingMode('user');
     setIsCallMinimized(false);
     setIsIncomingCallExpanded(false);
@@ -1199,6 +1304,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
               window.setTimeout(() => applyNativeCallAudioRoute(callAudioRouteRef.current), 250);
               window.setTimeout(() => applyNativeCallAudioRoute(callAudioRouteRef.current), 950);
             }
+            boostPeerConnectionQuality(pc);
+            sendWs({
+              type: 'call:signal',
+              callId,
+              signalType: 'media-state',
+              payload: { cameraOff: isCallCameraOffRef.current },
+            });
           };
 
           const handleIceFailure = () => {
@@ -1253,8 +1365,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           if (cur.isCaller) {
             void (async () => {
               try {
-                const offer = await pc.createOffer();
+                const rawOffer = await pc.createOffer();
+                const offer: RTCSessionDescriptionInit = {
+                  type: rawOffer.type,
+                  sdp: tuneSdpForCallQuality(rawOffer.sdp),
+                };
                 await pc.setLocalDescription(offer);
+                boostPeerConnectionQuality(pc);
                 sendWs({
                   type: 'call:signal',
                   callId,
@@ -1276,8 +1393,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
                   await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => undefined);
                 }
                 directCallPendingCandidatesRef.current = [];
-                const answer = await pc.createAnswer();
+                const rawAnswer = await pc.createAnswer();
+                const answer: RTCSessionDescriptionInit = {
+                  type: rawAnswer.type,
+                  sdp: tuneSdpForCallQuality(rawAnswer.sdp),
+                };
                 await pc.setLocalDescription(answer);
+                boostPeerConnectionQuality(pc);
                 sendWs({
                   type: 'call:signal',
                   callId,
@@ -1296,6 +1418,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           const callId = String(msg.callId || '');
           const signalType = String(msg.signalType || '');
           if (activeCallRef.current?.callId !== callId) return;
+          if (signalType === 'media-state' && msg.payload && typeof msg.payload === 'object') {
+            const payload = msg.payload as { cameraOff?: unknown };
+            if (typeof payload.cameraOff === 'boolean') {
+              setIsRemoteCameraOff(payload.cameraOff);
+            }
+            return;
+          }
           const pc = directCallPcRef.current;
           if (!pc) {
             // Buffer offer/candidates if they arrived slightly before call:accepted finished creating pc
@@ -1318,8 +1447,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
                   await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => undefined);
                 }
                 directCallPendingCandidatesRef.current = [];
-                const answer = await pc.createAnswer();
+                const rawAnswer = await pc.createAnswer();
+                const answer: RTCSessionDescriptionInit = {
+                  type: rawAnswer.type,
+                  sdp: tuneSdpForCallQuality(rawAnswer.sdp),
+                };
                 await pc.setLocalDescription(answer);
+                boostPeerConnectionQuality(pc);
                 sendWs({
                   type: 'call:signal',
                   callId,
@@ -1332,6 +1466,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
                   await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => undefined);
                 }
                 directCallPendingCandidatesRef.current = [];
+                boostPeerConnectionQuality(pc);
               } else if (signalType === 'candidate' && msg.payload) {
                 const cand = msg.payload as RTCIceCandidateInit;
                 if (pc.remoteDescription) {
@@ -2517,6 +2652,35 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       remoteCallStream,
       isCallMicMuted,
       isCallCameraOff,
+      isRemoteCameraOff,
+      callAudioBoost,
+      cycleCallAudioBoost: () => {
+        setCallAudioBoost((prev) => {
+          const next: CallAudioBoostLevel =
+            prev === 'normal' ? 'high' : prev === 'high' ? 'max' : 'normal';
+          callAudioBoostRef.current = next;
+          try {
+            window.localStorage.setItem(CALL_AUDIO_BOOST_KEY, next);
+          } catch {
+            // ignore
+          }
+          const stream = directCallLocalStreamRef.current;
+          if (stream) {
+            for (const track of stream.getAudioTracks()) {
+              if (typeof track.applyConstraints === 'function') {
+                void track
+                  .applyConstraints({
+                    echoCancellation: true,
+                    noiseSuppression: next === 'normal',
+                    autoGainControl: true,
+                  })
+                  .catch(() => undefined);
+              }
+            }
+          }
+          return next;
+        });
+      },
       callFacingMode,
       isCallMinimized,
       isIncomingSilenced,
@@ -2546,13 +2710,14 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         try {
-          const stream = await acquireCallMediaStream(kind, () =>
+          const stream = await acquireCallMediaStream(kind, callAudioBoostRef.current, () =>
             showToast('Camera unavailable — starting voice call'),
           );
           directCallLocalStreamRef.current = stream;
           setLocalCallStream(stream);
           setIsCallMicMuted(false);
           setIsCallCameraOff(stream.getVideoTracks().length === 0);
+          setIsRemoteCameraOff(false);
 
           // Primary path: live WS server + FCM closed-app wake-up push
           if (wsAuthedRef.current) {
@@ -2591,8 +2756,13 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             );
           };
 
-          const offer = await pc.createOffer();
+          const rawOffer = await pc.createOffer();
+          const offer: RTCSessionDescriptionInit = {
+            type: rawOffer.type,
+            sdp: tuneSdpForCallQuality(rawOffer.sdp),
+          };
           await pc.setLocalDescription(offer);
+          boostPeerConnectionQuality(pc);
           const { callId, collectionName } = await createFirestoreCallDoc({
             callerId: myUid,
             calleeId: peerUid,
@@ -2655,6 +2825,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           };
 
           const unsubDoc = subscribeFirestoreCallDoc(collectionName, callId, {
+            localRole: 'caller',
+            onPeerCameraOff: (cameraOff) => setIsRemoteCameraOff(cameraOff),
             onAccepted: (answerSdp, answeredAtMs) => {
               setActiveCall((prev) =>
                 prev && prev.callId === callId
@@ -2674,6 +2846,12 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
                     await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => undefined);
                   }
                   directCallPendingCandidatesRef.current = [];
+                  boostPeerConnectionQuality(pc);
+                  if (stream.getVideoTracks().length === 0) {
+                    void updateFirestoreCallMediaState(collectionName, callId, 'caller', {
+                      cameraOff: true,
+                    });
+                  }
                 } catch {
                   // ignore transient SDP race
                 }
@@ -2783,7 +2961,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         });
 
         try {
-          const stream = await acquireCallMediaStream(cur.kind, () =>
+          const stream = await acquireCallMediaStream(cur.kind, callAudioBoostRef.current, () =>
             showToast('Camera unavailable — answering with audio only'),
           );
           // Make sure call wasn't cancelled while waiting for mic/camera permission
@@ -2796,6 +2974,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           setLocalCallStream(stream);
           setIsCallMicMuted(false);
           setIsCallCameraOff(stream.getVideoTracks().length === 0);
+          setIsRemoteCameraOff(false);
 
           if (isFirestoreCall) {
             let incoming = firestoreIncomingMapRef.current.get(cur.callId) || null;
@@ -2862,9 +3041,19 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             await pc.setRemoteDescription(
               new RTCSessionDescription({ type: 'offer', sdp: incoming.offerSdp }),
             );
-            const answer = await pc.createAnswer();
+            const rawAnswer = await pc.createAnswer();
+            const answer: RTCSessionDescriptionInit = {
+              type: rawAnswer.type,
+              sdp: tuneSdpForCallQuality(rawAnswer.sdp),
+            };
             await pc.setLocalDescription(answer);
+            boostPeerConnectionQuality(pc);
             await acceptFirestoreCallDoc(collectionName, cur.callId, answer.sdp || '');
+            if (stream.getVideoTracks().length === 0) {
+              void updateFirestoreCallMediaState(collectionName, cur.callId, 'callee', {
+                cameraOff: true,
+              });
+            }
 
             const unsubCands = subscribeFirestoreCandidates(
               collectionName,
@@ -2879,6 +3068,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
               },
             );
             const unsubDoc = subscribeFirestoreCallDoc(collectionName, cur.callId, {
+              localRole: 'callee',
+              onPeerCameraOff: (cameraOff) => setIsRemoteCameraOff(cameraOff),
               onEnded: () => {
                 cleanupDirectCall();
                 showToastRef.current('Call ended');
@@ -3036,6 +3227,24 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           for (const t of stream.getVideoTracks()) {
             t.enabled = !next;
           }
+          const call = activeCallRef.current;
+          if (call) {
+            if (call.transport === 'firestore') {
+              void updateFirestoreCallMediaState(
+                getCallCollection(call.kind),
+                call.callId,
+                call.isCaller ? 'caller' : 'callee',
+                { cameraOff: next },
+              );
+            } else {
+              sendWs({
+                type: 'call:signal',
+                callId: call.callId,
+                signalType: 'media-state',
+                payload: { cameraOff: next },
+              });
+            }
+          }
           return next;
         });
       },
@@ -3063,30 +3272,44 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
         try {
           newStream = await navigator.mediaDevices.getUserMedia({
             audio: false,
-            video: { facingMode: { ideal: nextFacing } },
+            video: {
+              facingMode: { ideal: nextFacing },
+              width: { ideal: 1280, min: 640 },
+              height: { ideal: 720, min: 480 },
+              frameRate: { ideal: 30, min: 15 },
+            },
           });
         } catch {
-          // Restore previous camera if switching failed
           try {
             newStream = await navigator.mediaDevices.getUserMedia({
               audio: false,
-              video: { facingMode: { ideal: prevFacing } },
+              video: { facingMode: { ideal: nextFacing } },
             });
-            showToast('Could not switch camera — restored previous camera.');
           } catch {
-            showToast('Camera unavailable on this device.');
+            // Restore previous camera if switching failed
+            try {
+              newStream = await navigator.mediaDevices.getUserMedia({
+                audio: false,
+                video: { facingMode: { ideal: prevFacing } },
+              });
+              showToast('Could not switch camera — restored previous camera.');
+            } catch {
+              showToast('Camera unavailable on this device.');
+              return;
+            }
+            const restoredTrack = newStream.getVideoTracks()[0];
+            if (restoredTrack) {
+              restoredTrack.enabled = !wasOff;
+              const merged = new MediaStream([...audioTracks, restoredTrack]);
+              directCallLocalStreamRef.current = merged;
+              setLocalCallStream(merged);
+              const sender = directCallPcRef.current?.getSenders().find((s) => s.track?.kind === 'video');
+              if (sender) {
+                void sender.replaceTrack(restoredTrack).then(() => boostPeerConnectionQuality(directCallPcRef.current)).catch(() => undefined);
+              }
+            }
             return;
           }
-          const restoredTrack = newStream.getVideoTracks()[0];
-          if (restoredTrack) {
-            restoredTrack.enabled = !wasOff;
-            const merged = new MediaStream([...audioTracks, restoredTrack]);
-            directCallLocalStreamRef.current = merged;
-            setLocalCallStream(merged);
-            const sender = directCallPcRef.current?.getSenders().find((s) => s.track?.kind === 'video');
-            if (sender) void sender.replaceTrack(restoredTrack).catch(() => undefined);
-          }
-          return;
         }
 
         const newVideoTrack = newStream.getVideoTracks()[0];
@@ -3105,6 +3328,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           } else {
             pc.addTrack(newVideoTrack, merged);
           }
+          boostPeerConnectionQuality(pc);
         }
       },
       minimizeCall: () => {
@@ -3137,6 +3361,8 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
       remoteCallStream,
       isCallMicMuted,
       isCallCameraOff,
+      isRemoteCameraOff,
+      callAudioBoost,
       callFacingMode,
       isCallMinimized,
       isIncomingSilenced,

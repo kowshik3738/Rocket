@@ -236,21 +236,44 @@ export async function transitionFirestoreCallPhase(
   }).catch(() => undefined);
 }
 
+export async function updateFirestoreCallMediaState(
+  collectionName: 'calls' | 'videoCalls',
+  callId: string,
+  role: 'caller' | 'callee',
+  state: { cameraOff: boolean },
+): Promise<void> {
+  if (!callId) return;
+  const field = role === 'caller' ? 'callerCameraOff' : 'calleeCameraOff';
+  await updateDoc(doc(db, collectionName, callId), {
+    [field]: state.cameraOff,
+  }).catch(() => undefined);
+}
+
 export function subscribeFirestoreCallDoc(
   collectionName: 'calls' | 'videoCalls',
   callId: string,
   handlers: {
     onAccepted?: (answerSdp: string, answeredAtMs: number) => void;
     onEnded?: (phase: string, endedBy: string) => void;
+    onPeerCameraOff?: (cameraOff: boolean) => void;
+    localRole?: 'caller' | 'callee';
   },
 ): () => void {
   let acceptedNotified = false;
   let endedNotified = false;
+  let lastPeerCameraOff: boolean | null = null;
   return onSnapshot(
     doc(db, collectionName, callId),
     (snap) => {
       if (!snap.exists()) return;
       const d = snap.data();
+      if (handlers.localRole && handlers.onPeerCameraOff) {
+        const peerField = handlers.localRole === 'caller' ? 'calleeCameraOff' : 'callerCameraOff';
+        if (typeof d[peerField] === 'boolean' && d[peerField] !== lastPeerCameraOff) {
+          lastPeerCameraOff = d[peerField];
+          handlers.onPeerCameraOff(d[peerField]);
+        }
+      }
       const phase = String(d.phase || '');
       if (phase === 'accepted' && !acceptedNotified && typeof d.answerSdp === 'string' && d.answerSdp) {
         acceptedNotified = true;

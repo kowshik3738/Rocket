@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bluetooth,
   Check,
   ChevronDown,
+  Ear,
   Headphones,
   Mic,
   MicOff,
@@ -14,6 +15,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { useRocket } from '../store';
 import { useTogether } from '../together-client';
 import {
   applyWebAudioOutputRoute,
@@ -21,6 +23,22 @@ import {
   type CallAudioRoute,
 } from '../call-audio-route';
 import { RocketAvatar } from './ui';
+
+// 1x1 transparent GIF prevents Android WebView / Safari from painting a grey "play video" poster
+const TRANSPARENT_VIDEO_POSTER =
+  'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+const BOOST_GAIN_MAP: Record<'normal' | 'high' | 'max', number> = {
+  normal: 1.0,
+  high: 3.0,
+  max: 5.5,
+};
+
+const BOOST_LABEL_MAP: Record<'normal' | 'high' | 'max', string> = {
+  normal: 'Mic Normal',
+  high: 'Boost High',
+  max: 'Boost Max',
+};
 
 function formatDuration(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -30,12 +48,16 @@ function formatDuration(ms: number): string {
 }
 
 export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
+  const { currentUser } = useRocket();
   const {
     activeCall,
     localCallStream,
     remoteCallStream,
     isCallMicMuted,
     isCallCameraOff,
+    isRemoteCameraOff,
+    callAudioBoost,
+    cycleCallAudioBoost,
     callFacingMode,
     isCallMinimized,
     isIncomingSilenced,
@@ -60,11 +82,25 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const boostActiveRef = useRef(false);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [audioMenuOpen, setAudioMenuOpen] = useState(false);
   const [isLocalMainView, setIsLocalMainView] = useState(false);
   const [inNativePip, setInNativePip] = useState(false);
   const [switchingCamera, setSwitchingCamera] = useState(false);
+  const [remoteVideoReady, setRemoteVideoReady] = useState(false);
+  const [localVideoReady, setLocalVideoReady] = useState(false);
+
+  const checkVideoReady = useCallback(
+    (el: HTMLVideoElement | null, setter: React.Dispatch<React.SetStateAction<boolean>>) => {
+      if (el && el.videoWidth > 0 && el.videoHeight > 0) {
+        setter(true);
+      }
+    },
+    [],
+  );
 
   // Draggable mini floating video position (right/top offsets from viewport edge)
   const [miniPos, setMiniPos] = useState<{ x: number; y: number }>(() => ({
@@ -92,32 +128,157 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
     if (!activeCall) {
       setIsLocalMainView(false);
       setAudioMenuOpen(false);
+      setRemoteVideoReady(false);
+      setLocalVideoReady(false);
     }
   }, [activeCall]);
 
   useEffect(() => {
+    setLocalVideoReady(false);
     if (localVideoRef.current) {
-      localVideoRef.current.srcObject = localCallStream;
-      if (localCallStream) {
+      localVideoRef.current.srcObject = isCallCameraOff ? null : localCallStream;
+      if (localCallStream && !isCallCameraOff) {
         void localVideoRef.current.play().catch(() => undefined);
+        checkVideoReady(localVideoRef.current, setLocalVideoReady);
       }
     }
-  }, [localCallStream, activeCall?.status, isLocalMainView, isCallMinimized, inNativePip]);
+  }, [
+    localCallStream,
+    isCallCameraOff,
+    activeCall?.status,
+    isLocalMainView,
+    isCallMinimized,
+    inNativePip,
+    checkVideoReady,
+  ]);
 
   useEffect(() => {
+    setRemoteVideoReady(false);
     if (remoteVideoRef.current) {
-      remoteVideoRef.current.srcObject = remoteCallStream;
-      if (remoteCallStream) {
+      remoteVideoRef.current.srcObject = isRemoteCameraOff ? null : remoteCallStream;
+      if (remoteCallStream && !isRemoteCameraOff) {
         void remoteVideoRef.current.play().catch(() => undefined);
+        checkVideoReady(remoteVideoRef.current, setRemoteVideoReady);
       }
     }
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = remoteCallStream;
+      remoteAudioRef.current.muted = boostActiveRef.current;
       if (remoteCallStream) {
         void remoteAudioRef.current.play().catch(() => undefined);
       }
     }
-  }, [remoteCallStream, activeCall?.status, isLocalMainView, isCallMinimized, inNativePip]);
+  }, [
+    remoteCallStream,
+    isRemoteCameraOff,
+    activeCall?.status,
+    isLocalMainView,
+    isCallMinimized,
+    inNativePip,
+    checkVideoReady,
+  ]);
+
+  // Web Audio API receiving-audio amplifier: high-pass filter + dynamics compressor + gain boost
+  // lifts quiet/distant surrounding sounds while protecting ears from sudden loud spikes.
+  useEffect(() => {
+    const tearDown = () => {
+      boostActiveRef.current = false;
+      gainNodeRef.current = null;
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.muted = false;
+      }
+      if (audioCtxRef.current) {
+        const ctx = audioCtxRef.current;
+        audioCtxRef.current = null;
+        void ctx.close().catch(() => undefined);
+      }
+    };
+
+    if (
+      !activeCall ||
+      activeCall.status === 'incoming' ||
+      !remoteCallStream ||
+      remoteCallStream.getAudioTracks().length === 0 ||
+      callAudioBoost === 'normal'
+    ) {
+      tearDown();
+      return;
+    }
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      tearDown();
+      return;
+    }
+
+    let cancelled = false;
+    try {
+      const ctx = new AudioCtx();
+      audioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(remoteCallStream);
+
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 85;
+      highpass.Q.value = 0.7;
+
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = -26;
+      compressor.knee.value = 20;
+      compressor.ratio.value = 8;
+      compressor.attack.value = 0.003;
+      compressor.release.value = 0.22;
+
+      const gain = ctx.createGain();
+      gain.gain.value = BOOST_GAIN_MAP[callAudioBoost];
+      gainNodeRef.current = gain;
+
+      source.connect(highpass);
+      highpass.connect(compressor);
+      compressor.connect(gain);
+      gain.connect(ctx.destination);
+
+      const syncMute = () => {
+        if (cancelled || audioCtxRef.current !== ctx) return;
+        const running = ctx.state === 'running';
+        boostActiveRef.current = running;
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.muted = running;
+        }
+      };
+      ctx.onstatechange = syncMute;
+      syncMute();
+      void ctx.resume().then(syncMute).catch(() => {
+        if (!cancelled && remoteAudioRef.current) {
+          boostActiveRef.current = false;
+          remoteAudioRef.current.muted = false;
+        }
+      });
+    } catch {
+      tearDown();
+    }
+
+    return () => {
+      cancelled = true;
+      tearDown();
+    };
+  }, [activeCall?.callId, activeCall?.status, remoteCallStream, callAudioBoost]);
+
+  useEffect(() => {
+    if (gainNodeRef.current && audioCtxRef.current) {
+      try {
+        gainNodeRef.current.gain.setTargetAtTime(
+          BOOST_GAIN_MAP[callAudioBoost],
+          audioCtxRef.current.currentTime,
+          0.04,
+        );
+      } catch {
+        gainNodeRef.current.gain.value = BOOST_GAIN_MAP[callAudioBoost];
+      }
+    }
+  }, [callAudioBoost]);
 
   useEffect(() => {
     if (!activeCall || activeCall.status !== 'connected' || !activeCall.connectedAt) {
@@ -145,10 +306,16 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
   if (!activeCall) return null;
 
   const isVideo = activeCall.kind === 'video';
-  const hasRemoteVideo =
+  const hasRemoteVideoTrack =
     isVideo &&
+    !isRemoteCameraOff &&
     Boolean(remoteCallStream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled));
+  const showRemoteVideo = hasRemoteVideoTrack && remoteVideoReady;
+  const hasLocalVideoTrack =
+    isVideo && !isCallCameraOff && Boolean(localCallStream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled));
+  const showLocalVideo = hasLocalVideoTrack && localVideoReady;
   const shouldMirrorLocal = callFacingMode === 'user';
+  const myDisplayName = currentUser.displayName || 'You';
 
   const statusLabel =
     activeCall.status === 'outgoing'
@@ -320,16 +487,26 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
     return (
       <div className="fixed inset-0 z-[90] bg-[#080B14] flex flex-col items-center justify-center overflow-hidden">
         <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
-        {isVideo && hasRemoteVideo ? (
+        {hasRemoteVideoTrack ? (
           <video
             ref={remoteVideoRef}
             autoPlay
             playsInline
             muted
-            className="w-full h-full object-cover"
+            controls={false}
+            disablePictureInPicture
+            disableRemotePlayback
+            poster={TRANSPARENT_VIDEO_POSTER}
+            onLoadedData={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+            onPlaying={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+            onResize={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+            className={`rk-call-video absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${
+              showRemoteVideo ? 'opacity-100' : 'opacity-0'
+            }`}
           />
-        ) : (
-          <div className="flex flex-col items-center justify-center gap-2 p-2 text-center">
+        ) : null}
+        {!showRemoteVideo ? (
+          <div className="relative z-10 flex flex-col items-center justify-center gap-2 p-2 text-center">
             <RocketAvatar
               uid={activeCall.peerUid}
               name={activeCall.peerName}
@@ -343,8 +520,8 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
               {statusLabel}
             </div>
           </div>
-        )}
-        <div className="absolute bottom-1.5 inset-x-2 flex items-center justify-between text-[10px] font-mono font-bold text-white/90 drop-shadow">
+        ) : null}
+        <div className="absolute bottom-1.5 inset-x-2 z-20 flex items-center justify-between text-[10px] font-mono font-bold text-white/90 drop-shadow">
           <span className="truncate">{activeCall.peerName}</span>
           <span className="text-[#34D399] shrink-0">{statusLabel}</span>
         </div>
@@ -430,36 +607,55 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
             className="fixed z-[67] w-[108px] h-[156px] rounded-2xl overflow-hidden border-2 border-white/30 bg-[#0E1422] shadow-2xl touch-none cursor-pointer"
             style={{ left: `${miniPos.x}px`, top: `${miniPos.y}px` }}
           >
-            {hasRemoteVideo ? (
+            {hasRemoteVideoTrack ? (
               <video
                 ref={remoteVideoRef}
                 autoPlay
                 playsInline
                 muted
-                className="w-full h-full object-cover"
+                controls={false}
+                disablePictureInPicture
+                disableRemotePlayback
+                poster={TRANSPARENT_VIDEO_POSTER}
+                onLoadedData={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+                onPlaying={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+                onResize={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+                className={`rk-call-video absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${
+                  showRemoteVideo ? 'opacity-100' : 'opacity-0'
+                }`}
               />
-            ) : localCallStream && !isCallCameraOff ? (
+            ) : hasLocalVideoTrack ? (
               <video
                 ref={localVideoRef}
                 autoPlay
                 playsInline
                 muted
-                className={`w-full h-full object-cover ${shouldMirrorLocal ? 'scale-x-[-1]' : ''}`}
+                controls={false}
+                disablePictureInPicture
+                disableRemotePlayback
+                poster={TRANSPARENT_VIDEO_POSTER}
+                onLoadedData={() => checkVideoReady(localVideoRef.current, setLocalVideoReady)}
+                onPlaying={() => checkVideoReady(localVideoRef.current, setLocalVideoReady)}
+                onResize={() => checkVideoReady(localVideoRef.current, setLocalVideoReady)}
+                className={`rk-call-video absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${
+                  shouldMirrorLocal ? 'scale-x-[-1]' : ''
+                } ${showLocalVideo ? 'opacity-100' : 'opacity-0'}`}
               />
-            ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 p-2">
+            ) : null}
+            {!showRemoteVideo && !showLocalVideo ? (
+              <div className="relative z-10 w-full h-full flex flex-col items-center justify-center gap-1.5 p-2 bg-gradient-to-b from-[#131C31] to-[#0B101D]">
                 <RocketAvatar
                   uid={activeCall.peerUid}
                   name={activeCall.peerName}
                   photoUrl={activeCall.peerPhotoUrl}
-                  size={44}
+                  size={46}
                 />
                 <span className="text-[10px] font-bold text-white/90 truncate max-w-full">
                   {activeCall.peerName}
                 </span>
               </div>
-            )}
-            <div className="absolute bottom-1 inset-x-1.5 flex items-center justify-between text-[9px] font-bold text-white bg-black/45 backdrop-blur-xs rounded-full px-1.5 py-0.5">
+            ) : null}
+            <div className="absolute bottom-1 inset-x-1.5 z-20 flex items-center justify-between text-[9px] font-bold text-white bg-black/45 backdrop-blur-xs rounded-full px-1.5 py-0.5">
               <span className="truncate">{statusLabel}</span>
             </div>
           </div>
@@ -484,9 +680,16 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
             autoPlay
             playsInline
             muted
-            className={`absolute inset-0 w-full h-full object-cover transition-opacity ${
+            controls={false}
+            disablePictureInPicture
+            disableRemotePlayback
+            poster={TRANSPARENT_VIDEO_POSTER}
+            onLoadedData={() => checkVideoReady(localVideoRef.current, setLocalVideoReady)}
+            onPlaying={() => checkVideoReady(localVideoRef.current, setLocalVideoReady)}
+            onResize={() => checkVideoReady(localVideoRef.current, setLocalVideoReady)}
+            className={`rk-call-video absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${
               shouldMirrorLocal ? 'scale-x-[-1]' : ''
-            } ${isCallCameraOff ? 'opacity-0' : 'opacity-100'}`}
+            } ${showLocalVideo ? 'opacity-100' : 'opacity-0'}`}
           />
         ) : (
           <video
@@ -494,16 +697,34 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
             autoPlay
             playsInline
             muted
-            className={`absolute inset-0 w-full h-full object-cover transition-opacity ${
-              hasRemoteVideo ? 'opacity-100' : 'opacity-0'
+            controls={false}
+            disablePictureInPicture
+            disableRemotePlayback
+            poster={TRANSPARENT_VIDEO_POSTER}
+            onLoadedData={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+            onPlaying={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+            onResize={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+            className={`rk-call-video absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${
+              showRemoteVideo ? 'opacity-100' : 'opacity-0'
             }`}
           />
         )
       ) : null}
 
+      {/* WhatsApp-style backdrop gradient whenever camera is off or waiting for video frames */}
+      {!((showLocalAsMain && showLocalVideo) || (!showLocalAsMain && showRemoteVideo)) ? (
+        <div
+          className="absolute inset-0 pointer-events-none"
+          style={{
+            background:
+              'radial-gradient(circle at 50% 42%, rgba(112, 82, 255, 0.22) 0%, rgba(12, 18, 34, 0.96) 58%, #060912 100%)',
+          }}
+        />
+      ) : null}
+
       {/* Top Info Overlay + Minimize & Flip Camera buttons */}
       <div
-        className="relative z-10 px-4 flex items-start justify-between gap-2 bg-gradient-to-b from-black/70 via-black/30 to-transparent pb-8"
+        className="relative z-10 px-4 flex items-start justify-between gap-2 bg-gradient-to-b from-black/70 via-black/30 to-transparent pb-6"
         style={{ paddingTop: 'calc(1.25rem + env(safe-area-inset-top, 0px))' }}
       >
         <button
@@ -516,7 +737,7 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
           <ChevronDown size={22} />
         </button>
 
-        <div className="flex-1 min-w-0 text-center space-y-0.5 pt-1">
+        <div className="flex-1 min-w-0 text-center space-y-1 pt-0.5">
           <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest text-white/75">
             {isVideo ? <Video size={13} /> : <Phone size={13} />}
             {isVideo ? 'Video Call' : 'Voice Call'}
@@ -524,9 +745,31 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
           <h2 className="text-xl font-extrabold text-white truncate">
             {showLocalAsMain ? 'You' : activeCall.peerName}
           </h2>
-          <p className="text-xs font-mono font-semibold text-[#10B981]">
-            {statusLabel}
-          </p>
+          <div className="flex items-center justify-center gap-2">
+            <p className="text-xs font-mono font-semibold text-[#10B981]">
+              {statusLabel}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                if (audioCtxRef.current?.state === 'suspended') {
+                  void audioCtxRef.current.resume().catch(() => undefined);
+                }
+                cycleCallAudioBoost();
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer transition-colors ${
+                callAudioBoost === 'max'
+                  ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                  : callAudioBoost === 'high'
+                    ? 'bg-sky-500/25 border-sky-400/50 text-sky-200'
+                    : 'bg-white/10 border-white/20 text-slate-300'
+              }`}
+              title="Tap to change audio sensitivity (Normal / High / Max)"
+            >
+              <Ear size={11} />
+              {BOOST_LABEL_MAP[callAudioBoost]}
+            </button>
+          </div>
         </div>
 
         {isVideo ? (
@@ -548,20 +791,32 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
         )}
       </div>
 
-      {/* Center Avatar (voice calls or while waiting for main video) */}
-      {(!showLocalAsMain && !hasRemoteVideo) || (showLocalAsMain && isCallCameraOff) ? (
-        <div className="relative z-10 flex-1 flex flex-col items-center justify-center">
+      {/* Center Profile Photo (voice calls, camera off, or while connecting before first frame arrives) */}
+      {(!showLocalAsMain && !showRemoteVideo) || (showLocalAsMain && !showLocalVideo) ? (
+        <div className="relative z-10 flex-1 flex flex-col items-center justify-center gap-4 px-6">
           <div className="relative">
             {activeCall.status !== 'connected' ? (
               <span className="absolute inset-0 -m-4 rounded-full border-2 border-[#7052FF]/50 animate-ping" />
             ) : null}
-            <RocketAvatar
-              uid={activeCall.peerUid}
-              name={activeCall.peerName}
-              photoUrl={activeCall.peerPhotoUrl}
-              size={124}
-            />
+            <div className="rounded-full ring-4 ring-white/15 shadow-2xl">
+              <RocketAvatar
+                uid={showLocalAsMain ? currentUser.uid : activeCall.peerUid}
+                name={showLocalAsMain ? myDisplayName : activeCall.peerName}
+                photoUrl={showLocalAsMain ? currentUser.photoUrl : activeCall.peerPhotoUrl}
+                size={138}
+              />
+            </div>
           </div>
+          {isVideo && activeCall.status === 'connected' ? (
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-semibold text-white/85">
+              <VideoOff size={13} />
+              {showLocalAsMain
+                ? 'Your camera is off'
+                : isRemoteCameraOff
+                  ? `${activeCall.peerName.split(' ')[0]}'s camera is off`
+                  : 'Connecting video...'}
+            </div>
+          ) : null}
         </div>
       ) : (
         <div className="flex-1" />
@@ -577,46 +832,75 @@ export function CallOverlay({ inChatsTab = false }: { inChatsTab?: boolean }) {
           title="Tap to swap main video"
         >
           {showLocalAsMain ? (
-            hasRemoteVideo ? (
-              <video
-                ref={remoteVideoRef}
-                autoPlay
-                playsInline
-                muted
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center gap-1 p-2">
-                <RocketAvatar
-                  uid={activeCall.peerUid}
-                  name={activeCall.peerName}
-                  photoUrl={activeCall.peerPhotoUrl}
-                  size={44}
+            <>
+              {hasRemoteVideoTrack ? (
+                <video
+                  ref={remoteVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  controls={false}
+                  disablePictureInPicture
+                  disableRemotePlayback
+                  poster={TRANSPARENT_VIDEO_POSTER}
+                  onLoadedData={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+                  onPlaying={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+                  onResize={() => checkVideoReady(remoteVideoRef.current, setRemoteVideoReady)}
+                  className={`rk-call-video absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${
+                    showRemoteVideo ? 'opacity-100' : 'opacity-0'
+                  }`}
                 />
-                <span className="text-[10px] font-bold text-white/80 truncate max-w-full">
-                  {activeCall.peerName}
-                </span>
-              </div>
-            )
+              ) : null}
+              {!showRemoteVideo ? (
+                <div className="relative z-10 w-full h-full flex flex-col items-center justify-center gap-1.5 p-2 bg-gradient-to-b from-[#172038] to-[#0D1322]">
+                  <RocketAvatar
+                    uid={activeCall.peerUid}
+                    name={activeCall.peerName}
+                    photoUrl={activeCall.peerPhotoUrl}
+                    size={52}
+                  />
+                  {isRemoteCameraOff ? (
+                    <VideoOff size={12} className="text-white/70" />
+                  ) : null}
+                </div>
+              ) : null}
+            </>
           ) : (
             <>
-              <video
-                ref={localVideoRef}
-                autoPlay
-                playsInline
-                muted
-                className={`w-full h-full object-cover ${
-                  shouldMirrorLocal ? 'scale-x-[-1]' : ''
-                } ${isCallCameraOff ? 'opacity-0' : 'opacity-100'}`}
-              />
-              {isCallCameraOff ? (
-                <div className="absolute inset-0 flex items-center justify-center text-slate-400">
-                  <VideoOff size={22} />
+              {hasLocalVideoTrack ? (
+                <video
+                  ref={localVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  controls={false}
+                  disablePictureInPicture
+                  disableRemotePlayback
+                  poster={TRANSPARENT_VIDEO_POSTER}
+                  onLoadedData={() => checkVideoReady(localVideoRef.current, setLocalVideoReady)}
+                  onPlaying={() => checkVideoReady(localVideoRef.current, setLocalVideoReady)}
+                  onResize={() => checkVideoReady(localVideoRef.current, setLocalVideoReady)}
+                  className={`rk-call-video absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${
+                    shouldMirrorLocal ? 'scale-x-[-1]' : ''
+                  } ${showLocalVideo ? 'opacity-100' : 'opacity-0'}`}
+                />
+              ) : null}
+              {!showLocalVideo ? (
+                <div className="relative z-10 w-full h-full flex flex-col items-center justify-center gap-1.5 p-2 bg-gradient-to-b from-[#172038] to-[#0D1322]">
+                  <RocketAvatar
+                    uid={currentUser.uid}
+                    name={myDisplayName}
+                    photoUrl={currentUser.photoUrl}
+                    size={52}
+                  />
+                  {isCallCameraOff ? (
+                    <VideoOff size={12} className="text-white/70" />
+                  ) : null}
                 </div>
               ) : null}
             </>
           )}
-          <span className="absolute bottom-1.5 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-black/55 text-[9px] font-bold text-white/90 whitespace-nowrap">
+          <span className="absolute bottom-1.5 left-1/2 -translate-x-1/2 z-20 px-2 py-0.5 rounded-full bg-black/55 text-[9px] font-bold text-white/90 whitespace-nowrap">
             {showLocalAsMain ? activeCall.peerName.split(' ')[0] : 'You'}
           </span>
         </button>

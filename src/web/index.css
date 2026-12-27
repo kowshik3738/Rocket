@@ -188,4 +188,15 @@ html.rk-video-fullscreen main {
   animation: rocketLockFadeIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-
+/* Suppress default Android WebView / Safari play-button poster on WebRTC call videos */
+video.rk-call-video::-webkit-media-controls,
+video.rk-call-video::-webkit-media-controls-enclosure,
+video.rk-call-video::-webkit-media-controls-panel,
+video.rk-call-video::-webkit-media-controls-play-button,
+video.rk-call-video::-webkit-media-controls-start-playback-button,
+video.rk-call-video::-webkit-media-controls-overlay-play-button {
+  display: none !important;
+  -webkit-appearance: none !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}

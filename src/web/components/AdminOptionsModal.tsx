@@ -4,6 +4,7 @@ import {
   KeyRound,
   Lock,
   Mail,
+  Pencil,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -16,6 +17,7 @@ import {
   adminDeleteUser,
   adminSendPasswordReset,
   adminSetUserLocked,
+  adminUpdateUserEmail,
   AdminUserEntry,
   fetchAdminUsers,
 } from '../admin-api';
@@ -67,6 +69,10 @@ export function AdminOptionsModal({
   const [deleteTarget, setDeleteTarget] = useState<AdminUserEntry | null>(null);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
 
+  // Inline edit/link email state
+  const [emailTarget, setEmailTarget] = useState<AdminUserEntry | null>(null);
+  const [emailInput, setEmailInput] = useState('');
+
   const loadUsers = async () => {
     setUsersLoading(true);
     setUsersError('');
@@ -102,6 +108,8 @@ export function AdminOptionsModal({
     setLockReason('');
     setDeleteTarget(null);
     setDeleteConfirmText('');
+    setEmailTarget(null);
+    setEmailInput('');
     void loadUsers();
     void loadAppLocks();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -131,6 +139,13 @@ export function AdminOptionsModal({
 
   const pendingAppLockCount = appLocks.filter((a) => a.resetRequested).length;
   const lockedAccountCount = users.filter((u) => u.disabled).length;
+  const userPhotoByUid = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const u of users) {
+      if (u.uid && u.photoUrl) map.set(u.uid, u.photoUrl);
+    }
+    return map;
+  }, [users]);
 
   const handleSendResetLink = async (user: AdminUserEntry) => {
     setBusyUid(user.uid);
@@ -141,6 +156,32 @@ export function AdminOptionsModal({
         onShowToast(res.message || `Password reset link sent to ${user.email || user.displayName}`);
       } else {
         onShowToast(res.error || 'Could not send reset link');
+      }
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleSaveUserEmail = async () => {
+    if (!emailTarget) return;
+    const cleanEmail = emailInput.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@') || cleanEmail.endsWith('@users.rocket.app')) {
+      onShowToast('Enter a valid real email address (e.g. name@gmail.com).');
+      return;
+    }
+    setBusyUid(emailTarget.uid);
+    try {
+      const res = await adminUpdateUserEmail(emailTarget.uid, cleanEmail);
+      if (res.ok) {
+        onShowToast(
+          res.message || `Email updated to ${cleanEmail} for ${emailTarget.displayName}`,
+        );
+        setResetSentUids((prev) => ({ ...prev, [emailTarget.uid]: false }));
+        setEmailTarget(null);
+        setEmailInput('');
+        await Promise.all([loadUsers(), loadAppLocks()]);
+      } else {
+        onShowToast(res.error || 'Could not update email address.');
       }
     } finally {
       setBusyUid(null);
@@ -274,6 +315,8 @@ export function AdminOptionsModal({
                   setLockTarget(null);
                   setDeleteTarget(null);
                   setDeleteConfirmText('');
+                  setEmailTarget(null);
+                  setEmailInput('');
                 }}
                 className="relative px-2 py-2 rounded-xl text-[11px] font-bold border transition-all cursor-pointer truncate"
                 style={{
@@ -451,12 +494,83 @@ export function AdminOptionsModal({
           </div>
         ) : null}
 
-        {/* TAB 1: RESET PASSWORD */}
+        {/* TAB 1: RESET PASSWORD & LINK / EDIT EMAIL */}
         {tab === 'reset_pass' ? (
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-muted)' }}>
-              Tap <strong style={{ color: 'var(--rk-text-secondary)' }}>Send Link</strong> to email an official password reset link directly to the user&apos;s registered email address.
+              Tap <strong style={{ color: 'var(--rk-text-secondary)' }}>Edit Email</strong> to link or change a user&apos;s email (enables <strong>Continue with Google</strong> &amp; keeps all their data), or <strong style={{ color: 'var(--rk-text-secondary)' }}>Send Link</strong> to email a password reset link.
             </p>
+
+            {/* Inline Edit / Link Email Card */}
+            {emailTarget ? (
+              <div
+                className="rounded-2xl border p-3.5 space-y-2.5"
+                style={{
+                  backgroundColor: 'rgba(112, 82, 255, 0.08)',
+                  borderColor: 'rgba(112, 82, 255, 0.42)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold" style={{ color: 'var(--rk-text)' }}>
+                    <Pencil size={13} style={{ color: 'var(--rk-accent)' }} />
+                    {!emailTarget.email || emailTarget.email.endsWith('@users.rocket.app')
+                      ? `Link real email for ${emailTarget.displayName}`
+                      : `Update email for ${emailTarget.displayName}`}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEmailTarget(null);
+                      setEmailInput('');
+                    }}
+                    className="cursor-pointer"
+                    style={{ color: 'var(--rk-text-muted)' }}
+                    aria-label="Close email editor"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+                <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+                  Current: <strong style={{ color: 'var(--rk-text)' }}>{emailTarget.email || 'None'}</strong>. After saving, they can sign in using <strong>Continue with Google</strong> with this exact email and keep all their posts, chats, and friends.
+                </p>
+                <input
+                  type="email"
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder="Enter user's real email (e.g. friend@gmail.com)"
+                  autoFocus
+                  className="w-full rounded-xl border px-3 py-2 text-xs outline-none"
+                  style={{
+                    backgroundColor: 'var(--rk-surface)',
+                    borderColor: 'var(--rk-border)',
+                    color: 'var(--rk-text)',
+                  }}
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEmailTarget(null);
+                      setEmailInput('');
+                    }}
+                    className="px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
+                    style={{ color: 'var(--rk-text-secondary)' }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyUid === emailTarget.uid || !emailInput.trim()}
+                    onClick={() => void handleSaveUserEmail()}
+                    className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+                    style={{ backgroundColor: 'var(--rk-accent)' }}
+                  >
+                    {busyUid === emailTarget.uid ? 'Saving...' : 'Save Email'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
             {filteredUsers.length === 0 ? (
               <div
                 className="rounded-2xl border p-4 text-center text-xs"
@@ -473,20 +587,33 @@ export function AdminOptionsModal({
                 {filteredUsers.map((u) => {
                   const sent = Boolean(resetSentUids[u.uid]);
                   const noRealEmail = !u.email || u.email.endsWith('@users.rocket.app');
+                  const isSelf = u.uid === currentUserUid;
                   return (
                     <div
                       key={u.uid}
-                      className="rounded-2xl border p-3 flex items-center justify-between gap-2.5"
+                      className="rounded-2xl border p-3 flex flex-col gap-2.5"
                       style={{
                         backgroundColor: 'var(--rk-surface-secondary)',
-                        borderColor: 'var(--rk-border-subtle)',
+                        borderColor: noRealEmail
+                          ? 'rgba(245, 158, 11, 0.45)'
+                          : 'var(--rk-border-subtle)',
                       }}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <RocketAvatar uid={u.uid} name={u.displayName} photoUrl={u.photoUrl} size={34} />
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold truncate" style={{ color: 'var(--rk-text)' }}>
-                            {u.displayName}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-bold truncate" style={{ color: 'var(--rk-text)' }}>
+                              {u.displayName}
+                            </span>
+                            {noRealEmail ? (
+                              <span
+                                className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full"
+                                style={{ backgroundColor: 'rgba(245, 158, 11, 0.2)', color: '#F59E0B' }}
+                              >
+                                Needs email
+                              </span>
+                            ) : null}
                           </div>
                           <div className="text-[11px] truncate" style={{ color: 'var(--rk-text-secondary)' }}>
                             {u.username ? `@${u.username} · ` : ''}
@@ -497,16 +624,41 @@ export function AdminOptionsModal({
                           </div>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        disabled={busyUid === u.uid || noRealEmail}
-                        onClick={() => void handleSendResetLink(u)}
-                        className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-bold text-white cursor-pointer disabled:opacity-45"
-                        style={{ backgroundColor: sent ? '#10B981' : 'var(--rk-accent)' }}
-                      >
-                        {sent ? <Check size={12} /> : <Mail size={12} />}
-                        {busyUid === u.uid ? 'Sending...' : sent ? 'Sent' : 'Send Link'}
-                      </button>
+                      <div className="flex items-center justify-end gap-2">
+                        {!u.isAdmin && !isSelf ? (
+                          <button
+                            type="button"
+                            disabled={busyUid === u.uid}
+                            onClick={() => {
+                              setEmailTarget(u);
+                              setEmailInput(noRealEmail ? '' : u.email);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer disabled:opacity-45"
+                            style={{
+                              borderColor: noRealEmail
+                                ? 'rgba(245, 158, 11, 0.5)'
+                                : 'var(--rk-border)',
+                              backgroundColor: noRealEmail
+                                ? 'rgba(245, 158, 11, 0.14)'
+                                : 'var(--rk-surface)',
+                              color: noRealEmail ? '#F59E0B' : 'var(--rk-text-secondary)',
+                            }}
+                          >
+                            <Pencil size={11} />
+                            {noRealEmail ? 'Link Email' : 'Edit Email'}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          disabled={busyUid === u.uid || noRealEmail}
+                          onClick={() => void handleSendResetLink(u)}
+                          className="shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-bold text-white cursor-pointer disabled:opacity-45"
+                          style={{ backgroundColor: sent ? '#10B981' : 'var(--rk-accent)' }}
+                        >
+                          {sent ? <Check size={12} /> : <Mail size={12} />}
+                          {busyUid === u.uid ? 'Sending...' : sent ? 'Sent' : 'Send Link'}
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -648,7 +800,12 @@ export function AdminOptionsModal({
                     }}
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <RocketAvatar uid={entry.uid} name={entry.displayName || 'Member'} size={32} />
+                      <RocketAvatar
+                        uid={entry.uid}
+                        name={entry.displayName || 'Member'}
+                        photoUrl={userPhotoByUid.get(entry.uid)}
+                        size={32}
+                      />
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="text-xs font-bold truncate" style={{ color: 'var(--rk-text)' }}>

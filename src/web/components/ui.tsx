@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Rocket } from 'lucide-react';
+import { resolveMediaUrl } from '../config';
 import { getProfileColor, getProfileInitials } from '../types';
 
 export function RocketBrand({
@@ -73,8 +74,21 @@ export function RocketAvatar({
   closeFriendRing?: boolean;
   colorOverride?: string;
 }) {
-  const bg = colorOverride || getProfileColor(uid);
-  const initials = getProfileInitials(name);
+  const safeUid = uid || name || 'rocket';
+  const safeName = (name || '').trim() || 'Rocket';
+  const bg = colorOverride || getProfileColor(safeUid);
+  const initials = getProfileInitials(safeName);
+  const resolvedUrl = photoUrl ? resolveMediaUrl(photoUrl.trim()) : '';
+
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgLoaded(false);
+    setImgFailed(false);
+  }, [resolvedUrl]);
+
+  const showImg = Boolean(resolvedUrl) && !imgFailed;
 
   const ringClass = closeFriendRing
     ? 'p-[2.5px] bg-gradient-to-tr from-[#10B981] via-[#34D399] to-[#38BDF8]'
@@ -82,21 +96,28 @@ export function RocketAvatar({
       ? 'p-[2.5px] bg-gradient-to-tr from-[#7052FF] via-[#FF3E83] to-[#38BDF8]'
       : '';
 
-  const inner = photoUrl ? (
-    <img
-      src={photoUrl}
-      alt={name}
-      className="rounded-full object-cover w-full h-full"
-    />
-  ) : (
+  const inner = (
     <div
-      className="rounded-full w-full h-full flex items-center justify-center font-bold text-white select-none"
+      className="relative rounded-full w-full h-full flex items-center justify-center font-bold text-white select-none overflow-hidden"
       style={{
         backgroundColor: bg,
         fontSize: Math.max(11, Math.round(size * 0.36)),
       }}
     >
-      {initials}
+      <span aria-hidden={showImg && imgLoaded}>{initials}</span>
+      {showImg ? (
+        <img
+          src={resolvedUrl}
+          alt={safeName}
+          referrerPolicy="no-referrer"
+          decoding="async"
+          onLoad={() => setImgLoaded(true)}
+          onError={() => setImgFailed(true)}
+          className={`absolute inset-0 rounded-full object-cover w-full h-full transition-opacity duration-150 ${
+            imgLoaded ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+      ) : null}
     </div>
   );
 
