@@ -399,7 +399,7 @@ export async function uploadMediaFile(
       }
       reject(
         new Error(
-          'Could not reach the Rocket upload server. Check your internet connection and that https://rockett.ai.studio is published.',
+          'Could not reach the Rocket upload server. Check your internet connection and try again.',
         ),
       );
     };

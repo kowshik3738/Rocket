@@ -8002,7 +8002,6 @@ async function startServer() {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Privacy Policy — Rocket</title>
   <meta name="description" content="Rocket Privacy Policy explaining how we collect, use, store, protect, and delete your data, including Google Sign-In and Google Drive read-only access for Together Party.">
-  <link rel="canonical" href="https://rockett.ai.studio/privacy">
   <style>
     * { box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif; background: #080A11; color: #E2E8F0; line-height: 1.65; margin: 0; padding: 0; }
@@ -8049,7 +8048,7 @@ async function startServer() {
     <article class="container">
       <div class="badge">Rocket App · Privacy &amp; Data Protection</div>
       <h1>Privacy Policy</h1>
-      <p class="meta">Effective Date: December 26, 2026 &nbsp;·&nbsp; Last Updated: December 26, 2026 &nbsp;·&nbsp; Website: <a href="https://rockett.ai.studio">https://rockett.ai.studio</a></p>
+      <p class="meta">Effective Date: December 26, 2026 &nbsp;·&nbsp; Last Updated: December 26, 2026</p>
 
       <p>Welcome to <strong>Rocket</strong> ("Rocket", "we", "our", or "us"). Rocket is a social communication platform that lets users share posts and stories, exchange direct and group messages, place real-time audio and video calls, and watch videos together in synchronized watch parties ("Together Party"). This Privacy Policy explains clearly what information we collect, how we use and protect it, how we handle Google user data, and the choices and rights you have over your personal information.</p>
 
@@ -8152,8 +8151,7 @@ async function startServer() {
 
       <h2>11. Contact Us</h2>
       <p>If you have any questions, privacy concerns, Google data inquiries, or deletion requests, please contact the Rocket team at:</p>
-      <p><strong>Email:</strong> <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a><br>
-      <strong>App URL:</strong> <a href="https://rockett.ai.studio">https://rockett.ai.studio</a></p>
+      <p><strong>Email:</strong> <a href="mailto:rocketapp.contact@gmail.com">rocketapp.contact@gmail.com</a></p>
     </article>
   </main>
 
@@ -8178,7 +8176,6 @@ async function startServer() {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Terms of Service — Rocket</title>
   <meta name="description" content="Terms of Service governing your use of Rocket, including accounts, content guidelines, real-time calls, and Google Drive Together Party integration.">
-  <link rel="canonical" href="https://rockett.ai.studio/terms">
   <style>
     * { box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, sans-serif; background: #080A11; color: #E2E8F0; line-height: 1.65; margin: 0; padding: 0; }
@@ -8221,10 +8218,10 @@ async function startServer() {
     <article class="container">
       <div class="badge">Rocket App · Terms &amp; Conditions</div>
       <h1>Terms of Service</h1>
-      <p class="meta">Effective Date: December 26, 2026 &nbsp;·&nbsp; Last Updated: December 26, 2026 &nbsp;·&nbsp; Website: <a href="https://rockett.ai.studio">https://rockett.ai.studio</a></p>
+      <p class="meta">Effective Date: December 26, 2026 &nbsp;·&nbsp; Last Updated: December 26, 2026</p>
 
       <h2>1. Acceptance of Terms</h2>
-      <p>By creating an account or accessing Rocket at <a href="https://rockett.ai.studio">https://rockett.ai.studio</a> or through the Rocket mobile app, you agree to these Terms of Service and our <a href="/privacy">Privacy Policy</a>. If you do not agree, please do not use Rocket.</p>
+      <p>By creating an account or accessing Rocket on the web or through the Rocket mobile app, you agree to these Terms of Service and our <a href="/privacy">Privacy Policy</a>. If you do not agree, please do not use Rocket.</p>
 
       <h2>2. Eligibility &amp; Accounts</h2>
       <ul>
