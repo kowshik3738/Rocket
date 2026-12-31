@@ -203,7 +203,7 @@ function tuneSdpForCallQuality(sdp: string | undefined): string | undefined {
       let params = line.slice(fmtpPrefix.length);
       params = params.replace(/;?\s*usedtx=\d+/gi, '');
       params = params.replace(/;?\s*maxaveragebitrate=\d+/gi, '');
-      params = `${params};usedtx=0;maxaveragebitrate=64000`.replace(/^;/, '');
+      params = `${params};usedtx=0;maxaveragebitrate=48000`.replace(/^;/, '');
       return `${fmtpPrefix}${params}`;
     }
     return line;
@@ -211,10 +211,62 @@ function tuneSdpForCallQuality(sdp: string | undefined): string | undefined {
   if (!updated) {
     const idx = out.findIndex((l) => l.startsWith(`a=rtpmap:${opusPayload} `));
     if (idx !== -1) {
-      out.splice(idx + 1, 0, `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000`);
+      out.splice(idx + 1, 0, `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=48000`);
     }
   }
   return out.join('\r\n');
+}
+
+function applyVideoTrackHints(stream: MediaStream | null): MediaStream | null {
+  if (!stream) return stream;
+  for (const track of stream.getVideoTracks()) {
+    try {
+      if ('contentHint' in track) {
+        track.contentHint = 'motion';
+      }
+    } catch {
+      // ignore unsupported contentHint
+    }
+  }
+  return stream;
+}
+
+function preferHardwareVideoCodec(pc: RTCPeerConnection | null): void {
+  if (!pc || typeof pc.getTransceivers !== 'function') return;
+  try {
+    const caps =
+      typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function'
+        ? RTCRtpSender.getCapabilities('video')
+        : null;
+    if (!caps?.codecs?.length) return;
+
+    type RtpCodec = NonNullable<ReturnType<typeof RTCRtpSender.getCapabilities>>['codecs'][number];
+    // Prefer hardware-accelerated H.264 first (much lower CPU & locked smooth FPS on Android WebView / mobile),
+    // then VP8, then everything else as safe fallback.
+    const h264: RtpCodec[] = [];
+    const vp8: RtpCodec[] = [];
+    const rest: RtpCodec[] = [];
+    for (const codec of caps.codecs) {
+      const mime = codec.mimeType.toLowerCase();
+      if (mime === 'video/h264') h264.push(codec);
+      else if (mime === 'video/vp8') vp8.push(codec);
+      else rest.push(codec);
+    }
+    if (h264.length === 0 && vp8.length === 0) return;
+    const ordered = [...h264, ...vp8, ...rest];
+    for (const transceiver of pc.getTransceivers()) {
+      const kind = transceiver.sender?.track?.kind || transceiver.receiver?.track?.kind;
+      if (kind === 'video' && typeof transceiver.setCodecPreferences === 'function') {
+        try {
+          transceiver.setCodecPreferences(ordered);
+        } catch {
+          // ignore if browser rejects codec ordering for this transceiver
+        }
+      }
+    }
+  } catch {
+    // ignore unsupported codec preference APIs
+  }
 }
 
 function boostPeerConnectionQuality(pc: RTCPeerConnection | null): void {
@@ -229,12 +281,13 @@ function boostPeerConnectionQuality(pc: RTCPeerConnection | null): void {
         params.encodings = [{}];
       }
       if (sender.track.kind === 'video') {
-        params.degradationPreference = 'maintain-resolution';
-        params.encodings[0].maxBitrate = 2_500_000;
+        // Balanced adaptive mode keeps smooth FPS and crisp video on mobile networks instead of
+        // freezing/lagging when bandwidth dips (unlike 'maintain-resolution' + 2.5 Mbps).
+        params.degradationPreference = 'balanced';
+        params.encodings[0].maxBitrate = 1_200_000;
         params.encodings[0].maxFramerate = 30;
-        params.encodings[0].scaleResolutionDownBy = 1;
       } else if (sender.track.kind === 'audio') {
-        params.encodings[0].maxBitrate = 64_000;
+        params.encodings[0].maxBitrate = 48_000;
       }
       void sender.setParameters(params).catch(() => undefined);
     }
@@ -260,32 +313,44 @@ async function acquireCallMediaStream(
     channelCount: { ideal: 1 },
     sampleRate: { ideal: 48000 },
   };
-  const hdVideoConstraints: MediaTrackConstraints = {
+  // Smooth adaptive mobile video sweet spot: crisp 540p–720p at locked 30fps without choking encoder
+  const smoothVideoConstraints: MediaTrackConstraints = {
     facingMode: { ideal: 'user' },
-    width: { ideal: 1280, min: 640 },
-    height: { ideal: 720, min: 480 },
-    frameRate: { ideal: 30, min: 15 },
+    width: { ideal: 960, max: 1280 },
+    height: { ideal: 540, max: 720 },
+    frameRate: { ideal: 30, min: 20, max: 30 },
   };
   try {
-    return await navigator.mediaDevices.getUserMedia({
-      audio: audioConstraints,
-      video: kind === 'video' ? hdVideoConstraints : false,
-    });
+    return applyVideoTrackHints(
+      await navigator.mediaDevices.getUserMedia({
+        audio: audioConstraints,
+        video: kind === 'video' ? smoothVideoConstraints : false,
+      }),
+    )!;
   } catch {
     try {
-      return await navigator.mediaDevices.getUserMedia({
-        audio: audioConstraints,
-        video:
-          kind === 'video'
-            ? { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
-            : false,
-      });
+      return applyVideoTrackHints(
+        await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraints,
+          video:
+            kind === 'video'
+              ? {
+                  facingMode: { ideal: 'user' },
+                  width: { ideal: 640 },
+                  height: { ideal: 480 },
+                  frameRate: { ideal: 30 },
+                }
+              : false,
+        }),
+      )!;
     } catch {
       try {
-        return await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: kind === 'video',
-        });
+        return applyVideoTrackHints(
+          await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: kind === 'video',
+          }),
+        )!;
       } catch (err) {
         if (kind === 'video') {
           const audioOnly = await navigator.mediaDevices.getUserMedia({
@@ -1269,6 +1334,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
               pc.addTrack(track, localStream);
             }
           }
+          preferHardwareVideoCodec(pc);
 
           pc.ontrack = (event) => {
             const [remoteStream] = event.streams;
@@ -2745,6 +2811,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           for (const track of stream.getTracks()) {
             pc.addTrack(track, stream);
           }
+          preferHardwareVideoCodec(pc);
           pc.ontrack = (event) => {
             const [remoteStream] = event.streams;
             if (remoteStream) setRemoteCallStream(remoteStream);
@@ -2997,6 +3064,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             for (const track of stream.getTracks()) {
               pc.addTrack(track, stream);
             }
+            preferHardwareVideoCodec(pc);
             pc.ontrack = (event) => {
               const [remoteStream] = event.streams;
               if (remoteStream) setRemoteCallStream(remoteStream);
@@ -3274,16 +3342,21 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
             audio: false,
             video: {
               facingMode: { ideal: nextFacing },
-              width: { ideal: 1280, min: 640 },
-              height: { ideal: 720, min: 480 },
-              frameRate: { ideal: 30, min: 15 },
+              width: { ideal: 960, max: 1280 },
+              height: { ideal: 540, max: 720 },
+              frameRate: { ideal: 30, min: 20, max: 30 },
             },
           });
         } catch {
           try {
             newStream = await navigator.mediaDevices.getUserMedia({
               audio: false,
-              video: { facingMode: { ideal: nextFacing } },
+              video: {
+                facingMode: { ideal: nextFacing },
+                width: { ideal: 640 },
+                height: { ideal: 480 },
+                frameRate: { ideal: 30 },
+              },
             });
           } catch {
             // Restore previous camera if switching failed
@@ -3297,6 +3370,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
               showToast('Camera unavailable on this device.');
               return;
             }
+            applyVideoTrackHints(newStream);
             const restoredTrack = newStream.getVideoTracks()[0];
             if (restoredTrack) {
               restoredTrack.enabled = !wasOff;
@@ -3312,6 +3386,7 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
+        applyVideoTrackHints(newStream);
         const newVideoTrack = newStream.getVideoTracks()[0];
         if (!newVideoTrack) return;
         newVideoTrack.enabled = !wasOff;
