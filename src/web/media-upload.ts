@@ -333,7 +333,8 @@ export async function uploadMediaFile(
     usedDirectFileFallback = true;
   }
 
-  const endpoint = apiUrl('/api/chats/upload');
+  const catQuery = opts?.category ? `?category=${encodeURIComponent(opts.category)}` : '';
+  const endpoint = apiUrl(`/api/chats/upload${catQuery}`);
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -342,9 +343,6 @@ export async function uploadMediaFile(
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     xhr.setRequestHeader('Content-Type', uploadMime || 'application/octet-stream');
     xhr.setRequestHeader('X-File-Name', encodeURIComponent(uploadName || 'media'));
-    if (opts?.category) {
-      xhr.setRequestHeader('X-Media-Category', opts.category);
-    }
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && opts?.onProgress) {

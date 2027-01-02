@@ -3477,7 +3477,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type,X-File-Name,Range,X-Drive-Token');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type,X-File-Name,X-Media-Category,Range,X-Drive-Token');
       res.setHeader('Access-Control-Expose-Headers', 'Content-Range,Accept-Ranges,Content-Length,Content-Type');
     }
     if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
@@ -7069,7 +7069,7 @@ async function startServer() {
                 : uploaded.resourceType === 'video'
                   ? 'video'
                   : 'file';
-          const rawCat = String(req.headers['x-media-category'] || 'chat').trim().toLowerCase();
+          const rawCat = String(req.headers['x-media-category'] || req.query.category || 'chat').trim().toLowerCase();
           const category: MediaLifecycleCategory =
             rawCat === 'story' || rawCat === 'view_once' || rawCat === 'post' || rawCat === 'profile'
               ? rawCat
