@@ -49,7 +49,6 @@ import {
   isValidSafeUrl,
   LiveChatReplyPreview,
   normalizeSafeUrl,
-  TOGETHER_QUICK_PICKS,
   WATCH_SOURCE_CONFIG,
   WatchSourceType,
 } from '../types';
@@ -958,7 +957,7 @@ export function TogetherScreen() {
 
             {activeRoom.queue.length === 0 ? (
               <div className="text-center py-8 text-xs" style={{ color: 'var(--rk-text-muted)' }}>
-                Queue is empty. Add videos above or pick from quick picks below!
+                Queue is empty. Add a video above to watch next!
               </div>
             ) : (
               <div className="space-y-2">
@@ -1087,39 +1086,6 @@ export function TogetherScreen() {
                   >
                     <MonitorPlay size={14} /> {localScreenStream ? 'Stop Sharing' : 'Share Screen Live'}
                   </button>
-                </div>
-
-                <div className="space-y-2">
-                  <div className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rk-text-muted)' }}>
-                    Quick Picks (Instant Sync)
-                  </div>
-                  <div className="grid grid-cols-1 gap-2">
-                    {TOGETHER_QUICK_PICKS.map((pick) => (
-                      <button
-                        key={pick.title}
-                        type="button"
-                        onClick={() => {
-                          switchRoomSource(pick.sourceType, pick.mediaUrl, pick.title);
-                          setRoomPanel('chat');
-                        }}
-                        className="flex items-center justify-between p-3 rounded-xl border text-left cursor-pointer"
-                        style={{
-                          backgroundColor: 'var(--rk-surface-secondary)',
-                          borderColor: 'var(--rk-border-subtle)',
-                        }}
-                      >
-                        <div>
-                          <div className="text-xs font-bold" style={{ color: 'var(--rk-text)' }}>
-                            {pick.title}
-                          </div>
-                          <div className="text-[11px]" style={{ color: 'var(--rk-text-muted)' }}>
-                            {pick.subtitle}
-                          </div>
-                        </div>
-                        <Play size={14} style={{ color: 'var(--rk-accent)' }} />
-                      </button>
-                    ))}
-                  </div>
                 </div>
               </>
             )}
@@ -2643,33 +2609,6 @@ export function TogetherScreen() {
                         Optional: browse your own Drive videos and bypass Google&apos;s 24h anonymous download limit. Friends never see your files.
                       </p>
                     </div>
-                  )}
-                </div>
-              ) : null}
-
-              {/* Quick picks for YouTube & Direct Video */}
-              {selectedSource === 'youtube' || selectedSource === 'video_url' ? (
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {TOGETHER_QUICK_PICKS.filter((p) => p.sourceType === selectedSource).map(
-                    (pick) => (
-                      <button
-                        key={pick.title}
-                        type="button"
-                        onClick={() => {
-                          setMediaUrl(pick.mediaUrl);
-                          setRoomTitle(pick.title);
-                          setModalError('');
-                        }}
-                        className="px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer"
-                        style={{
-                          backgroundColor: 'var(--rk-surface-secondary)',
-                          borderColor: 'var(--rk-border)',
-                          color: 'var(--rk-text-secondary)',
-                        }}
-                      >
-                        ✦ {pick.title}
-                      </button>
-                    ),
                   )}
                 </div>
               ) : null}

@@ -482,7 +482,12 @@ interface RocketContextValue {
     accountPrivacy: AccountPrivacy;
   }) => Promise<void>;
   signOut: () => Promise<void>;
-  updateProfile: (displayName: string, username: string, bio: string) => Promise<void>;
+  updateProfile: (
+    displayName: string,
+    username: string,
+    bio: string,
+    photoUrl?: string | null,
+  ) => Promise<void>;
   createPost: (text: string, mediaUrl: string | null, mediaType?: 'image' | 'video') => void;
   deletePost: (postId: string) => void;
   toggleLikePost: (postId: string) => void;
@@ -2443,7 +2448,7 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         await firebaseSignOut(auth);
       },
 
-      updateProfile: async (displayName, username, bio) => {
+      updateProfile: async (displayName, username, bio, photoUrl) => {
         if (!signedInUid) return;
         const uid = signedInUid;
         const cleanName = displayName.trim().slice(0, 60) || currentUser.displayName;
@@ -2452,6 +2457,21 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
         const targetHandle = isValidUsernameFormat(cleanHandle) ? cleanHandle : currentUser.username;
         const targetLower = targetHandle.toLowerCase();
         const prevLower = userUsernameLowerRef.current || currentUser.username.toLowerCase();
+
+        let nextPhotoUrl: string | null =
+          userPhotoUrlRawRef.current && ALLOWED_PROFILE_PHOTO_RE.test(userPhotoUrlRawRef.current)
+            ? userPhotoUrlRawRef.current
+            : null;
+        if (photoUrl === null || photoUrl === '') {
+          nextPhotoUrl = null;
+        } else if (typeof photoUrl === 'string') {
+          const trimmedPhoto = photoUrl.trim();
+          if (!ALLOWED_PROFILE_PHOTO_RE.test(trimmedPhoto)) {
+            showToast('Profile photo must be uploaded to cloud media storage first.');
+            return;
+          }
+          nextPhotoUrl = trimmedPhoto;
+        }
 
         try {
           const payload: Record<string, unknown> = {
@@ -2463,8 +2483,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
             accountPrivacy: currentUser.accountPrivacy === 'public' ? 'public' : 'private',
             createdAt: userCreatedAtRef.current || serverTimestamp(),
           };
-          if (userPhotoUrlRawRef.current && ALLOWED_PROFILE_PHOTO_RE.test(userPhotoUrlRawRef.current)) {
-            payload.photoUrl = userPhotoUrlRawRef.current;
+          if (nextPhotoUrl) {
+            payload.photoUrl = nextPhotoUrl;
           }
 
           if (targetLower !== prevLower) {
@@ -2503,7 +2523,18 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           } else {
             await setDoc(doc(db, 'users', uid), payload);
           }
-          showToast('Profile updated');
+          userPhotoUrlRawRef.current = nextPhotoUrl;
+          if (photoUrl !== undefined && auth.currentUser) {
+            void updateFirebaseAuthProfile(auth.currentUser, {
+              displayName: cleanName,
+              photoURL: nextPhotoUrl || '',
+            }).catch(() => undefined);
+          }
+          showToast(
+            photoUrl === null || photoUrl === ''
+              ? 'Profile picture removed'
+              : 'Profile updated',
+          );
         } catch (error) {
           handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
         }

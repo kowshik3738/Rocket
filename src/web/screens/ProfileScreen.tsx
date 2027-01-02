@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   Bookmark,
@@ -9,6 +9,7 @@ import {
   Grid3X3,
   KeyRound,
   List,
+  Loader2,
   Lock,
   LogOut,
   MessageSquareText,
@@ -19,8 +20,10 @@ import {
   ShieldCheck,
   Star,
   Sun,
+  Trash2,
 } from 'lucide-react';
 import { resolveMediaUrl } from '../config';
+import { uploadMediaFile } from '../media-upload';
 import { useRocket } from '../store';
 import { isVideoPostUrl } from '../types';
 import {
@@ -127,6 +130,12 @@ export function ProfileScreen({
   const [editName, setEditName] = useState(currentUser.displayName);
   const [editUsername, setEditUsername] = useState(currentUser.username);
   const [editBio, setEditBio] = useState(currentUser.bio);
+  const [editPhotoUrl, setEditPhotoUrl] = useState<string | null>(currentUser.photoUrl || null);
+  const [editPhotoChanged, setEditPhotoChanged] = useState(false);
+  const [photoUploading, setPhotoUploading] = useState(false);
+  const [photoUploadPct, setPhotoUploadPct] = useState(0);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const avatarFileInputRef = useRef<HTMLInputElement>(null);
 
   const myPosts = useMemo(
     () =>
@@ -145,13 +154,66 @@ export function ProfileScreen({
     setEditName(currentUser.displayName);
     setEditUsername(currentUser.username);
     setEditBio(currentUser.bio);
+    setEditPhotoUrl(currentUser.photoUrl || null);
+    setEditPhotoChanged(false);
+    setPhotoUploading(false);
+    setPhotoUploadPct(0);
+    setSavingProfile(false);
     setEditOpen(true);
   };
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handlePickProfilePhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/') && !/\.(jpe?g|png|webp|gif|heic|heif)$/i.test(file.name)) {
+      showToast('Please select an image file (JPG, PNG, or WebP).');
+      return;
+    }
+    setPhotoUploading(true);
+    setPhotoUploadPct(0);
+    try {
+      const uploaded = await uploadMediaFile(file, {
+        compressImage: true,
+        maxBytes: 12 * 1024 * 1024,
+        onProgress: (pct) => setPhotoUploadPct(pct),
+      });
+      if (!uploaded.url || !uploaded.url.startsWith('https://res.cloudinary.com/')) {
+        showToast('Cloud photo storage is not configured on this server yet.');
+        return;
+      }
+      setEditPhotoUrl(uploaded.url);
+      setEditPhotoChanged(true);
+      showToast('Photo uploaded — tap Save changes');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not upload profile photo.');
+    } finally {
+      setPhotoUploading(false);
+      setPhotoUploadPct(0);
+    }
+  };
+
+  const handleRemoveProfilePhoto = () => {
+    if (!editPhotoUrl || photoUploading) return;
+    setEditPhotoUrl(null);
+    setEditPhotoChanged(true);
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateProfile(editName, editUsername, editBio);
-    setEditOpen(false);
+    if (photoUploading || savingProfile) return;
+    setSavingProfile(true);
+    try {
+      await updateProfile(
+        editName,
+        editUsername,
+        editBio,
+        editPhotoChanged ? editPhotoUrl : undefined,
+      );
+      setEditOpen(false);
+    } finally {
+      setSavingProfile(false);
+    }
   };
 
   const handleShareProfile = () => {
@@ -443,6 +505,74 @@ export function ProfileScreen({
       {/* Edit Profile Modal */}
       <ModalShell open={editOpen} onClose={() => setEditOpen(false)} title="Edit profile">
         <form onSubmit={handleSaveProfile} className="p-5 space-y-4">
+          {/* Profile Picture Editor */}
+          <div className="flex flex-col items-center gap-3 pb-2">
+            <input
+              ref={avatarFileInputRef}
+              type="file"
+              accept="image/*"
+              onChange={(e) => void handlePickProfilePhoto(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={photoUploading}
+              onClick={() => avatarFileInputRef.current?.click()}
+              className="relative rounded-full cursor-pointer group disabled:cursor-wait"
+              aria-label={editPhotoUrl ? 'Change profile picture' : 'Add profile picture'}
+            >
+              <RocketAvatar
+                uid={currentUser.uid}
+                name={editName || currentUser.displayName}
+                photoUrl={editPhotoUrl}
+                size={88}
+              />
+              <span
+                className="absolute bottom-0 right-0 w-7 h-7 rounded-full flex items-center justify-center border-2 text-white shadow-md"
+                style={{
+                  backgroundColor: 'var(--rk-accent)',
+                  borderColor: 'var(--rk-surface)',
+                }}
+              >
+                <Camera size={13} />
+              </span>
+              {photoUploading ? (
+                <span className="absolute inset-0 rounded-full bg-black/65 flex flex-col items-center justify-center text-white">
+                  <Loader2 size={18} className="animate-spin" />
+                  <span className="text-[10px] font-bold mt-0.5">{photoUploadPct}%</span>
+                </span>
+              ) : null}
+            </button>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={photoUploading}
+                onClick={() => avatarFileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold border cursor-pointer disabled:opacity-50"
+                style={{
+                  backgroundColor: 'var(--rk-surface-secondary)',
+                  borderColor: 'var(--rk-border)',
+                  color: 'var(--rk-text)',
+                }}
+              >
+                <Camera size={13} style={{ color: 'var(--rk-accent)' }} />
+                {editPhotoUrl ? 'Change photo' : 'Add photo'}
+              </button>
+              {editPhotoUrl ? (
+                <button
+                  type="button"
+                  disabled={photoUploading}
+                  onClick={handleRemoveProfilePhoto}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold border border-red-500/35 bg-red-500/10 text-red-400 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 size={13} />
+                  Delete
+                </button>
+              ) : null}
+            </div>
+          </div>
+
           <div className="space-y-1.5">
             <label className="text-xs font-bold uppercase" style={{ color: 'var(--rk-text-muted)' }}>
               Display name
@@ -496,10 +626,15 @@ export function ProfileScreen({
 
           <button
             type="submit"
-            className="w-full py-3 rounded-full text-sm font-bold text-white cursor-pointer"
+            disabled={photoUploading || savingProfile}
+            className="w-full py-3 rounded-full text-sm font-bold text-white cursor-pointer disabled:opacity-50"
             style={{ backgroundColor: 'var(--rk-accent)' }}
           >
-            Save changes
+            {photoUploading
+              ? 'Uploading photo...'
+              : savingProfile
+                ? 'Saving...'
+                : 'Save changes'}
           </button>
         </form>
       </ModalShell>

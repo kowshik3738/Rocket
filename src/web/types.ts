@@ -510,38 +510,6 @@ export const WATCH_SOURCE_CONFIG: Record<WatchSourceType, WatchSourceConfig> = {
   },
 };
 
-export const TOGETHER_QUICK_PICKS: Array<{
-  title: string;
-  sourceType: WatchSourceType;
-  mediaUrl: string;
-  subtitle: string;
-}> = [
-  {
-    title: 'Lofi Hip Hop Radio',
-    sourceType: 'youtube',
-    mediaUrl: 'https://www.youtube.com/watch?v=jfKfPfyJRdk',
-    subtitle: 'YouTube Live · Chill Beats',
-  },
-  {
-    title: 'Big Buck Bunny (HD)',
-    sourceType: 'video_url',
-    mediaUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
-    subtitle: 'Direct MP4 · Full Synced Seek',
-  },
-  {
-    title: 'Sintel Open Movie',
-    sourceType: 'video_url',
-    mediaUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4',
-    subtitle: 'Direct MP4 · Fantasy Short',
-  },
-  {
-    title: 'Earth From Space 4K',
-    sourceType: 'youtube',
-    mediaUrl: 'https://www.youtube.com/watch?v=86YLFOog4GM',
-    subtitle: 'YouTube · ISS Live Views',
-  },
-];
-
 export function normalizeSafeUrl(input: string): string {
   let trimmed = input.trim();
   if (!trimmed) return '';
