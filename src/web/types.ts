@@ -119,6 +119,25 @@ export interface CallLogMeta {
   durationSec: number;
 }
 
+export interface ChatPollOption {
+  id: string;
+  text: string;
+  voterUids: string[];
+}
+
+export interface ChatPoll {
+  id: string;
+  chatId: string;
+  isGroup: boolean;
+  creatorUid: string;
+  creatorName: string;
+  question: string;
+  options: ChatPollOption[];
+  allowMultiple: boolean;
+  createdAt: number;
+  closedAt?: number | null;
+}
+
 export interface ChatMessage {
   id: string;
   senderId: string;
@@ -127,6 +146,8 @@ export interface ChatMessage {
   attachment?: ChatAttachment | null;
   watchInvite?: WatchInviteMeta | null;
   callLog?: CallLogMeta | null;
+  viewOnce?: boolean;
+  viewedAt?: number | null;
   createdAt: number;
   deliveredAt?: number | null;
   seenAt?: number | null;

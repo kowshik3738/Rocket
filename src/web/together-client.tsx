@@ -986,6 +986,11 @@ export function TogetherProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
+        if (type === 'chat:poll:update' && msg.poll) {
+          window.dispatchEvent(new CustomEvent('rocket:poll-update', { detail: msg.poll }));
+          return;
+        }
+
         if (type === 'auth:error') {
           wsAuthedRef.current = false;
           setConnected(false);

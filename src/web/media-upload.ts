@@ -247,6 +247,7 @@ export async function uploadMediaFile(
     onProgress?: (pct: number) => void;
     compressImage?: boolean;
     maxBytes?: number;
+    category?: MediaCleanupCategory;
   },
 ): Promise<UploadedMediaResult> {
   const maxBytes = opts?.maxBytes ?? 48 * 1024 * 1024;
@@ -341,6 +342,9 @@ export async function uploadMediaFile(
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     xhr.setRequestHeader('Content-Type', uploadMime || 'application/octet-stream');
     xhr.setRequestHeader('X-File-Name', encodeURIComponent(uploadName || 'media'));
+    if (opts?.category) {
+      xhr.setRequestHeader('X-Media-Category', opts.category);
+    }
 
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && opts?.onProgress) {
@@ -411,3 +415,120 @@ export async function uploadMediaFile(
     xhr.send(uploadBody);
   });
 }
+
+export type MediaCleanupCategory = 'story' | 'view_once' | 'post' | 'chat' | 'profile';
+
+export interface StorageStatsResponse {
+  ok: boolean;
+  autoCleanupEnabled: boolean;
+  storyTtlHours: number;
+  viewOnceAutoDelete: boolean;
+  isAdmin: boolean;
+  cleanupStats: {
+    totalDeletedCount: number;
+    totalDeletedBytes: number;
+    lastSweepAt: number;
+    pendingAutoCleanupCount: number;
+  };
+  cloud?: {
+    usedBytes: number;
+    limitBytes: number;
+    bandwidthBytes?: number;
+    objectsCount: number;
+    plan?: string;
+    usedPercent: number;
+  } | null;
+}
+
+export async function registerUploadedMedia(params: {
+  url: string;
+  category: MediaCleanupCategory;
+  recipientUid?: string;
+  sizeBytes?: number;
+}): Promise<void> {
+  if (!params.url) return;
+  try {
+    const token = await getIdTokenOrNull();
+    if (!token) return;
+    await fetch(apiUrl('/api/media/register'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        url: params.url.split('#')[0],
+        category: params.category,
+        recipientUid: params.recipientUid,
+        sizeBytes: params.sizeBytes,
+      }),
+    });
+  } catch {
+    // non-fatal background tracking
+  }
+}
+
+export async function deleteUploadedMedia(
+  url: string | null | undefined,
+  reason?: 'view_once_opened' | 'deleted',
+): Promise<boolean> {
+  if (!url) return false;
+  const cleanUrl = url.split('#')[0].trim();
+  if (!cleanUrl) return false;
+  try {
+    const token = await getIdTokenOrNull();
+    if (!token) return false;
+    const resp = await fetch(apiUrl('/api/media/delete'), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ url: cleanUrl, reason }),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchStorageStats(refresh = false): Promise<StorageStatsResponse | null> {
+  try {
+    const token = await getIdTokenOrNull();
+    if (!token) return null;
+    const qs = refresh ? '?refresh=1' : '';
+    const resp = await fetch(apiUrl(`/api/media/storage-stats${qs}`), {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as StorageStatsResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function runStorageCleanupNow(): Promise<{
+  ok: boolean;
+  deletedCount: number;
+  freedBytes: number;
+  cloud?: StorageStatsResponse['cloud'];
+} | null> {
+  try {
+    const token = await getIdTokenOrNull();
+    if (!token) return null;
+    const resp = await fetch(apiUrl('/api/media/cleanup-now'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as {
+      ok: boolean;
+      deletedCount: number;
+      freedBytes: number;
+      cloud?: StorageStatsResponse['cloud'];
+    };
+  } catch {
+    return null;
+  }
+}
+

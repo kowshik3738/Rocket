@@ -7,6 +7,7 @@ import {
   Download,
   Globe,
   Grid3X3,
+  HardDrive,
   KeyRound,
   List,
   Loader2,
@@ -23,7 +24,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import { resolveMediaUrl } from '../config';
-import { uploadMediaFile } from '../media-upload';
+import {
+  fetchStorageStats,
+  runStorageCleanupNow,
+  StorageStatsResponse,
+  uploadMediaFile,
+} from '../media-upload';
 import { useRocket } from '../store';
 import { isVideoPostUrl } from '../types';
 import {
@@ -91,6 +97,9 @@ export function ProfileScreen({
   const isAppAdmin = isAppLockAdminEmail(currentUser.email);
   const [adminOptionsOpen, setAdminOptionsOpen] = useState(false);
   const [pendingAdminResets, setPendingAdminResets] = useState(0);
+  const [storageStats, setStorageStats] = useState<StorageStatsResponse | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [cleaningNow, setCleaningNow] = useState(false);
 
   const refreshAppLockState = () => {
     const cfg = getAppLockConfig();
@@ -119,10 +128,42 @@ export function ProfileScreen({
     }
   };
 
+  const refreshStorageStats = async (force = false) => {
+    setStorageLoading(true);
+    try {
+      const data = await fetchStorageStats(force);
+      if (data) setStorageStats(data);
+    } finally {
+      setStorageLoading(false);
+    }
+  };
+
+  const handleRunCleanupNow = async () => {
+    if (cleaningNow) return;
+    setCleaningNow(true);
+    try {
+      const res = await runStorageCleanupNow();
+      if (!res?.ok) {
+        showToast('Could not run storage cleanup right now.');
+        return;
+      }
+      const freedMb = (res.freedBytes / (1024 * 1024)).toFixed(1);
+      showToast(
+        res.deletedCount > 0
+          ? `Cleaned ${res.deletedCount} expired item${res.deletedCount === 1 ? '' : 's'} (${freedMb} MB freed)`
+          : 'Cloud storage is already clean!',
+      );
+      await refreshStorageStats(true);
+    } finally {
+      setCleaningNow(false);
+    }
+  };
+
   useEffect(() => {
     if (settingsOpen) {
       void refreshPushDiagnostics();
       refreshAppLockState();
+      void refreshStorageStats(false);
       if (isAppAdmin) void refreshPendingAdminResets();
     }
   }, [settingsOpen, isAppAdmin]);
@@ -176,6 +217,7 @@ export function ProfileScreen({
       const uploaded = await uploadMediaFile(file, {
         compressImage: true,
         maxBytes: 12 * 1024 * 1024,
+        category: 'profile',
         onProgress: (pct) => setPhotoUploadPct(pct),
       });
       if (!uploaded.url || !uploaded.url.startsWith('https://res.cloudinary.com/')) {
@@ -800,6 +842,112 @@ export function ProfileScreen({
                 />
               </div>
             </button>
+
+            {/* Automatic Cloud Storage Cleanup & 25 GB Saver */}
+            <div
+              className="rounded-2xl border p-3.5 space-y-2.5"
+              style={{
+                backgroundColor: 'var(--rk-surface-secondary)',
+                borderColor: 'var(--rk-border-subtle)',
+              }}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 space-y-0.5">
+                  <div
+                    className="text-sm font-bold flex items-center gap-1.5"
+                    style={{ color: 'var(--rk-text)' }}
+                  >
+                    <HardDrive size={14} style={{ color: '#10B981' }} />
+                    Auto-Cleanup
+                    <span
+                      className="text-[10px] font-bold px-2 py-0.5 rounded-full"
+                      style={{
+                        backgroundColor: 'rgba(16, 185, 129, 0.16)',
+                        color: '#10B981',
+                      }}
+                    >
+                      ACTIVE
+                    </span>
+                  </div>
+                  <p className="text-[11px] leading-relaxed" style={{ color: 'var(--rk-text-secondary)' }}>
+                    Stories auto-delete from the cloud after 24h. View-once photos &amp; videos delete immediately after opening.
+                  </p>
+                </div>
+                {storageStats?.isAdmin ? (
+                  <button
+                    type="button"
+                    disabled={cleaningNow}
+                    onClick={() => void handleRunCleanupNow()}
+                    className="px-2.5 py-1.5 rounded-full text-[11px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'rgba(112, 82, 255, 0.16)',
+                      color: 'var(--rk-accent)',
+                    }}
+                  >
+                    {cleaningNow ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <RefreshCw size={12} />
+                    )}
+                    Clean Now
+                  </button>
+                ) : null}
+              </div>
+
+              {storageStats?.isAdmin && storageStats.cloud ? (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between text-[11px] font-semibold">
+                    <span style={{ color: 'var(--rk-text-secondary)' }}>
+                      Cloud storage used
+                    </span>
+                    <span style={{ color: 'var(--rk-text)' }}>
+                      {(storageStats.cloud.usedBytes / (1024 * 1024 * 1024)).toFixed(2)} GB /{' '}
+                      {(storageStats.cloud.limitBytes / (1024 * 1024 * 1024)).toFixed(0)} GB (
+                      {storageStats.cloud.usedPercent.toFixed(1)}%)
+                    </span>
+                  </div>
+                  <div
+                    className="w-full h-2 rounded-full overflow-hidden"
+                    style={{ backgroundColor: 'rgba(148, 163, 184, 0.2)' }}
+                  >
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${Math.min(100, Math.max(1, storageStats.cloud.usedPercent))}%`,
+                        backgroundColor:
+                          storageStats.cloud.usedPercent >= 80
+                            ? '#EF4444'
+                            : storageStats.cloud.usedPercent >= 60
+                              ? '#F59E0B'
+                              : '#10B981',
+                      }}
+                    />
+                  </div>
+                  <div
+                    className="flex items-center justify-between text-[10px]"
+                    style={{ color: 'var(--rk-text-muted)' }}
+                  >
+                    <span>{storageStats.cloud.objectsCount} cloud files</span>
+                    <span>
+                      Freed: {storageStats.cleanupStats.totalDeletedCount} files (
+                      {(storageStats.cleanupStats.totalDeletedBytes / (1024 * 1024)).toFixed(1)} MB)
+                    </span>
+                  </div>
+                </div>
+              ) : storageLoading ? (
+                <div
+                  className="text-[11px] flex items-center gap-1.5"
+                  style={{ color: 'var(--rk-text-muted)' }}
+                >
+                  <Loader2 size={11} className="animate-spin" /> Checking storage status...
+                </div>
+              ) : storageStats ? (
+                <div className="text-[10px]" style={{ color: 'var(--rk-text-muted)' }}>
+                  Auto-freed {storageStats.cleanupStats.totalDeletedCount} expired file
+                  {storageStats.cleanupStats.totalDeletedCount === 1 ? '' : 's'} so far
+                </div>
+              ) : null}
+            </div>
           </div>
 
           {/* Security · App Lock */}

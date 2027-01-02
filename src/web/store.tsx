@@ -55,6 +55,7 @@ import {
   unregisterPushNotifications,
 } from './push';
 import { playMessageNotificationChime } from './call-audio';
+import { deleteUploadedMedia, registerUploadedMedia } from './media-upload';
 import type { InAppMessageNotification } from './components/MessageNotificationBanner';
 import {
   AccountPrivacy,
@@ -419,6 +420,8 @@ function mapChatMessageDoc(id: string, data: Record<string, unknown>): ChatMessa
     createdAt: tsToMillis(data.createdAt),
     deliveredAt: tsToMillis(data.deliveredAt) || null,
     seenAt: tsToMillis(data.seenAt) || null,
+    viewOnce: data.viewOnce === true,
+    viewedAt: tsToMillis(data.viewedAt) || null,
   };
 }
 
@@ -516,8 +519,10 @@ interface RocketContextValue {
       replyTo?: ReplyPreview | null;
       watchInvite?: WatchInviteMeta | null;
       messageId?: string;
+      viewOnce?: boolean;
     },
   ) => void;
+  markViewOnceOpened: (conversationId: string, messageId: string, mediaUrl?: string | null) => void;
   reactToMessage: (chatId: string, isGroup: boolean, messageId: string, emoji: string) => void;
   editMessage: (chatId: string, isGroup: boolean, messageId: string, newText: string) => void;
   deleteMessage: (chatId: string, isGroup: boolean, messageId: string) => void;
@@ -2523,7 +2528,11 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           } else {
             await setDoc(doc(db, 'users', uid), payload);
           }
+          const prevPhotoUrl = userPhotoUrlRawRef.current;
           userPhotoUrlRawRef.current = nextPhotoUrl;
+          if (photoUrl !== undefined && prevPhotoUrl && prevPhotoUrl !== nextPhotoUrl) {
+            void deleteUploadedMedia(prevPhotoUrl, 'deleted');
+          }
           if (photoUrl !== undefined && auth.currentUser) {
             void updateFirebaseAuthProfile(auth.currentUser, {
               displayName: cleanName,
@@ -2568,8 +2577,14 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
       deletePost: (postId) => {
         if (!signedInUid) return;
+        const targetPost = posts.find((p) => p.postId === postId);
         void deleteDoc(doc(db, 'posts', postId))
-          .then(() => showToast('Post deleted'))
+          .then(() => {
+            if (targetPost?.imageUrl) {
+              void deleteUploadedMedia(targetPost.imageUrl, 'deleted');
+            }
+            showToast('Post deleted');
+          })
           .catch((error) => handleFirestoreError(error, OperationType.DELETE, `posts/${postId}`));
       },
 
@@ -2676,21 +2691,28 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
         void batch
           .commit()
-          .then(() =>
+          .then(() => {
+            if (safeMedia) {
+              void registerUploadedMedia({ url: safeMedia, category: 'story' });
+            }
             showToast(
               tier === 'closeFriends'
                 ? 'Shared with Close Friends ★'
                 : 'Story added to your orbit',
-            ),
-          )
+            );
+          })
           .catch((error) => handleFirestoreError(error, OperationType.CREATE, `stories/${id}`));
       },
 
       deleteStory: (storyId) => {
         if (!signedInUid) return;
+        const targetStory = [...ownStories, ...friendStories].find((s) => s.id === storyId);
         void deleteDoc(doc(db, 'stories', storyId))
           .then(() => {
             void deleteDoc(doc(db, 'storyDiscovery', storyId)).catch(() => undefined);
+            if (targetStory?.mediaUrl) {
+              void deleteUploadedMedia(targetStory.mediaUrl, 'deleted');
+            }
             showToast('Story deleted');
           })
           .catch((error) => handleFirestoreError(error, OperationType.DELETE, `stories/${storyId}`));
@@ -2789,8 +2811,29 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
 
         let msgPayload: Record<string, unknown>;
         let preview = finalText;
+        const canViewOnce =
+          Boolean(options?.viewOnce) &&
+          recipientId !== signedInUid &&
+          Boolean(
+            imgUrl ||
+              (att && attUrl && (att.kind === 'image' || att.kind === 'video')),
+          );
+        const viewOnceMediaUrl = canViewOnce ? (imgUrl || attUrl) : null;
+        const viewOnceIsVideo = canViewOnce && !imgUrl && att?.kind === 'video';
 
-        if (imgUrl) {
+        if (canViewOnce && viewOnceMediaUrl) {
+          msgPayload = {
+            senderId: signedInUid,
+            recipientId,
+            text: finalText,
+            viewOnce: true,
+            ...(viewOnceIsVideo
+              ? { videoUrl: viewOnceMediaUrl }
+              : { imageUrl: viewOnceMediaUrl }),
+            createdAt: serverTimestamp(),
+          };
+          preview = `🔒 View Once ${viewOnceIsVideo ? 'video' : 'photo'}`;
+        } else if (imgUrl) {
           msgPayload = {
             senderId: signedInUid,
             recipientId,
@@ -2861,13 +2904,30 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
                 text: String(msgPayload.replyToText || ''),
               }
             : null;
-        const optimisticAttachment: ChatAttachment | null =
-          !imgUrl && att && attUrl ? { ...att, url: attUrl, downloadUrl: att.downloadUrl || attUrl } : null;
+        const optimisticAttachment: ChatAttachment | null = canViewOnce
+          ? viewOnceIsVideo && viewOnceMediaUrl
+            ? {
+                id: `vid_${msgId}`,
+                url: viewOnceMediaUrl,
+                downloadUrl: viewOnceMediaUrl,
+                name: att?.name || 'Video',
+                size: att?.size || 0,
+                mimeType: att?.mimeType || 'video/mp4',
+                kind: 'video',
+              }
+            : null
+          : !imgUrl && att && attUrl
+            ? { ...att, url: attUrl, downloadUrl: att.downloadUrl || attUrl }
+            : null;
         const optimisticMsg: ChatMessage = {
           id: msgId,
           senderId: signedInUid,
           text: finalText,
-          imageUrl: imgUrl || null,
+          imageUrl: canViewOnce
+            ? !viewOnceIsVideo
+              ? viewOnceMediaUrl
+              : null
+            : imgUrl || null,
           attachment: optimisticAttachment,
           watchInvite: options?.watchInvite ?? null,
           callLog: null,
@@ -2878,6 +2938,8 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           createdAt: Date.now(),
           deliveredAt: null,
           seenAt: null,
+          viewOnce: canViewOnce,
+          viewedAt: null,
         };
         setPendingMessagesByChat((prev) => ({
           ...prev,
@@ -2902,6 +2964,14 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
             }
 
             await setDoc(doc(db, 'conversations', conversationId, 'messages', msgId), msgPayload);
+            if (canViewOnce && viewOnceMediaUrl) {
+              void registerUploadedMedia({
+                url: viewOnceMediaUrl,
+                category: 'view_once',
+                recipientUid: recipientId,
+                sizeBytes: att?.size,
+              });
+            }
             await updateDoc(convRef, {
               lastMessage: preview.slice(0, 5000),
               lastMessageAt: serverTimestamp(),
@@ -2936,7 +3006,24 @@ export function RocketProvider({ children }: { children: React.ReactNode }) {
           }
         })();
 
-        maybeAutoSaveChatMedia(att, imgUrl);
+        if (!canViewOnce) {
+          maybeAutoSaveChatMedia(att, imgUrl);
+        }
+      },
+
+      markViewOnceOpened: (conversationId, messageId, mediaUrl) => {
+        if (!signedInUid || !conversationId || !messageId) return;
+        void updateDoc(doc(db, 'conversations', conversationId, 'messages', messageId), {
+          viewedAt: serverTimestamp(),
+        })
+          .then(() => {
+            if (mediaUrl) {
+              void deleteUploadedMedia(mediaUrl, 'view_once_opened');
+            }
+          })
+          .catch(() => {
+            // If already marked viewed, still avoid failing noisily
+          });
       },
 
       createGroup: (name, _description, memberIds) => {

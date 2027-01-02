@@ -62,8 +62,6 @@ import {
 import { LiveChatBubble, LiveTypingIndicator } from '../components/LiveChatBubble';
 import { canCaptureScreen } from '../native-screen-share';
 import { TogetherPlayer } from '../components/TogetherPlayer';
-import { YouTubeDiscoverView } from '../components/YouTubeDiscoverView';
-import { YouTubeVideoItem } from '../youtube-api';
 import { ModalShell, RocketAvatar } from '../components/ui';
 
 const GAME_KEYS: GameType[] = ['tictactoe', 'connect4', 'rps', 'wordguess'];
@@ -146,8 +144,8 @@ export function TogetherScreen() {
     inviteFriendsToGame,
   } = useTogether();
 
-  // Lobby mode switcher (Watch vs Shorts & YT vs Games)
-  const [togetherTab, setTogetherTab] = useState<'watch' | 'discover' | 'games'>('watch');
+  // Lobby mode switcher (Watch vs Games)
+  const [togetherTab, setTogetherTab] = useState<'watch' | 'games'>('watch');
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [gameCodeInput, setGameCodeInput] = useState('');
 
@@ -1725,10 +1723,10 @@ export function TogetherScreen() {
         </button>
       </header>
 
-      {/* Watch vs Shorts & YT vs Games Switcher */}
+      {/* Watch vs Games Switcher */}
       <div className="px-4 pt-3">
         <div
-          className="grid grid-cols-3 p-1 rounded-2xl border gap-1"
+          className="grid grid-cols-2 p-1 rounded-2xl border"
           style={{
             backgroundColor: 'var(--rk-surface-secondary)',
             borderColor: 'var(--rk-border-subtle)',
@@ -1737,13 +1735,13 @@ export function TogetherScreen() {
           <button
             type="button"
             onClick={() => setTogetherTab('watch')}
-            className="h-9 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors px-1.5 whitespace-nowrap"
+            className="h-9 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
             style={{
               backgroundColor: togetherTab === 'watch' ? 'var(--rk-surface)' : 'transparent',
               color: togetherTab === 'watch' ? 'var(--rk-text)' : 'var(--rk-text-muted)',
             }}
           >
-            <Film size={13} /> Watch
+            <Film size={14} /> Watch Parties
             {invitedRoomsCount > 0 ? (
               <span
                 className="px-1.5 py-0.5 rounded-full text-[10px] font-black text-white"
@@ -1755,31 +1753,20 @@ export function TogetherScreen() {
           </button>
           <button
             type="button"
-            onClick={() => setTogetherTab('discover')}
-            className="h-9 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors px-1.5 whitespace-nowrap"
-            style={{
-              backgroundColor: togetherTab === 'discover' ? 'var(--rk-surface)' : 'transparent',
-              color: togetherTab === 'discover' ? 'var(--rk-text)' : 'var(--rk-text-muted)',
-            }}
-          >
-            <Youtube size={13} /> Shorts &amp; YT
-          </button>
-          <button
-            type="button"
             onClick={() => setTogetherTab('games')}
-            className="h-9 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors px-1.5 whitespace-nowrap"
+            className="h-9 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
             style={{
               backgroundColor: togetherTab === 'games' ? 'var(--rk-surface)' : 'transparent',
               color: togetherTab === 'games' ? 'var(--rk-text)' : 'var(--rk-text-muted)',
             }}
           >
-            <Gamepad2 size={13} /> Games
+            <Gamepad2 size={14} /> Games
             {invitedGamesCount > 0 ? (
               <span
                 className="px-1.5 py-0.5 rounded-full text-[10px] font-black text-white"
                 style={{ backgroundColor: 'var(--rk-accent)' }}
               >
-                {invitedGamesCount}
+                {invitedGamesCount} invited
               </span>
             ) : games.length > 0 ? (
               <span
@@ -2046,20 +2033,6 @@ export function TogetherScreen() {
           </div>
         </section>
           </>
-        ) : togetherTab === 'discover' ? (
-          <YouTubeDiscoverView
-            onWatchTogether={(video: YouTubeVideoItem) => {
-              createRoom({
-                title: video.title.slice(0, 60) || 'YouTube Watch Party',
-                sourceType: 'youtube',
-                mediaUrl: `https://www.youtube.com/watch?v=${video.videoId}`,
-                mediaTitle: video.title.slice(0, 80) || 'YouTube Video',
-                controllerMode: 'everyone',
-                invitedUids: [],
-              });
-            }}
-            onOpenLinkParty={() => openCreateModal('youtube')}
-          />
         ) : (
           <>
             {/* Hero + Join by Game Code */}

@@ -2194,6 +2194,397 @@ async function uploadBufferToCloudinary(
   };
 }
 
+function extractCloudinaryAsset(
+  rawUrl: string,
+): { resourceType: 'image' | 'video' | 'raw'; publicId: string } | null {
+  const cfg = getCloudinaryConfig();
+  if (!cfg || !rawUrl) return null;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' || u.hostname !== 'res.cloudinary.com') return null;
+    const prefix = `/${cfg.cloudName}/`;
+    if (!u.pathname.startsWith(prefix)) return null;
+    const rest = u.pathname.slice(prefix.length);
+    const match = /^(image|video|raw)\/upload\/(.+)$/.exec(rest);
+    if (!match) return null;
+    const resourceType = match[1] as 'image' | 'video' | 'raw';
+    const segments = match[2].split('/').filter(Boolean);
+    // Strip leading transformation segments and version segment (e.g. fl_attachment, v1700000000)
+    let startIdx = 0;
+    while (startIdx < segments.length) {
+      const seg = segments[startIdx];
+      if (/^v\d+$/.test(seg) || seg === 'fl_attachment' || /^[a-z]+_[^/]+(,|$)/.test(seg)) {
+        startIdx += 1;
+        if (/^v\d+$/.test(seg)) break;
+        continue;
+      }
+      break;
+    }
+    if (startIdx >= segments.length) return null;
+    let publicPath = segments.slice(startIdx).join('/');
+    try {
+      publicPath = decodeURIComponent(publicPath);
+    } catch {
+      // keep raw
+    }
+    // Cloudinary destroy expects extension removed for image & video, kept for raw
+    const publicId =
+      resourceType === 'raw' ? publicPath : publicPath.replace(/\.[a-zA-Z0-9]{1,8}$/, '');
+    if (!publicId || publicId.includes('..') || publicId.length > 300) return null;
+    return { resourceType, publicId };
+  } catch {
+    return null;
+  }
+}
+
+async function destroyCloudinaryAsset(rawUrl: string): Promise<boolean> {
+  const cfg = getCloudinaryConfig();
+  if (!cfg) return false;
+  const asset = extractCloudinaryAsset(rawUrl);
+  if (!asset) return false;
+  try {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signBase = `invalidate=true&public_id=${asset.publicId}&timestamp=${timestamp}${cfg.apiSecret}`;
+    const signature = crypto.createHash('sha1').update(signBase).digest('hex');
+    const body = new URLSearchParams({
+      public_id: asset.publicId,
+      timestamp: String(timestamp),
+      invalidate: 'true',
+      api_key: cfg.apiKey,
+      signature,
+    });
+    const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cfg.cloudName)}/${asset.resourceType}/destroy`;
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!resp.ok) return false;
+    const data = (await resp.json().catch(() => ({}))) as { result?: string };
+    return data.result === 'ok' || data.result === 'not found';
+  } catch {
+    return false;
+  }
+}
+
+let cachedCloudinaryUsage: {
+  fetchedAt: number;
+  usedBytes: number;
+  limitBytes: number;
+  bandwidthBytes: number;
+  objectsCount: number;
+  plan: string;
+} | null = null;
+
+async function fetchCloudinaryUsage(force = false) {
+  const cfg = getCloudinaryConfig();
+  if (!cfg) return null;
+  if (!force && cachedCloudinaryUsage && Date.now() - cachedCloudinaryUsage.fetchedAt < 15 * 60 * 1000) {
+    return cachedCloudinaryUsage;
+  }
+  try {
+    const authToken = Buffer.from(`${cfg.apiKey}:${cfg.apiSecret}`).toString('base64');
+    const resp = await fetch(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cfg.cloudName)}/usage`,
+      {
+        headers: { Authorization: `Basic ${authToken}` },
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (!resp.ok) return cachedCloudinaryUsage;
+    const data = (await resp.json()) as {
+      plan?: string;
+      objects?: { usage?: number };
+      storage?: { usage?: number; limit?: number; credits_usage?: number };
+      bandwidth?: { usage?: number };
+    };
+    const usedBytes = Number(data.storage?.usage || 0);
+    // Free plan offers 25 credits (~25 GB storage/bandwidth)
+    const rawLimit = Number(data.storage?.limit || 0);
+    const limitBytes = rawLimit > 0 ? rawLimit : 25 * 1024 * 1024 * 1024;
+    cachedCloudinaryUsage = {
+      fetchedAt: Date.now(),
+      usedBytes,
+      limitBytes,
+      bandwidthBytes: Number(data.bandwidth?.usage || 0),
+      objectsCount: Number(data.objects?.usage || 0),
+      plan: String(data.plan || 'Free'),
+    };
+    return cachedCloudinaryUsage;
+  } catch {
+    return cachedCloudinaryUsage;
+  }
+}
+
+type MediaLifecycleCategory = 'story' | 'view_once' | 'post' | 'chat' | 'profile';
+
+interface MediaLifecycleEntry {
+  url: string;
+  provider: 'cloudinary' | 'local';
+  localId?: string;
+  kind: 'image' | 'video' | 'audio' | 'file';
+  category: MediaLifecycleCategory;
+  sizeBytes: number;
+  ownerUid: string;
+  recipientUid?: string;
+  uploadedAt: number;
+  expiresAt: number | null;
+  deletedAt?: number;
+}
+
+interface MediaLifecycleStore {
+  entries: Record<string, MediaLifecycleEntry>;
+  stats: {
+    totalDeletedCount: number;
+    totalDeletedBytes: number;
+    lastSweepAt: number;
+  };
+}
+
+const MEDIA_LIFECYCLE_PATH = path.join(PUSH_DATA_DIR, 'media-lifecycle.json');
+const STORY_CLEANUP_TTL_MS = 25 * 60 * 60 * 1000; // 24h story + 1h grace
+const VIEW_ONCE_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days if never opened
+const LOCAL_CHAT_MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days local fallback
+
+let mediaLifecycleStore: MediaLifecycleStore = {
+  entries: {},
+  stats: { totalDeletedCount: 0, totalDeletedBytes: 0, lastSweepAt: 0 },
+};
+
+function loadMediaLifecycleStore() {
+  try {
+    if (!fs.existsSync(MEDIA_LIFECYCLE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(MEDIA_LIFECYCLE_PATH, 'utf8')) as Partial<MediaLifecycleStore>;
+    if (raw && typeof raw === 'object') {
+      mediaLifecycleStore = {
+        entries: raw.entries && typeof raw.entries === 'object' ? raw.entries : {},
+        stats: {
+          totalDeletedCount: Number(raw.stats?.totalDeletedCount || 0),
+          totalDeletedBytes: Number(raw.stats?.totalDeletedBytes || 0),
+          lastSweepAt: Number(raw.stats?.lastSweepAt || 0),
+        },
+      };
+    }
+  } catch {
+    // ignore corrupt lifecycle store
+  }
+}
+
+let mediaLifecycleSaveTimer: ReturnType<typeof setTimeout> | null = null;
+function persistMediaLifecycleStore(immediate = false) {
+  const writeNow = () => {
+    try {
+      fs.mkdirSync(PUSH_DATA_DIR, { recursive: true });
+      fs.writeFileSync(MEDIA_LIFECYCLE_PATH, JSON.stringify(mediaLifecycleStore), 'utf8');
+    } catch {
+      // ignore write errors
+    }
+  };
+  if (immediate) {
+    if (mediaLifecycleSaveTimer) {
+      clearTimeout(mediaLifecycleSaveTimer);
+      mediaLifecycleSaveTimer = null;
+    }
+    writeNow();
+    return;
+  }
+  if (mediaLifecycleSaveTimer) return;
+  mediaLifecycleSaveTimer = setTimeout(() => {
+    mediaLifecycleSaveTimer = null;
+    writeNow();
+  }, 1500);
+}
+
+function trackMediaEntry(entry: MediaLifecycleEntry) {
+  if (!entry.url) return;
+  const keys = Object.keys(mediaLifecycleStore.entries);
+  if (keys.length >= 4000) {
+    // Prune already-deleted oldest entries first
+    const pruned = keys
+      .filter((k) => mediaLifecycleStore.entries[k]?.deletedAt)
+      .sort((a, b) => (mediaLifecycleStore.entries[a]?.deletedAt || 0) - (mediaLifecycleStore.entries[b]?.deletedAt || 0))
+      .slice(0, 500);
+    for (const k of pruned) delete mediaLifecycleStore.entries[k];
+  }
+  mediaLifecycleStore.entries[entry.url] = entry;
+  persistMediaLifecycleStore();
+}
+
+async function deleteTrackedMediaByUrl(url: string): Promise<{ deleted: boolean; freedBytes: number }> {
+  const entry = mediaLifecycleStore.entries[url];
+  if (entry?.deletedAt) return { deleted: true, freedBytes: 0 };
+
+  let ok = false;
+  if (extractCloudinaryAsset(url)) {
+    ok = await destroyCloudinaryAsset(url);
+  } else {
+    const localMatch = /\/api\/chats\/files\/([a-f0-9-]{36})/.exec(url);
+    const localId = entry?.localId || localMatch?.[1];
+    if (localId) {
+      const binPath = path.resolve(CHAT_FILES_DIR, `${localId}.bin`);
+      if (binPath.startsWith(CHAT_FILES_DIR + path.sep) && fs.existsSync(binPath)) {
+        try {
+          fs.unlinkSync(binPath);
+          chatFileRegistry.delete(localId);
+          persistChatFileRegistry();
+          ok = true;
+        } catch {
+          ok = false;
+        }
+      } else {
+        ok = true;
+      }
+    }
+  }
+
+  const freedBytes = ok ? Math.max(0, Number(entry?.sizeBytes || 0)) : 0;
+  if (ok) {
+    if (entry) {
+      entry.deletedAt = Date.now();
+      entry.expiresAt = null;
+    } else {
+      mediaLifecycleStore.entries[url] = {
+        url,
+        provider: extractCloudinaryAsset(url) ? 'cloudinary' : 'local',
+        kind: 'image',
+        category: 'chat',
+        sizeBytes: 0,
+        ownerUid: '',
+        uploadedAt: Date.now(),
+        expiresAt: null,
+        deletedAt: Date.now(),
+      };
+    }
+    mediaLifecycleStore.stats.totalDeletedCount += 1;
+    mediaLifecycleStore.stats.totalDeletedBytes += freedBytes;
+    cachedCloudinaryUsage = null;
+    persistMediaLifecycleStore();
+  }
+  return { deleted: ok, freedBytes };
+}
+
+let mediaSweepRunning = false;
+async function runMediaCleanupSweep(): Promise<{ deletedCount: number; freedBytes: number }> {
+  if (mediaSweepRunning) return { deletedCount: 0, freedBytes: 0 };
+  mediaSweepRunning = true;
+  let deletedCount = 0;
+  let freedBytes = 0;
+  try {
+    const now = Date.now();
+    const expiredUrls = Object.values(mediaLifecycleStore.entries)
+      .filter((e) => !e.deletedAt && typeof e.expiresAt === 'number' && e.expiresAt <= now)
+      .map((e) => e.url)
+      .slice(0, 60);
+
+    for (const url of expiredUrls) {
+      const res = await deleteTrackedMediaByUrl(url);
+      if (res.deleted) {
+        deletedCount += 1;
+        freedBytes += res.freedBytes;
+      }
+    }
+
+    // Also remove stale unreferenced local temp files older than 30 days
+    for (const [id, meta] of Array.from(chatFileRegistry.entries())) {
+      const binPath = path.resolve(CHAT_FILES_DIR, `${id}.bin`);
+      if (!binPath.startsWith(CHAT_FILES_DIR + path.sep)) continue;
+      try {
+        if (!fs.existsSync(binPath)) {
+          chatFileRegistry.delete(id);
+          continue;
+        }
+        const stat = fs.statSync(binPath);
+        if (now - stat.mtimeMs > LOCAL_CHAT_MAX_TTL_MS) {
+          fs.unlinkSync(binPath);
+          chatFileRegistry.delete(id);
+          deletedCount += 1;
+          freedBytes += Number(meta.size || stat.size || 0);
+        }
+      } catch {
+        // ignore per-file errors
+      }
+    }
+
+    mediaLifecycleStore.stats.lastSweepAt = now;
+    persistMediaLifecycleStore(true);
+  } finally {
+    mediaSweepRunning = false;
+  }
+  return { deletedCount, freedBytes };
+}
+
+loadMediaLifecycleStore();
+setTimeout(() => {
+  void runMediaCleanupSweep();
+}, 25_000).unref();
+setInterval(() => {
+  void runMediaCleanupSweep();
+}, 6 * 60 * 60 * 1000).unref();
+
+// ==================== CHAT POLLS (PERSISTED + REAL-TIME WS) ====================
+interface ChatPollOptionDTO {
+  id: string;
+  text: string;
+  voterUids: string[];
+}
+
+interface ChatPollDTO {
+  id: string;
+  chatId: string;
+  isGroup: boolean;
+  creatorUid: string;
+  creatorName: string;
+  question: string;
+  options: ChatPollOptionDTO[];
+  allowMultiple: boolean;
+  createdAt: number;
+  closedAt?: number | null;
+}
+
+const CHAT_POLLS_PATH = path.join(PUSH_DATA_DIR, 'chat-polls.json');
+let chatPollsMap = new Map<string, ChatPollDTO>();
+
+function loadChatPolls() {
+  try {
+    if (!fs.existsSync(CHAT_POLLS_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(CHAT_POLLS_PATH, 'utf8')) as Record<string, ChatPollDTO>;
+    if (raw && typeof raw === 'object') {
+      chatPollsMap = new Map(Object.entries(raw));
+    }
+  } catch {
+    // ignore corrupt poll store
+  }
+}
+
+function persistChatPolls() {
+  try {
+    fs.mkdirSync(PUSH_DATA_DIR, { recursive: true });
+    const obj: Record<string, ChatPollDTO> = {};
+    for (const [k, v] of chatPollsMap.entries()) obj[k] = v;
+    fs.writeFileSync(CHAT_POLLS_PATH, JSON.stringify(obj), 'utf8');
+  } catch {
+    // ignore write errors
+  }
+}
+
+function broadcastChatPollUpdate(poll: ChatPollDTO) {
+  for (const client of clients.values()) {
+    if (!client.authenticated || !client.uid) continue;
+    // Direct chats only broadcast to the 2 participants; group chats broadcast to authenticated clients listening to that groupId
+    if (!poll.isGroup) {
+      const parts = poll.chatId.split('_');
+      if (!parts.includes(client.uid)) continue;
+    }
+    sendJson(client.ws, {
+      type: 'chat:poll:update',
+      poll,
+    });
+  }
+}
+
+loadChatPolls();
+
 function sanitizeAttachmentFilename(raw: string): string {
   let decoded = raw;
   try {
@@ -6678,6 +7069,28 @@ async function startServer() {
                 : uploaded.resourceType === 'video'
                   ? 'video'
                   : 'file';
+          const rawCat = String(req.headers['x-media-category'] || 'chat').trim().toLowerCase();
+          const category: MediaLifecycleCategory =
+            rawCat === 'story' || rawCat === 'view_once' || rawCat === 'post' || rawCat === 'profile'
+              ? rawCat
+              : 'chat';
+          const uploadedNow = Date.now();
+          trackMediaEntry({
+            url: uploaded.secureUrl,
+            provider: 'cloudinary',
+            kind: resolvedKind,
+            category,
+            sizeBytes: body.length,
+            ownerUid: req.authUser?.uid || '',
+            uploadedAt: uploadedNow,
+            expiresAt:
+              category === 'story'
+                ? uploadedNow + STORY_CLEANUP_TTL_MS
+                : category === 'view_once'
+                  ? uploadedNow + VIEW_ONCE_MAX_TTL_MS
+                  : null,
+          });
+          cachedCloudinaryUsage = null;
           res.json({
             id,
             name: originalName,
@@ -7963,731 +8376,289 @@ async function startServer() {
     fs.createReadStream(filePath).pipe(res);
   });
 
-  // ==================== YOUTUBE DISCOVERY & SHORTS PROXY ====================
-  interface YouTubeVideoDTO {
-    videoId: string;
-    title: string;
-    channelId: string;
-    channelTitle: string;
-    thumbnailUrl: string;
-    durationSec: number;
-    durationLabel: string;
-    viewCountLabel: string;
-    publishedAt: string;
-    isShort: boolean;
-  }
+  // ==================== MEDIA AUTO-CLEANUP & STORAGE STATS ====================
+  app.post('/api/media/register', requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const rawCat = String(req.body?.category || 'chat').trim().toLowerCase();
+    const recipientUid =
+      typeof req.body?.recipientUid === 'string'
+        ? req.body.recipientUid.trim().slice(0, 128)
+        : undefined;
+    const sizeBytes = Math.max(0, Math.round(Number(req.body?.sizeBytes || 0)));
 
-  interface YouTubeCacheEntry {
-    expiresAt: number;
-    items: YouTubeVideoDTO[];
-  }
-
-  const YOUTUBE_CATEGORY_IDS: Record<string, string | undefined> = {
-    trending: undefined,
-    music: '10',
-    gaming: '20',
-    sports: '17',
-    comedy: '23',
-    movies: '1',
-    tech: '28',
-  };
-  const YOUTUBE_ALLOWED_REGIONS = new Set(['IN', 'US', 'GB']);
-  const YOUTUBE_ALLOWED_LANGUAGES: Record<string, string> = {
-    any: '',
-    en: 'English',
-    hi: 'Hindi',
-    te: 'Telugu',
-    ta: 'Tamil',
-    kn: 'Kannada',
-    ml: 'Malayalam',
-    es: 'Spanish',
-  };
-  const YOUTUBE_TOPIC_QUERIES: Record<string, string> = {
-    cricket: 'cricket highlights',
-    gaming: 'gaming gameplay',
-    tech: 'tech gadgets review',
-    movies: 'movie trailer cinema',
-    comedy: 'standup comedy funny',
-    music: 'official music video song',
-    anime: 'anime edits moments',
-    fitness: 'workout fitness gym',
-    cars: 'supercars bikes review',
-    food: 'street food recipe',
-    travel: 'travel vlog adventure',
-    science: 'science space facts',
-    memes: 'trending funny memes',
-    podcasts: 'podcast clips interview',
-    finance: 'personal finance investing',
-    news: 'breaking news explained',
-  };
-  const CHANNEL_ID_RE = /^UC[a-zA-Z0-9_-]{20,24}$/;
-  const youtubeCache = new Map<string, YouTubeCacheEntry>();
-  const youtubeSearchRateBuckets = new Map<string, number[]>();
-  const youtubeForYouRateBuckets = new Map<string, number[]>();
-  const YOUTUBE_CACHE_MAX_ENTRIES = 500;
-
-  const getYouTubeApiKey = (): string => (process.env.YOUTUBE_API_KEY || '').trim();
-
-  const readYouTubeCache = (key: string): YouTubeVideoDTO[] | null => {
-    const hit = youtubeCache.get(key);
-    if (!hit) return null;
-    if (Date.now() > hit.expiresAt) {
-      youtubeCache.delete(key);
-      return null;
+    if (!rawUrl || (!extractCloudinaryAsset(rawUrl) && !rawUrl.includes('/api/chats/files/'))) {
+      res.status(400).json({ error: 'Unsupported media URL.' });
+      return;
     }
-    return hit.items;
-  };
-
-  const writeYouTubeCache = (key: string, items: YouTubeVideoDTO[], ttlMs: number): void => {
-    if (youtubeCache.size >= YOUTUBE_CACHE_MAX_ENTRIES) {
-      const oldestKey = youtubeCache.keys().next().value;
-      if (oldestKey) youtubeCache.delete(oldestKey);
+    const category: MediaLifecycleCategory =
+      rawCat === 'story' || rawCat === 'view_once' || rawCat === 'post' || rawCat === 'profile'
+        ? rawCat
+        : 'chat';
+    const existing = mediaLifecycleStore.entries[rawUrl];
+    if (existing && existing.ownerUid && existing.ownerUid !== uid) {
+      res.status(403).json({ error: 'You cannot modify another user\'s media record.' });
+      return;
     }
-    youtubeCache.set(key, { expiresAt: Date.now() + ttlMs, items });
-  };
 
-  const parseIsoDurationSeconds = (raw: string | undefined): number => {
-    if (!raw) return 0;
-    const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i.exec(raw.trim());
-    if (!m) return 0;
-    return (Number(m[1] || 0) * 3600) + (Number(m[2] || 0) * 60) + Number(m[3] || 0);
-  };
+    const now = Date.now();
+    const expiresAt =
+      category === 'story'
+        ? now + STORY_CLEANUP_TTL_MS
+        : category === 'view_once'
+          ? now + VIEW_ONCE_MAX_TTL_MS
+          : null;
 
-  const formatDurationLabel = (sec: number): string => {
-    if (!Number.isFinite(sec) || sec <= 0) return '0:00';
-    const total = Math.floor(sec);
-    const h = Math.floor(total / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-    return `${m}:${String(s).padStart(2, '0')}`;
-  };
-
-  const formatCompactViewCount = (raw: string | undefined): string => {
-    const n = Number(raw || 0);
-    if (!Number.isFinite(n) || n <= 0) return '';
-    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B views`;
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M views`;
-    if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1).replace(/\.0$/, '')}K views`;
-    return `${n} views`;
-  };
-
-  const mapRawYouTubeVideo = (item: {
-    id?: string;
-    snippet?: {
-      title?: string;
-      channelId?: string;
-      channelTitle?: string;
-      publishedAt?: string;
-      thumbnails?: {
-        maxres?: { url?: string };
-        standard?: { url?: string };
-        high?: { url?: string };
-        medium?: { url?: string };
-        default?: { url?: string };
-      };
-    };
-    contentDetails?: { duration?: string };
-    statistics?: { viewCount?: string };
-    status?: { embeddable?: boolean; privacyStatus?: string };
-  }): YouTubeVideoDTO | null => {
-    const videoId = typeof item.id === 'string' ? item.id.trim() : '';
-    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
-    if (item.status && (item.status.embeddable === false || item.status.privacyStatus === 'private')) {
-      return null;
-    }
-    const rawChannelId = typeof item.snippet?.channelId === 'string' ? item.snippet.channelId.trim() : '';
-    const channelId = CHANNEL_ID_RE.test(rawChannelId) ? rawChannelId : '';
-    const thumbs = item.snippet?.thumbnails;
-    const thumbnailUrl =
-      thumbs?.high?.url ||
-      thumbs?.medium?.url ||
-      thumbs?.standard?.url ||
-      thumbs?.default?.url ||
-      `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-    const title = String(item.snippet?.title || 'Untitled video').trim().slice(0, 140);
-    const durationSec = parseIsoDurationSeconds(item.contentDetails?.duration);
-    const isShort = (durationSec > 0 && durationSec <= 65) || /#shorts?\b/i.test(title);
-    return {
-      videoId,
-      title,
-      channelId,
-      channelTitle: String(item.snippet?.channelTitle || 'YouTube').trim().slice(0, 80),
-      thumbnailUrl,
-      durationSec,
-      durationLabel: durationSec > 0 ? formatDurationLabel(durationSec) : 'LIVE',
-      viewCountLabel: formatCompactViewCount(item.statistics?.viewCount),
-      publishedAt: String(item.snippet?.publishedAt || ''),
-      isShort,
-    };
-  };
-
-  const parseYouTubeApiError = async (resp: Response): Promise<{ status: number; message: string }> => {
-    const body = (await resp.json().catch(() => ({}))) as {
-      error?: { message?: string; errors?: Array<{ reason?: string }> };
-    };
-    const reason = body.error?.errors?.[0]?.reason || '';
-    if (resp.status === 403 && reason === 'quotaExceeded') {
-      return {
-        status: 429,
-        message: 'Daily YouTube feed limit reached. It resets automatically tomorrow — you can still paste any YouTube link to Watch Together.',
-      };
-    }
-    if (resp.status === 400 || resp.status === 403) {
-      return {
-        status: 502,
-        message: 'YouTube API rejected the request. Double-check that YouTube Data API v3 is enabled for YOUTUBE_API_KEY.',
-      };
-    }
-    return { status: 502, message: 'Could not load YouTube videos right now. Please try again.' };
-  };
-
-  const enrichYouTubeVideosByIds = async (apiKey: string, ids: string[]): Promise<YouTubeVideoDTO[]> => {
-    const cleanIds = ids.filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0, 30);
-    if (cleanIds.length === 0) return [];
-    const params = new URLSearchParams({
-      part: 'snippet,contentDetails,statistics,status',
-      id: cleanIds.join(','),
-      maxResults: String(cleanIds.length),
-      key: apiKey,
+    trackMediaEntry({
+      url: rawUrl,
+      provider: extractCloudinaryAsset(rawUrl) ? 'cloudinary' : 'local',
+      localId: existing?.localId,
+      kind: existing?.kind || 'image',
+      category,
+      sizeBytes: existing?.sizeBytes || sizeBytes,
+      ownerUid: uid,
+      recipientUid: category === 'view_once' ? recipientUid || existing?.recipientUid : undefined,
+      uploadedAt: existing?.uploadedAt || now,
+      expiresAt,
+      deletedAt: existing?.deletedAt,
     });
-    const resp = await fetch(`https://www.googleapis.com/youtube/v3/videos?${params.toString()}`, {
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!resp.ok) {
-      const apiErr = await parseYouTubeApiError(resp);
-      throw apiErr;
-    }
-    const data = (await resp.json()) as { items?: Parameters<typeof mapRawYouTubeVideo>[0][] };
-    const byId = new Map<string, YouTubeVideoDTO>();
-    for (const raw of data.items || []) {
-      const dto = mapRawYouTubeVideo(raw);
-      if (dto) byId.set(dto.videoId, dto);
-    }
-    // Preserve search order
-    const ordered: YouTubeVideoDTO[] = [];
-    for (const id of cleanIds) {
-      const item = byId.get(id);
-      if (item) ordered.push(item);
-    }
-    return ordered;
-  };
+    res.json({ ok: true, category, expiresAt });
+  });
 
-  const normalizeYouTubeLang = (raw: unknown): string => {
-    const code = String(raw || 'any').trim().toLowerCase();
-    return Object.prototype.hasOwnProperty.call(YOUTUBE_ALLOWED_LANGUAGES, code) ? code : 'any';
-  };
-
-  const parseChannelIdList = (raw: unknown, maxCount: number): string[] => {
-    if (!raw) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const part of String(raw).split(',')) {
-      const id = part.trim();
-      if (CHANNEL_ID_RE.test(id) && !seen.has(id)) {
-        seen.add(id);
-        out.push(id);
-        if (out.length >= maxCount) break;
+  app.post('/api/media/delete', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    const isAdmin = isAdminAuthUser(req.authUser);
+    const urls: string[] = [];
+    if (typeof req.body?.url === 'string' && req.body.url.trim()) {
+      urls.push(req.body.url.trim());
+    }
+    if (Array.isArray(req.body?.urls)) {
+      for (const u of req.body.urls.slice(0, 5)) {
+        if (typeof u === 'string' && u.trim() && !urls.includes(u.trim())) {
+          urls.push(u.trim());
+        }
       }
     }
-    return out;
-  };
-
-  const fetchChannelUploadsByIds = async (
-    apiKey: string,
-    channelIds: string[],
-    perChannelLimit = 5,
-  ): Promise<YouTubeVideoDTO[]> => {
-    const cleanChannels = channelIds.filter((id) => CHANNEL_ID_RE.test(id)).slice(0, 12);
-    if (cleanChannels.length === 0) return [];
-    const results: YouTubeVideoDTO[] = [];
-    const uncachedChannels: string[] = [];
-    for (const chId of cleanChannels) {
-      const hit = readYouTubeCache(`chan:${chId}`);
-      if (hit) {
-        results.push(...hit.slice(0, perChannelLimit));
-      } else {
-        uncachedChannels.push(chId);
-      }
+    if (urls.length === 0) {
+      res.status(400).json({ error: 'No media URL provided.' });
+      return;
     }
+    const isViewOnceConsume = req.body?.reason === 'view_once_opened';
+    let deletedCount = 0;
+    let freedBytes = 0;
 
-    if (uncachedChannels.length > 0) {
-      const videoIdsToEnrich: string[] = [];
-      const playlistResults = await Promise.allSettled(
-        uncachedChannels.map(async (chId) => {
-          const uploadsPlaylistId = `UU${chId.slice(2)}`;
-          const params = new URLSearchParams({
-            part: 'contentDetails',
-            playlistId: uploadsPlaylistId,
-            maxResults: String(Math.min(10, Math.max(perChannelLimit, 6))),
-            key: apiKey,
-          });
-          const resp = await fetch(
-            `https://www.googleapis.com/youtube/v3/playlistItems?${params.toString()}`,
-            { signal: AbortSignal.timeout(8_000) },
-          );
-          if (!resp.ok) {
-            if (resp.status === 404) return { chId, ids: [] as string[] };
-            throw await parseYouTubeApiError(resp);
+    for (const rawUrl of urls) {
+      // Strip video fragment tag if present (#rocket-video)
+      const cleanUrl = rawUrl.split('#')[0];
+      if (!extractCloudinaryAsset(cleanUrl) && !cleanUrl.includes('/api/chats/files/')) {
+        continue;
+      }
+      const entry = mediaLifecycleStore.entries[cleanUrl];
+      if (!isAdmin) {
+        if (isViewOnceConsume) {
+          // Only allow recipient (or owner) to consume view-once media
+          if (entry && entry.recipientUid && entry.recipientUid !== uid && entry.ownerUid !== uid) {
+            continue;
           }
-          const data = (await resp.json()) as {
-            items?: Array<{ contentDetails?: { videoId?: string } }>;
-          };
-          const ids = (data.items || [])
-            .map((it) => String(it.contentDetails?.videoId || '').trim())
-            .filter((id) => /^[a-zA-Z0-9_-]{11}$/.test(id));
-          return { chId, ids };
-        }),
-      );
-
-      const idsByChannel = new Map<string, string[]>();
-      let firstError: { status: number; message: string } | null = null;
-      for (const settled of playlistResults) {
-        if (settled.status === 'fulfilled') {
-          idsByChannel.set(settled.value.chId, settled.value.ids);
-          videoIdsToEnrich.push(...settled.value.ids);
-        } else if (!firstError && settled.reason && typeof settled.reason === 'object' && 'status' in settled.reason) {
-          firstError = settled.reason as { status: number; message: string };
+          if (entry && entry.category !== 'view_once' && entry.ownerUid !== uid) {
+            continue;
+          }
+        } else {
+          // Normal delete requires ownership (for legacy untracked items, allow admin or caller if not owned by someone else)
+          if (entry && entry.ownerUid && entry.ownerUid !== uid) {
+            continue;
+          }
         }
       }
-
-      if (videoIdsToEnrich.length > 0) {
-        const uniqueIds = Array.from(new Set(videoIdsToEnrich));
-        const enrichedAll: YouTubeVideoDTO[] = [];
-        for (let i = 0; i < uniqueIds.length; i += 30) {
-          const batch = await enrichYouTubeVideosByIds(apiKey, uniqueIds.slice(i, i + 30));
-          enrichedAll.push(...batch);
-        }
-        const byVid = new Map<string, YouTubeVideoDTO>();
-        for (const v of enrichedAll) byVid.set(v.videoId, v);
-        for (const [chId, ids] of idsByChannel.entries()) {
-          const channelVids = ids
-            .map((id) => byVid.get(id))
-            .filter((v): v is YouTubeVideoDTO => Boolean(v));
-          writeYouTubeCache(`chan:${chId}`, channelVids, 45 * 60 * 1000);
-          results.push(...channelVids.slice(0, perChannelLimit));
-        }
-      } else if (firstError && results.length === 0) {
-        throw firstError;
+      const r = await deleteTrackedMediaByUrl(cleanUrl);
+      if (r.deleted) {
+        deletedCount += 1;
+        freedBytes += r.freedBytes;
       }
     }
+    res.json({ ok: true, deletedCount, freedBytes });
+  });
 
-    const dedup = new Map<string, YouTubeVideoDTO>();
-    for (const v of results) {
-      if (!dedup.has(v.videoId)) dedup.set(v.videoId, v);
-    }
-    return Array.from(dedup.values()).sort(
-      (a, b) => (Date.parse(b.publishedAt) || 0) - (Date.parse(a.publishedAt) || 0),
-    );
-  };
+  app.get('/api/media/storage-stats', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const isAdmin = isAdminAuthUser(req.authUser);
+    const now = Date.now();
+    const pendingAutoCleanupCount = Object.values(mediaLifecycleStore.entries).filter(
+      (e) => !e.deletedAt && typeof e.expiresAt === 'number' && e.expiresAt > now,
+    ).length;
 
-  const fetchTopicVideos = async (
-    apiKey: string,
-    topicId: string,
-    region: string,
-    lang: string,
-    mode: 'all' | 'shorts',
-  ): Promise<YouTubeVideoDTO[]> => {
-    const cacheKey = `topic:${region}:${lang}:${mode}:${topicId}`;
-    const hit = readYouTubeCache(cacheKey);
-    if (hit) return hit;
-
-    const baseQuery = YOUTUBE_TOPIC_QUERIES[topicId] || topicId;
-    const langWord = YOUTUBE_ALLOWED_LANGUAGES[lang] || '';
-    const qParts = [baseQuery];
-    if (langWord && lang !== 'en') qParts.push(langWord);
-    if (mode === 'shorts') qParts.push('#shorts');
-
-    const searchParams = new URLSearchParams({
-      part: 'id',
-      type: 'video',
-      q: qParts.join(' '),
-      videoEmbeddable: 'true',
-      safeSearch: 'moderate',
-      order: 'viewCount',
-      publishedAfter: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
-      regionCode: region,
-      maxResults: '12',
-      key: apiKey,
-    });
-    if (lang !== 'any') searchParams.set('relevanceLanguage', lang);
-    if (mode === 'shorts') searchParams.set('videoDuration', 'short');
-
-    const searchResp = await fetch(
-      `https://www.googleapis.com/youtube/v3/search?${searchParams.toString()}`,
-      { signal: AbortSignal.timeout(10_000) },
-    );
-    if (!searchResp.ok) {
-      throw await parseYouTubeApiError(searchResp);
-    }
-    const searchData = (await searchResp.json()) as {
-      items?: Array<{ id?: { videoId?: string } }>;
+    const payload: Record<string, unknown> = {
+      ok: true,
+      autoCleanupEnabled: true,
+      storyTtlHours: 24,
+      viewOnceAutoDelete: true,
+      isAdmin,
+      cleanupStats: {
+        totalDeletedCount: mediaLifecycleStore.stats.totalDeletedCount,
+        totalDeletedBytes: mediaLifecycleStore.stats.totalDeletedBytes,
+        lastSweepAt: mediaLifecycleStore.stats.lastSweepAt,
+        pendingAutoCleanupCount,
+      },
     };
-    const ids = (searchData.items || [])
-      .map((it) => it.id?.videoId || '')
-      .filter(Boolean);
-    let items = await enrichYouTubeVideosByIds(apiKey, ids);
-    if (mode === 'shorts') {
-      items = items.filter((v) => v.durationSec > 0 && v.durationSec <= 185);
-    }
-    writeYouTubeCache(cacheKey, items, 2 * 60 * 60 * 1000);
-    return items;
-  };
 
-  app.get('/api/youtube/feed', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const rawCat = String(req.query.category || 'shorts').trim().toLowerCase();
-    const category =
-      rawCat === 'shorts' || rawCat in YOUTUBE_CATEGORY_IDS ? rawCat : 'shorts';
-    const rawRegion = String(req.query.region || 'IN').trim().toUpperCase();
-    const region = YOUTUBE_ALLOWED_REGIONS.has(rawRegion) ? rawRegion : 'IN';
-    const lang = normalizeYouTubeLang(req.query.lang);
-
-    const apiKey = getYouTubeApiKey();
-    if (!apiKey) {
-      res.json({
-        configured: false,
-        category,
-        region,
-        lang,
-        cached: false,
-        items: [],
-        message:
-          'YouTube Discovery needs YOUTUBE_API_KEY configured on the server. Once added, fresh Shorts and trending videos will load here automatically.',
-      });
-      return;
-    }
-
-    const cacheKey = `feed:${region}:${lang}:${category}`;
-    const cached = readYouTubeCache(cacheKey);
-    if (cached) {
-      res.json({ configured: true, category, region, lang, cached: true, items: cached });
-      return;
-    }
-
-    try {
-      let items: YouTubeVideoDTO[] = [];
-      if (category === 'shorts') {
-        const langWord = YOUTUBE_ALLOWED_LANGUAGES[lang] || '';
-        const q = langWord && lang !== 'en' ? `${langWord} #shorts` : '#shorts';
-        const searchParams = new URLSearchParams({
-          part: 'id',
-          type: 'video',
-          q,
-          videoDuration: 'short',
-          videoEmbeddable: 'true',
-          safeSearch: 'moderate',
-          order: 'viewCount',
-          publishedAfter: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString(),
-          regionCode: region,
-          maxResults: '25',
-          key: apiKey,
-        });
-        if (lang !== 'any') searchParams.set('relevanceLanguage', lang);
-        const searchResp = await fetch(
-          `https://www.googleapis.com/youtube/v3/search?${searchParams.toString()}`,
-          { signal: AbortSignal.timeout(10_000) },
-        );
-        if (!searchResp.ok) {
-          const apiErr = await parseYouTubeApiError(searchResp);
-          res.status(apiErr.status).json({ error: apiErr.message });
-          return;
-        }
-        const searchData = (await searchResp.json()) as {
-          items?: Array<{ id?: { videoId?: string } }>;
+    if (isAdmin) {
+      const usage = await fetchCloudinaryUsage(req.query.refresh === '1');
+      if (usage) {
+        payload.cloud = {
+          usedBytes: usage.usedBytes,
+          limitBytes: usage.limitBytes,
+          bandwidthBytes: usage.bandwidthBytes,
+          objectsCount: usage.objectsCount,
+          plan: usage.plan,
+          usedPercent: Math.min(100, Math.round((usage.usedBytes / Math.max(1, usage.limitBytes)) * 1000) / 10),
         };
-        const ids = (searchData.items || [])
-          .map((it) => it.id?.videoId || '')
-          .filter(Boolean);
-        items = (await enrichYouTubeVideosByIds(apiKey, ids)).filter(
-          (v) => v.durationSec > 0 && v.durationSec <= 185,
-        );
-        writeYouTubeCache(cacheKey, items, 60 * 60 * 1000);
-      } else {
-        const videoParams = new URLSearchParams({
-          part: 'snippet,contentDetails,statistics,status',
-          chart: 'mostPopular',
-          regionCode: region,
-          maxResults: '25',
-          key: apiKey,
-        });
-        const catId = YOUTUBE_CATEGORY_IDS[category];
-        if (catId) videoParams.set('videoCategoryId', catId);
-        const resp = await fetch(
-          `https://www.googleapis.com/youtube/v3/videos?${videoParams.toString()}`,
-          { signal: AbortSignal.timeout(10_000) },
-        );
-        if (!resp.ok) {
-          const apiErr = await parseYouTubeApiError(resp);
-          res.status(apiErr.status).json({ error: apiErr.message });
-          return;
-        }
-        const data = (await resp.json()) as {
-          items?: Parameters<typeof mapRawYouTubeVideo>[0][];
-        };
-        items = (data.items || [])
-          .map((raw) => mapRawYouTubeVideo(raw))
-          .filter((v): v is YouTubeVideoDTO => Boolean(v));
-        writeYouTubeCache(cacheKey, items, 30 * 60 * 1000);
       }
-
-      res.json({ configured: true, category, region, lang, cached: false, items });
-    } catch (err) {
-      if (err && typeof err === 'object' && 'status' in err && 'message' in err) {
-        const typed = err as { status: number; message: string };
-        res.status(typed.status).json({ error: typed.message });
-        return;
-      }
-      res.status(502).json({ error: 'Could not reach YouTube right now. Please try again.' });
     }
+    res.json(payload);
   });
 
-  app.get('/api/youtube/for-you', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const rawRegion = String(req.query.region || 'IN').trim().toUpperCase();
-    const region = YOUTUBE_ALLOWED_REGIONS.has(rawRegion) ? rawRegion : 'IN';
-    const lang = normalizeYouTubeLang(req.query.lang);
-    const mode: 'all' | 'shorts' = String(req.query.mode || 'all').trim().toLowerCase() === 'shorts'
-      ? 'shorts'
-      : 'all';
-
-    const rawTopics = String(req.query.topics || '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter((t) => Object.prototype.hasOwnProperty.call(YOUTUBE_TOPIC_QUERIES, t));
-    const uniqueTopics = Array.from(new Set(rawTopics)).slice(0, 4);
-    const channels = parseChannelIdList(req.query.channels, 4);
-
-    const apiKey = getYouTubeApiKey();
-    if (!apiKey) {
-      res.json({
-        configured: false,
-        region,
-        lang,
-        mode,
-        cached: false,
-        items: [],
-        message:
-          'YouTube Discovery needs YOUTUBE_API_KEY configured on the server. Once added, your personalized For You feed will load here automatically.',
-      });
+  app.post('/api/media/cleanup-now', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (!isAdminAuthUser(req.authUser)) {
+      res.status(403).json({ error: 'Only the app owner can run manual storage cleanup.' });
       return;
     }
-
-    const activeTopics = uniqueTopics.length > 0 ? uniqueTopics : ['trending', 'comedy', 'music'];
-    const cacheKey = `foryou:${region}:${lang}:${mode}:${activeTopics.slice().sort().join(',')}:${channels.slice().sort().join(',')}`;
-    const cached = readYouTubeCache(cacheKey);
-    if (cached) {
-      res.json({ configured: true, region, lang, mode, cached: true, items: cached });
-      return;
-    }
-
-    const uid = req.authUser?.uid || getClientIp(req);
-    const hasUncachedTopic = activeTopics.some((t) =>
-      Object.prototype.hasOwnProperty.call(YOUTUBE_TOPIC_QUERIES, t)
-        ? !readYouTubeCache(`topic:${region}:${lang}:${mode}:${t}`)
-        : false,
-    );
-    if (hasUncachedTopic && !checkRateBucket(youtubeForYouRateBuckets, `yt_fy:${uid}`, 20, 10 * 60 * 1000)) {
-      res.status(429).json({
-        error: 'Feed is refreshing too quickly. Please wait a minute and try again.',
-      });
-      return;
-    }
-
-    try {
-      const buckets: YouTubeVideoDTO[][] = [];
-      let allFromCache = true;
-
-      if (channels.length > 0) {
-        const chVids = await fetchChannelUploadsByIds(apiKey, channels, 3).catch(() => []);
-        const filteredCh = mode === 'shorts'
-          ? chVids.filter((v) => v.durationSec > 0 && v.durationSec <= 185)
-          : chVids;
-        if (filteredCh.length > 0) buckets.push(filteredCh);
-      }
-
-      const validTopicIds = activeTopics.filter((t) =>
-        Object.prototype.hasOwnProperty.call(YOUTUBE_TOPIC_QUERIES, t),
-      );
-      if (validTopicIds.length > 0) {
-        const settled = await Promise.allSettled(
-          validTopicIds.map(async (topicId) => {
-            if (!readYouTubeCache(`topic:${region}:${lang}:${mode}:${topicId}`)) {
-              allFromCache = false;
-            }
-            return fetchTopicVideos(apiKey, topicId, region, lang, mode);
-          }),
-        );
-        let firstErr: { status: number; message: string } | null = null;
-        for (const r of settled) {
-          if (r.status === 'fulfilled' && r.value.length > 0) {
-            buckets.push(r.value);
-          } else if (r.status === 'rejected' && !firstErr && r.reason && typeof r.reason === 'object' && 'status' in r.reason) {
-            firstErr = r.reason as { status: number; message: string };
+    const result = await runMediaCleanupSweep();
+    const usage = await fetchCloudinaryUsage(true);
+    res.json({
+      ok: true,
+      ...result,
+      cleanupStats: mediaLifecycleStore.stats,
+      cloud: usage
+        ? {
+            usedBytes: usage.usedBytes,
+            limitBytes: usage.limitBytes,
+            objectsCount: usage.objectsCount,
+            usedPercent: Math.min(100, Math.round((usage.usedBytes / Math.max(1, usage.limitBytes)) * 1000) / 10),
           }
-        }
-        if (buckets.length === 0 && firstErr) {
-          res.status(firstErr.status).json({ error: firstErr.message });
-          return;
-        }
-      }
-
-      // Interleave round-robin across followed creators & chosen topics for balanced discovery
-      const seen = new Set<string>();
-      const merged: YouTubeVideoDTO[] = [];
-      const maxLen = buckets.reduce((acc, b) => Math.max(acc, b.length), 0);
-      for (let i = 0; i < maxLen && merged.length < 28; i++) {
-        for (const bucket of buckets) {
-          const v = bucket[i];
-          if (v && !seen.has(v.videoId)) {
-            seen.add(v.videoId);
-            merged.push(v);
-            if (merged.length >= 28) break;
-          }
-        }
-      }
-
-      writeYouTubeCache(cacheKey, merged, 30 * 60 * 1000);
-      res.json({ configured: true, region, lang, mode, cached: allFromCache, items: merged });
-    } catch (err) {
-      if (err && typeof err === 'object' && 'status' in err && 'message' in err) {
-        const typed = err as { status: number; message: string };
-        res.status(typed.status).json({ error: typed.message });
-        return;
-      }
-      res.status(502).json({ error: 'Could not build your feed right now. Please try again.' });
-    }
+        : null,
+    });
   });
 
-  app.get('/api/youtube/following', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const mode: 'all' | 'shorts' = String(req.query.mode || 'all').trim().toLowerCase() === 'shorts'
-      ? 'shorts'
-      : 'all';
-    const channels = parseChannelIdList(req.query.channels, 12);
-
-    const apiKey = getYouTubeApiKey();
-    if (!apiKey) {
-      res.json({
-        configured: false,
-        mode,
-        cached: false,
-        items: [],
-        message:
-          'YouTube Discovery needs YOUTUBE_API_KEY configured on the server before loading followed channels.',
-      });
+  // ==================== CHAT POLLS ENDPOINTS ====================
+  app.get('/api/chats/polls/:chatId', requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    const chatId = String(req.params.chatId || '').trim().slice(0, 140);
+    if (!chatId) {
+      res.status(400).json({ error: 'Missing chat ID.' });
       return;
     }
-
-    if (channels.length === 0) {
-      res.json({ configured: true, mode, cached: true, items: [] });
-      return;
-    }
-
-    try {
-      const allCached = channels.every((c) => Boolean(readYouTubeCache(`chan:${c}`)));
-      let items = await fetchChannelUploadsByIds(apiKey, channels, 5);
-      if (mode === 'shorts') {
-        items = items.filter((v) => v.durationSec > 0 && v.durationSec <= 185);
+    const polls: ChatPollDTO[] = [];
+    for (const poll of chatPollsMap.values()) {
+      if (poll.chatId !== chatId) continue;
+      if (!poll.isGroup && !poll.chatId.split('_').includes(uid)) {
+        continue;
       }
-      res.json({ configured: true, mode, cached: allCached, items: items.slice(0, 30) });
-    } catch (err) {
-      if (err && typeof err === 'object' && 'status' in err && 'message' in err) {
-        const typed = err as { status: number; message: string };
-        res.status(typed.status).json({ error: typed.message });
-        return;
-      }
-      res.status(502).json({ error: 'Could not load followed channels right now.' });
+      polls.push(poll);
     }
+    polls.sort((a, b) => a.createdAt - b.createdAt);
+    res.json({ ok: true, polls });
   });
 
-  app.get('/api/youtube/search', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const rawQuery = String(req.query.q || '').trim().slice(0, 80);
-    const shortsOnly = String(req.query.shorts || '0') === '1';
-    const rawRegion = String(req.query.region || 'IN').trim().toUpperCase();
-    const region = YOUTUBE_ALLOWED_REGIONS.has(rawRegion) ? rawRegion : 'IN';
-    const lang = normalizeYouTubeLang(req.query.lang);
-
-    if (!rawQuery) {
-      res.status(400).json({ error: 'Enter a search term.' });
-      return;
-    }
-
-    const apiKey = getYouTubeApiKey();
-    if (!apiKey) {
-      res.json({
-        configured: false,
-        query: rawQuery,
-        shortsOnly,
-        region,
-        lang,
-        cached: false,
-        items: [],
-        message:
-          'YouTube Discovery needs YOUTUBE_API_KEY configured on the server before searching.',
+  app.post('/api/chats/polls', requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    const chatId = typeof req.body?.chatId === 'string' ? req.body.chatId.trim().slice(0, 140) : '';
+    const isGroup = Boolean(req.body?.isGroup);
+    const question = typeof req.body?.question === 'string' ? req.body.question.trim().slice(0, 140) : '';
+    const creatorName = typeof req.body?.creatorName === 'string'
+      ? req.body.creatorName.trim().slice(0, 60)
+      : 'Member';
+    const allowMultiple = Boolean(req.body?.allowMultiple);
+    const rawOptions: unknown[] = Array.isArray(req.body?.options) ? req.body.options : [];
+    const cleanedOptions: ChatPollOptionDTO[] = [];
+    const seenTexts = new Set<string>();
+    for (const opt of rawOptions) {
+      const text = typeof opt === 'string' ? opt.trim().slice(0, 60) : '';
+      if (!text || seenTexts.has(text.toLowerCase())) continue;
+      seenTexts.add(text.toLowerCase());
+      cleanedOptions.push({
+        id: `opt_${cleanedOptions.length + 1}`,
+        text,
+        voterUids: [],
       });
+      if (cleanedOptions.length >= 6) break;
+    }
+
+    if (!chatId || (!isGroup && !chatId.split('_').includes(uid))) {
+      res.status(403).json({ error: 'You cannot create a poll in this chat.' });
+      return;
+    }
+    if (!question) {
+      res.status(400).json({ error: 'Enter a poll question.' });
+      return;
+    }
+    if (cleanedOptions.length < 2) {
+      res.status(400).json({ error: 'Add at least 2 options.' });
       return;
     }
 
-    const cacheKey = `search:${region}:${lang}:${shortsOnly ? 's' : 'v'}:${rawQuery.toLowerCase()}`;
-    const cached = readYouTubeCache(cacheKey);
-    if (cached) {
-      res.json({ configured: true, query: rawQuery, shortsOnly, region, lang, cached: true, items: cached });
+    const pollId = `poll_${crypto.randomBytes(8).toString('hex')}`;
+    const poll: ChatPollDTO = {
+      id: pollId,
+      chatId,
+      isGroup,
+      creatorUid: uid,
+      creatorName,
+      question,
+      options: cleanedOptions,
+      allowMultiple,
+      createdAt: Date.now(),
+      closedAt: null,
+    };
+
+    if (chatPollsMap.size >= 1500) {
+      const oldestKey = chatPollsMap.keys().next().value;
+      if (oldestKey) chatPollsMap.delete(oldestKey);
+    }
+    chatPollsMap.set(pollId, poll);
+    persistChatPolls();
+    broadcastChatPollUpdate(poll);
+    res.json({ ok: true, poll });
+  });
+
+  app.post('/api/chats/polls/:pollId/vote', requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser?.uid || '';
+    const pollId = String(req.params.pollId || '').trim();
+    const optionId = typeof req.body?.optionId === 'string' ? req.body.optionId.trim() : '';
+    const poll = chatPollsMap.get(pollId);
+    if (!poll) {
+      res.status(404).json({ error: 'Poll not found.' });
+      return;
+    }
+    if (!poll.isGroup && !poll.chatId.split('_').includes(uid)) {
+      res.status(403).json({ error: 'Not a participant in this chat.' });
+      return;
+    }
+    if (poll.closedAt) {
+      res.status(409).json({ error: 'This poll is closed.' });
+      return;
+    }
+    const target = poll.options.find((o) => o.id === optionId);
+    if (!target) {
+      res.status(400).json({ error: 'Invalid poll option.' });
       return;
     }
 
-    const uid = req.authUser?.uid || getClientIp(req);
-    if (!checkRateBucket(youtubeSearchRateBuckets, `yt_s:${uid}`, 12, 5 * 60 * 1000)) {
-      res.status(429).json({
-        error: 'Too many searches in a short time. Please wait a couple of minutes.',
-      });
-      return;
+    const alreadyVoted = target.voterUids.includes(uid);
+    if (poll.allowMultiple) {
+      target.voterUids = alreadyVoted
+        ? target.voterUids.filter((v) => v !== uid)
+        : [...target.voterUids, uid];
+    } else {
+      for (const opt of poll.options) {
+        opt.voterUids = opt.voterUids.filter((v) => v !== uid);
+      }
+      if (!alreadyVoted) {
+        target.voterUids.push(uid);
+      }
     }
 
-    try {
-      const langWord = YOUTUBE_ALLOWED_LANGUAGES[lang] || '';
-      const qParts = [rawQuery];
-      if (langWord && lang !== 'en' && !rawQuery.toLowerCase().includes(langWord.toLowerCase())) {
-        qParts.push(langWord);
-      }
-      if (shortsOnly) qParts.push('#shorts');
-
-      const searchParams = new URLSearchParams({
-        part: 'id',
-        type: 'video',
-        q: qParts.join(' '),
-        videoEmbeddable: 'true',
-        safeSearch: 'moderate',
-        regionCode: region,
-        maxResults: '18',
-        key: apiKey,
-      });
-      if (lang !== 'any') searchParams.set('relevanceLanguage', lang);
-      if (shortsOnly) searchParams.set('videoDuration', 'short');
-
-      const searchResp = await fetch(
-        `https://www.googleapis.com/youtube/v3/search?${searchParams.toString()}`,
-        { signal: AbortSignal.timeout(10_000) },
-      );
-      if (!searchResp.ok) {
-        const apiErr = await parseYouTubeApiError(searchResp);
-        res.status(apiErr.status).json({ error: apiErr.message });
-        return;
-      }
-      const searchData = (await searchResp.json()) as {
-        items?: Array<{ id?: { videoId?: string } }>;
-      };
-      const ids = (searchData.items || [])
-        .map((it) => it.id?.videoId || '')
-        .filter(Boolean);
-      const items = await enrichYouTubeVideosByIds(apiKey, ids);
-      writeYouTubeCache(cacheKey, items, 2 * 60 * 60 * 1000);
-      res.json({ configured: true, query: rawQuery, shortsOnly, region, lang, cached: false, items });
-    } catch (err) {
-      if (err && typeof err === 'object' && 'status' in err && 'message' in err) {
-        const typed = err as { status: number; message: string };
-        res.status(typed.status).json({ error: typed.message });
-        return;
-      }
-      res.status(502).json({ error: 'Search failed right now. Please try again.' });
-    }
+    persistChatPolls();
+    broadcastChatPollUpdate(poll);
+    res.json({ ok: true, poll });
   });
 
   // Consistent JSON error responses for body-size/parse errors on API routes
